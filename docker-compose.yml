@@ -1,0 +1,87 @@
+services:
+  postgres:
+    build:
+      context: .
+      dockerfile: docker/postgres.Dockerfile
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: accops
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - db-secret:/run/accops/db-secret
+    healthcheck:
+      # pg_isready 不验证应用用户是否已创建、是否能实际登录目标库。
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$(cat /run/accops/db-secret/postgres-password)"
+          psql -w -h 127.0.0.1 -U accops -d accops -tAc 'SELECT 1' > /dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks: [database]
+
+  backend:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    restart: unless-stopped
+    init: true
+    shm_size: 1gb
+    environment:
+      ACCOPS_DOCKER: "1"
+      BACKEND_HOST: "0.0.0.0"
+      BACKEND_PORT: "17893"
+      FRONTEND_PORT: "${FRONTEND_PORT:-17894}"
+    # Docker embedded resolver may inherit an empty upstream list from Colima/VPN DNS.
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
+    expose: ["17893"]
+    volumes:
+      - app-config:/app/.accops
+      - db-secret:/run/accops/db-secret:ro
+      - browser-profiles:/app/backend/.browser_profiles
+      - automation-logs:/app/backend/.automation_logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # 恢复模式也应能显示页面，因此只要求状态接口可达。
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:17893/api/v1/environment/status', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    networks: [web, database]
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-17894}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ && wget -q -O /dev/null http://127.0.0.1:8080/api/v1/environment/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    networks: [web]
+
+volumes:
+  postgres-data:
+  app-config:
+  db-secret:
+  browser-profiles:
+  automation-logs:
+
+networks:
+  web:
+  database:
+    internal: true

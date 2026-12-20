@@ -27,6 +27,7 @@ import {
   type AutomationOperationDefinition,
 } from '@/features/automation/operationMeta'
 import { getAutomationOperationIcon } from '@/features/automation/operationPresentation'
+import { browserActionHint } from '@/features/browser/runtime'
 import { maskEmail } from '@/utils/mask'
 import type { Account } from '@/types'
 import { isAbnormalStatus } from '@/constants/accountStatus'
@@ -86,6 +87,7 @@ export function GroupAccountCard({
   const isThisAccountRunning = Boolean(opState?.runningOpKey)
   const runningOpKey = opState?.runningOpKey ?? null
   const memberCount = account.family_member_count ?? 0
+  const browserHint = browserActionHint(isRunning, isBrowserLoading)
 
   return (
     <div
@@ -185,7 +187,9 @@ export function GroupAccountCard({
             <Tag color="purple" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>Ultra</Tag>
           ) : null}
           {isRunning ? (
-            <Tag color="blue" style={{ margin: '0 0 0 auto', fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>运行中</Tag>
+            <Tooltip title="仅表示浏览器进程正在运行，不代表 Google 账号已登录。">
+              <Tag color="blue" style={{ margin: '0 0 0 auto', fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>浏览器运行中</Tag>
+            </Tooltip>
           ) : null}
           {isThisAccountRunning ? <LoadingOutlined style={{ color: '#1677ff', fontSize: 11, marginLeft: 'auto' }} /> : null}
         </Flex>
@@ -193,8 +197,9 @@ export function GroupAccountCard({
         <Flex gap={3} wrap onClick={(event) => event.stopPropagation()}>
           {isPending ? (
             <>
-              <Tooltip title={isBrowserLoading ? '处理中' : isRunning ? '关闭浏览器' : '启动并登录'}>
+              <Tooltip title={browserHint}>
                 <Button
+                  aria-label={browserHint}
                   type="text"
                   size="small"
                   disabled={isBrowserLoading}
@@ -249,8 +254,9 @@ export function GroupAccountCard({
             </>
           ) : (
             <>
-              <Tooltip title={isBrowserLoading ? '处理中' : isRunning ? '关闭浏览器' : '启动并登录'}>
+              <Tooltip title={browserHint}>
                 <Button
+                  aria-label={browserHint}
                   type="text"
                   size="small"
                   disabled={isBrowserLoading}

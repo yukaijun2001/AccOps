@@ -1,35 +1,44 @@
-import importlib
-import os
-import unittest
+"""启动配置仅在隔离目录内加载和持久化。"""
 
 import config
 
 
-class ConfigDefaultsTests(unittest.TestCase):
-    def test_default_secret_key_is_stable_without_env(self) -> None:
-        original = os.environ.pop("GAM_SECRET_KEY", None)
-        try:
-            first = importlib.reload(config).SECRET_KEY
-            second = importlib.reload(config).SECRET_KEY
-
-            self.assertEqual(first, second)
-        finally:
-            if original is not None:
-                os.environ["GAM_SECRET_KEY"] = original
-            importlib.reload(config)
-
-    def test_default_cors_origins_include_localhost_and_loopback(self) -> None:
-        original = os.environ.pop("GAM_CORS_ORIGINS", None)
-        try:
-            origins = importlib.reload(config).CORS_ORIGINS
-
-            self.assertIn("http://localhost:17894", origins)
-            self.assertIn("http://127.0.0.1:17894", origins)
-        finally:
-            if original is not None:
-                os.environ["GAM_CORS_ORIGINS"] = original
-            importlib.reload(config)
+def test_defaults_are_local_and_no_database_or_shared_secret_is_assumed(tmp_path):
+    initial = config.load_environment(tmp_path, tmp_path / ".env", {})
+    assert (initial.host, initial.port, initial.frontend_port) == ("127.0.0.1", 17893, 17894)
+    assert initial.origins == ["http://localhost:17894", "http://127.0.0.1:17894"]
+    assert not initial.database_url
+    assert len(initial.secret_key) >= 32
+    assert initial.secret_key != config.Environment().secret_key
+    assert not (tmp_path / "environment.json").exists()
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_legacy_env_is_imported_once_and_secret_is_stable_after_save(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DOCKER", False)
+    monkeypatch.setattr(config, "RUNTIME_DIR", tmp_path)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("GAM_DATABASE_URL=postgresql://localhost/demo\nGAM_PORT=19991\nGAM_SECRET_KEY=short\n")
+    initial = config.load_environment(tmp_path, dotenv, {"GAM_PORT": "19992"})
+    assert initial.port == 19992
+    assert initial.database_url == "postgresql://localhost/demo"
+    assert len(initial.secret_key) >= 32
+    config.save_environment(initial)
+    assert (tmp_path / "environment.json").stat().st_mode & 0o777 == 0o600
+    restored = config.load_environment(tmp_path, dotenv, {"GAM_PORT": "19993"})
+    assert restored == initial
+
+
+def test_docker_volume_preserves_settings_but_not_postgres_credentials(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DOCKER", True)
+    monkeypatch.setattr(config, "RUNTIME_DIR", tmp_path)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("GAM_DATABASE_URL=postgresql://localhost/ignored")
+    env = {"ACCOPS_DOCKER": "1", "GAM_DATABASE_URL": "postgresql://postgres:5432/accops"}
+    initial = config.load_environment(tmp_path, dotenv, env)
+    assert initial.host == "0.0.0.0" and initial.database_url == env["GAM_DATABASE_URL"]
+    initial.frontend_port = 19012
+    config.save_environment(initial)
+    assert "database_url" not in (tmp_path / "environment.json").read_text()
+    preview = config.load_environment(tmp_path, dotenv, {"ACCOPS_DOCKER": "1"})
+    assert preview.frontend_port == 19012 and not preview.database_url
+    assert config.load_environment(tmp_path, dotenv, env) == initial

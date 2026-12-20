@@ -18,6 +18,7 @@ import {
 } from '@ant-design/icons'
 
 import type { Account } from '@/types'
+import { browserActionHint } from '@/features/browser/runtime'
 import { isAbnormalStatus } from '@/constants/accountStatus'
 import { maskEmail } from '@/utils/mask'
 
@@ -173,11 +174,13 @@ export function createAccountTableColumns({
       render: (_, record) => {
         const isRunning = browserRunning.has(record.id)
         const isBrowserLoading = browserLoading.has(record.id)
+        const browserHint = browserActionHint(isRunning, isBrowserLoading)
 
         return (
           <Space size={0}>
-            <Tooltip title={isBrowserLoading ? '处理中' : isRunning ? '关闭浏览器' : '启动并登录'}>
+            <Tooltip title={browserHint}>
               <Button
+                aria-label={browserHint}
                 type="text"
                 size="small"
                 disabled={isBrowserLoading}

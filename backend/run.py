@@ -1,9 +1,8 @@
-"""启动 Web 服务: cd backend && uv run python run.py"""
-import sys
+"""Docker 后端入口。仅使用 TCP 对端校验初始化请求的来源。"""
 
 import uvicorn
 
 from config import HOST, PORT
 
-reload = "--reload" in sys.argv
-uvicorn.run("app:app", host=HOST, port=PORT, reload=reload)
+if __name__ == "__main__":
+    uvicorn.run("app:app", host=HOST, port=PORT, proxy_headers=False)

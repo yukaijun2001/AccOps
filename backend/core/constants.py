@@ -2,7 +2,7 @@
 
 按功能域分组, 消除散落在各模块中的魔法值。
 """
-import os as _os
+import config
 
 # ============================================================
 # Google Family API (services/family_api.py)
@@ -70,12 +70,9 @@ BROWSER_PORT_MAX = 59600
 # OAuth (services/oauth.py)
 # ============================================================
 
-# -- OAuth client credentials (从环境变量读取) --
-OAUTH_CLIENT_ID = _os.environ.get(
-    "GAM_OAUTH_CLIENT_ID",
-    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
-)
-OAUTH_CLIENT_SECRET = _os.environ.get("GAM_OAUTH_CLIENT_SECRET", "")
+# -- 从本次启动的环境配置读取，修改后重启生效 --
+OAUTH_CLIENT_ID = config.ACTIVE.oauth_client_id
+OAUTH_CLIENT_SECRET = config.ACTIVE.oauth_client_secret
 
 OAUTH_SCOPES = [
     "https://www.googleapis.com/auth/cloud-platform",

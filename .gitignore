@@ -15,6 +15,8 @@ __pycache__/
 htmlcov/
 
 # Local runtime artifacts
+/.accops/
+/.accops_google_debug.png
 backend/.automation_logs/
 backend/.browser_profiles/
 backend/.venv/

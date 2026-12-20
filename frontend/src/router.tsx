@@ -9,6 +9,7 @@ const GroupManagePage = lazy(() => import('@/pages/GroupManagePage'));
 const GroupDetailPage = lazy(() => import('@/pages/GroupDetailPage'));
 const SmsPage = lazy(() => import('@/pages/SmsPage'));
 const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
+const EnvironmentPage = lazy(() => import('@/pages/EnvironmentPage'));
 
 function renderLazy(element: ReactNode) {
   return (
@@ -37,6 +38,7 @@ export const createRouter = (onLogout: () => void) =>
         { path: 'groups/:groupId', element: renderLazy(<GroupDetailPage />) },
         { path: 'sms', element: renderLazy(<SmsPage />) },
         { path: 'settings', element: renderLazy(<SettingsPage />) },
+        { path: 'environment', element: renderLazy(<EnvironmentPage />) },
         { path: '*', element: <Navigate to="/dashboard" replace /> },
       ],
     },

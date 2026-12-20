@@ -126,6 +126,26 @@ def _sync_accepted_group(db: Session, account: Account, extra: dict) -> None:
             logger.info("[sync_group] 已将 %s 加入分组 #%s", account.email, joined_group_id)
 
     if joined_group_id:
+        now = datetime.now(UTC)
+        if account.is_family_pending:
+            account.is_family_pending = False
+            account.updated_at = now
+        group = db.query(Group).filter(Group.id == joined_group_id).first()
+        if group:
+            accepted_others = (
+                db.query(func.count(Account.id))
+                .filter(
+                    Account.family_group_id == joined_group_id,
+                    Account.id != account.id,
+                    Account.is_family_pending.is_(False),
+                )
+                .scalar()
+                or 0
+            )
+            local_count = accepted_others + 1
+            if local_count > (group.member_count or 0):
+                group.member_count = local_count
+                group.updated_at = now
         _inherit_owner_subscription(db, account, joined_group_id)
 
 
@@ -258,7 +278,11 @@ def _sync_manager_discover(db: Session, account: Account, discover_result) -> No
 
 def _sync_member_discover(db: Session, account: Account, discover_result) -> None:
     if account.family_group_id:
+        if account.is_family_pending:
+            account.is_family_pending = False
+            account.updated_at = datetime.now(UTC)
         logger.info("[discover_sync] %s 已在分组 #%s 中", account.email, account.family_group_id)
+        _inherit_owner_subscription(db, account, account.family_group_id)
         return
 
     manager_names = [member["name"] for member in discover_result.members if member.get("role") == "manager"]

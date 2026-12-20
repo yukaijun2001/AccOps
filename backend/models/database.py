@@ -1,41 +1,60 @@
 """数据库引擎与会话管理"""
 import logging
-import os
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine, inspect, pool
 from sqlalchemy.orm import Session, sessionmaker
-
-from config import DATABASE_URL
 
 logger = logging.getLogger(__name__)
 
-engine = create_engine(
-    DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=10,
-    max_overflow=10,
-    pool_timeout=30,
-    # 不设全局 statement_timeout: 长跑任务 (cookies discover / RPC) 会被误杀。
-    # 如需对单条危险查询限流, 在具体路由内 SET LOCAL statement_timeout。
-)
-SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+engine: Engine | None = None
+SessionLocal = sessionmaker(autoflush=False)
 
 
-def run_migrations() -> None:
-    """Run Alembic migrations to head.
+def configure_database(database_url: str) -> None:
+    """仅在迁移成功后绑定，保留其他模块已引用的同一个 sessionmaker。"""
+    global engine
+    new_engine = create_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_size=10,
+        max_overflow=10,
+        pool_timeout=30,
+        connect_args={"connect_timeout": 5},  # 仅限制建连，不影响长查询
+    )
+    SessionLocal.configure(bind=new_engine)
+    previous, engine = engine, new_engine
+    if previous is not None:
+        previous.dispose()
 
-    迁移失败直接 raise（fast-fail），不再回退到 create_all。
-    回退会让 schema 静默漂移，比启动失败更难排查。
-    """
+
+def run_migrations(database_url: str | None = None) -> None:
+    """独立事务初始化空库或升级旧库；失败直接回滚，不切换当前连接池。"""
     from alembic.config import Config
 
     from alembic import command
+    from models.orm import Base
 
-    alembic_ini = os.path.join(os.path.dirname(__file__), '..', 'alembic.ini')
-    alembic_cfg = Config(alembic_ini)
-    command.upgrade(alembic_cfg, "head")
+    if database_url is None:
+        from config import DATABASE_URL
+
+        database_url = DATABASE_URL
+
+    alembic_cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    candidate = create_engine(database_url, poolclass=pool.NullPool, connect_args={"connect_timeout": 5})
+    with candidate.begin() as connection:
+        alembic_cfg.attributes["connection"] = connection
+        inspector = inspect(connection)
+        # 首个历史 revision 从删除旧表开始，不能用于新库。绝不在升级失败后补建表。
+        if not inspector.get_table_names() and not inspector.get_view_names():
+            Base.metadata.create_all(connection, checkfirst=False)
+            command.stamp(alembic_cfg, "head")
+        else:
+            command.upgrade(alembic_cfg, "head")
+            if set(Base.metadata.tables) - set(inspect(connection).get_table_names()):
+                raise RuntimeError("已有数据库缺少必要的应用表，请检查迁移记录")
     logger.info("[schema] Alembic migrations applied successfully")
 
 

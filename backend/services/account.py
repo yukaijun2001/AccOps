@@ -6,7 +6,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 
 from models.database import get_db_session
-from models.orm import Account, Tag, account_tags_table
+from models.orm import Account, Group, Tag, account_tags_table
+from services.group_sync import clear_account_family_state
 
 
 def update_account_fields(account_id: int, **fields) -> None:
@@ -276,10 +277,52 @@ class AccountService:
         self.db.commit()
 
     def delete(self, account_id: int):
+        """删除账号及其本地关系。
+
+        家庭组的 ``main_account_id`` 是一条反向外键，默认没有
+        ``ON DELETE`` 行为。直接删除家庭组管理员会先触发
+        ``family_groups_main_account_id_fkey``，导致接口返回 500。
+        删除管理员时，本地家庭组已经没有可用的管理员，因此按
+        ``GroupService.delete`` 的语义一并删除本地分组，并清理其余
+        成员的家庭组状态；删除普通成员则保留分组。
+
+        Returns:
+            ``True`` 删除成功，``False`` 表示账号不存在。
+        """
         account = self.db.get(Account, account_id)
-        if account:
-            self.db.delete(account)
-            self.db.commit()
+        if not account:
+            return False
+
+        # 先处理反向外键，确保删除账号时不会违反
+        # family_groups.main_account_id -> accounts.id。
+        owned_groups = (
+            self.db.query(Group)
+            .filter(Group.main_account_id == account_id)
+            .all()
+        )
+        for group in owned_groups:
+            members = (
+                self.db.query(Account)
+                .filter(
+                    Account.family_group_id == group.id,
+                    Account.id != account_id,
+                )
+                .all()
+            )
+            for member in members:
+                clear_account_family_state(member)
+
+            # 先解除反向外键，再删除本地分组。
+            group.main_account_id = None
+            self.db.flush()
+            self.db.delete(group)
+
+        # 普通成员或管理员账号都不应再保留指向本地分组的关系。
+        account.family_group_id = None
+        self.db.flush()
+        self.db.delete(account)
+        self.db.commit()
+        return True
 
     def mark_unusable(self, account_id: int) -> bool:
         """手动标记账号为「无法使用」"""

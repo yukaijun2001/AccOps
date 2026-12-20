@@ -18,6 +18,7 @@
 import json
 import logging
 import re
+import time
 from typing import Any
 from urllib.parse import urlencode
 
@@ -70,6 +71,69 @@ class RPCError(Exception):
 
 class NoInvitationError(Exception):
     """没有待接受的邀请"""
+
+
+class FamilyJoinError(Exception):
+    """Google 家庭组加入页面返回错误"""
+
+
+class FamilyRegionMismatchError(FamilyJoinError):
+    """主号与子号不在同一个国家/地区"""
+
+
+def _is_google_auth_redirect(response: httpx.Response) -> bool:
+    """判断 Google 是否把请求重定向到了登录/会话失效页面。
+
+    httpx.Client 开启了 follow_redirects，因此只看 HTTP 状态码会把
+    accounts.google.com/info/sessionexpired 当成成功的 200 页面。
+    """
+    url = str(getattr(response, "url", "")).lower()
+    return (
+        "accounts.google.com" in url
+        or "sessionexpired" in url
+        or "/signin" in url
+        or "servicelogin" in url
+    )
+
+
+def _is_family_join_error(response: httpx.Response) -> bool:
+    """判断 Google 是否把加入邀请跳转到了错误页。"""
+    url = str(getattr(response, "url", "")).lower()
+    return "/family/join/error" in url
+
+
+def _is_family_region_mismatch(response: httpx.Response) -> bool:
+    """判断加入错误是否由主号、子号所在国家/地区不一致导致。"""
+    if not _is_family_join_error(response):
+        return False
+
+    text = re.sub(r"\s+", " ", str(getattr(response, "text", "")).casefold())
+    return any(
+        marker in text
+        for marker in (
+            "not in the same country",
+            "same country as the person who invited you",
+            "different country",
+            "不同国家",
+            "同一国家",
+            "同じ国",
+            "異なる国",
+            "같은 국가",
+            "다른 국가",
+        )
+    )
+
+
+def _raise_for_google_access_error(response: httpx.Response) -> None:
+    """把 Google 重定向页面转换为可区分的业务异常。"""
+    if _is_google_auth_redirect(response):
+        raise TokenError("Google 登录状态已失效，请先重新登录该账号")
+    if _is_family_region_mismatch(response):
+        raise FamilyRegionMismatchError(
+            "Google 拒绝加入家庭组：主号和子号不在同一个国家/地区"
+        )
+    if _is_family_join_error(response):
+        raise FamilyJoinError("Google 拒绝加入家庭组，请在浏览器中查看具体原因")
 
 
 # ── 工具函数 ──────────────────────────────────────────────
@@ -141,6 +205,7 @@ class FamilyAPI:
         """访问页面并提取 WIZ_global_data token (at, f.sid, bl)"""
         resp = self.client.get(f"{BASE_URL}{source_path}")
         resp.raise_for_status()
+        _raise_for_google_access_error(resp)
         self._tokens = extract_tokens(resp.text)
         if "at" not in self._tokens:
             raise TokenError(f"无法从 {source_path} 提取 XSRF token")
@@ -298,15 +363,59 @@ class FamilyAPI:
                 "invitation_id": invitation_id,
             })
 
+        current_user_id = data[2] if len(data) > 2 else None
+        is_admin = bool(current_user_id) and any(
+            str(member.get("user_id") or "") == str(current_user_id)
+            and member["role"] == ROLE_ADMIN
+            and not member["pending"]
+            for member in members
+        )
+
         return {
             "has_family": True,
             "members": members,
             "member_count": sum(1 for m in members if not m["pending"]),
-            "current_user_id": data[2],
-            "is_admin": bool(data[4]),
+            "current_user_id": current_user_id,
+            "is_admin": is_admin,
             "family_group_id": data[0][8] if len(data[0]) > 8 else None,
             "remaining_slots": data[3],
         }
+
+    @staticmethod
+    def _current_user_member(members_info: dict | None) -> dict | None:
+        """返回当前账号在家庭组中的已接受成员记录。"""
+        if not members_info or not members_info.get("has_family"):
+            return None
+        current_user_id = members_info.get("current_user_id")
+        if not current_user_id:
+            return None
+        for member in members_info.get("members", []):
+            if (
+                str(member.get("user_id") or "") == str(current_user_id)
+                and not member.get("pending")
+            ):
+                return member
+        return None
+
+    def _wait_for_current_membership(
+        self,
+        timeout: float = 4.0,
+        poll_interval: float = 0.5,
+    ) -> dict | None:
+        """轮询确认当前账号已实际加入家庭组。
+
+        SZ903d 成功时有时返回空结果或不返回 family_group_id。以
+        query_members 的实际成员关系为准，避免把已成功加入误报为失败。
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            members_info = self.query_members()
+            if self._current_user_member(members_info):
+                return members_info
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(max(0.05, poll_interval), remaining))
 
     def create_family(self) -> bool:
         """创建家庭组 (nKULBd → Wffnob → c5gch)"""
@@ -358,6 +467,7 @@ class FamilyAPI:
     def accept_invite(self) -> dict:
         """接受待处理的家庭组邀请 (SZ903d)"""
         resp = self.client.get(f"{BASE_URL}/family/pendinginvitations")
+        _raise_for_google_access_error(resp)
         html = resp.text
 
         # Google 会用 HTML 实体编码 URL (&#47; = /), 先解码再匹配
@@ -374,6 +484,13 @@ class FamilyAPI:
                 token = m.group(1)
 
         if not token:
+            members_info = self._wait_for_current_membership(timeout=1.0)
+            if members_info:
+                return {
+                    "success": True,
+                    "family_group_id": members_info.get("family_group_id"),
+                    "already_joined": True,
+                }
             raise NoInvitationError("pendinginvitations 页面未找到邀请链接")
 
         join_path = f"/family/join/t/{token}"
@@ -395,13 +512,29 @@ class FamilyAPI:
             except (IndexError, TypeError):
                 pass
 
-        # HTTP 200 但无 family_group_id 说明加入失败 (地区不同、账号受限等)
-        if r["status_code"] == 200 and not family_group_id:
-            return {"success": False, "family_group_id": None,
-                    "error": "加入失败, 可能与管理员不在同一国家/地区"}
+        if r["status_code"] != 200:
+            return {
+                "success": False,
+                "family_group_id": family_group_id,
+                "error": f"接受邀请失败 (HTTP {r['status_code']})",
+            }
 
-        return {"success": r["status_code"] == 200 and bool(family_group_id),
-                "family_group_id": family_group_id}
+        if family_group_id:
+            return {"success": True, "family_group_id": family_group_id}
+
+        # SZ903d 成功时可能不返回 family_group_id，继续用实际成员关系确认。
+        members_info = self._wait_for_current_membership()
+        if members_info:
+            return {
+                "success": True,
+                "family_group_id": members_info.get("family_group_id"),
+            }
+
+        return {
+            "success": False,
+            "family_group_id": None,
+            "error": "加入家庭组操作未确认生效，请稍后点击同步刷新家庭组状态",
+        }
 
     # ── 需要 rapt token 的操作 ──
 

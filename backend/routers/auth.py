@@ -6,6 +6,7 @@ from deps import (
     get_auth_service,
 )
 from models.schemas import LoginRequest, SetPasswordRequest, TokenResponse
+from routers.environment import require_local
 from services.auth import AuthService
 
 router = APIRouter(prefix="/auth", tags=["认证"])
@@ -17,7 +18,7 @@ async def check_setup(auth: AuthService = Depends(get_auth_service)):
     return {"has_password": auth.has_master_password()}
 
 
-@router.post("/setup", response_model=TokenResponse)
+@router.post("/setup", response_model=TokenResponse, dependencies=[Depends(require_local)])
 async def setup_password(
     request: SetPasswordRequest,
     auth: AuthService = Depends(get_auth_service),

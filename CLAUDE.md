@@ -20,7 +20,7 @@ backend/
 ├── app.py                      # FastAPI 入口，注册所有路由
 ├── config.py                   # 配置项 (JWT, 数据库, CORS, 服务器)
 ├── deps.py                     # 依赖注入 (JWT 验证, AppState)
-├── run.py                      # 启动入口: uv run python run.py [--reload]
+├── run.py                      # 后端容器内服务入口
 ├── models/
 │   ├── database.py             # SQLAlchemy 引擎 + SessionLocal
 │   ├── orm.py                  # ORM 模型 (Account, Group, Config, BrowserProfile, SmsProvider, SmsActivation)
@@ -133,16 +133,11 @@ frontend/src/
 >
 > **配置统一**: 所有跨层配置读取走 `services/runtime_config.py` (30s TTL 缓存); `services/` 不再反向 import `routers/`。
 
-## 环境变量
+## 环境配置
 
-| 变量                       | 默认值                  | 说明                    |
-| -------------------------- | ----------------------- | ----------------------- |
-| `GAM_DATABASE_URL`         | 见 `.env.example`       | 数据库连接串            |
-| `GAM_SECRET_KEY`           | 见 `.env.example`       | JWT 签名密钥            |
-| `GAM_TOKEN_EXPIRE_MINUTES` | `480`                   | Token 有效期（分钟）    |
-| `GAM_CORS_ORIGINS`         | `http://localhost:5173` | CORS 允许的源，逗号分隔 |
-| `GAM_HOST`                 | `127.0.0.1`             | 服务监听地址            |
-| `GAM_PORT`                 | `8000`                  | 服务监听端口            |
+- 由 Docker Compose 自动连接 PostgreSQL 容器，登录后在「环境配置」中管理启动参数。
+- 应用设置位于后端配置卷 `/app/.accops/environment.json`；数据库内运行时设置仍由 `services/runtime_config.py` 管理。
+- 默认入口 127.0.0.1:17894，仅发布前端。Nginx 代理 API 与 WebSocket，后端和数据库仅在容器网络访问。
 
 ---
 
@@ -416,78 +411,13 @@ cookies 过期时的自动恢复机制 (4 级回退):
 
 ### 启动项目
 
-**一键启动（推荐）：**
-
 ```bash
-./start.sh        # 杀残留 → 启后端 → 启前端 → 健康检查
-./stop.sh         # 停止所有服务
-tail -f /tmp/accops-backend.log    # 查看后端日志
-tail -f /tmp/accops-frontend.log   # 查看前端日志
+./start.sh                 # Docker Compose 构建并启动三个服务
+./stop.sh                  # 移除容器和网络，不删除卷
+./stop.sh && ./start.sh    # 应用已保存设置
+docker compose logs -f --tail=100
 ```
 
-脚本位于项目根目录，会自动处理残留进程、`.browser_profiles` 排除、健康检查。
-
----
-
-**手动启动（需要独立控制时）：**
-
-步骤 1 — 杀残留进程：
-
-```bash
-pkill -9 -f "uvicorn app:app" 2>/dev/null; pkill -9 -f "run.py" 2>/dev/null; pkill -9 -f "node.*vite" 2>/dev/null; sleep 1
-```
-
-> `lsof | xargs kill` 杀不干净 StatReload 子进程，**必须用 `pkill -f` 按进程名杀**。
-
-步骤 2 — 启动后端：
-
-```bash
-cd backend && uv run uvicorn app:app --host 127.0.0.1 --port 8000 --reload --reload-exclude ".browser_profiles"
-```
-
-> ⚠️ 不要用 `uv run python run.py --reload`，StatReload 主进程和子进程竞争端口，被杀后容易残留。直接用 `uvicorn` 命令更可靠。
-> 必须加 `--reload-exclude ".browser_profiles"`，否则清理缓存时文件变化会触发 reload 导致 crash。
-
-步骤 3 — 启动前端：
-
-```bash
-cd frontend && pnpm dev
-```
-
-步骤 4 — 验证：
-
-```bash
-curl -s http://localhost:8000/docs | head -5   # 后端：应返回 HTML
-curl -s http://localhost:5173 | head -5        # 前端：应返回 HTML
-```
-
-### 服务地址
-
-| 服务               | 地址                       |
-| ------------------ | -------------------------- |
-| 后端 API           | http://localhost:8000      |
-| API 文档 (Swagger) | http://localhost:8000/docs |
-| 前端               | http://localhost:5173      |
-
-### 端口说明
-
-| 端口   | 用途                   |
-| ------ | ---------------------- |
-| `8000` | FastAPI 后端 (Uvicorn) |
-| `5173` | Vite 前端开发服务器    |
-| `5432` | PostgreSQL 数据库      |
-
-### 停止服务
-
-```bash
-./stop.sh
-# 或手动:
-pkill -9 -f "uvicorn app:app" 2>/dev/null; pkill -9 -f "node.*vite" 2>/dev/null
-```
-
-### 注意事项
-
-- **不要用 `run.py --reload`** — StatReload 主进程和子进程共享端口 fd，被杀后残留子进程会持续占用端口，导致 `Address already in use`
-- **不要用 `lsof | xargs kill`** — 杀不干净 StatReload 的多个子进程，用 `pkill -9 -f` 按进程名匹配
-- Google 自动登录强制 `headless=False`，服务器环境需配合 Xvfb
-- 数据库迁移在应用启动时通过 Alembic 自动执行
+- 只使用仓库根目录的 Docker Compose 脚本启停，不要在宿主机拉起 uvicorn、Vite 或 PostgreSQL。
+- 首次访问默认地址 http://127.0.0.1:17894 设置主密码。数据库连接使用 Compose 内网，空库建表并标记 Alembic head，已有库执行迁移。
+- 开发调试见 [维护与扩展指南](docs/MAINTENANCE_GUIDE.md)。

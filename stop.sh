@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# AccOps 停止脚本
-# 用法: ./stop.sh
-
-echo "==> 停止后端 / 前端"
-pkill -9 -f "uvicorn app:app" 2>/dev/null && echo "   后端已停" || echo "   后端未在运行"
-pkill -9 -f "run.py"          2>/dev/null
-pkill -9 -f "node.*vite"      2>/dev/null && echo "   前端已停" || echo "   前端未在运行"
-echo "✅ 停止完成"
+# 只移除本项目的容器和网络，保留 PostgreSQL、配置等命名卷。
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+if ! docker compose version >/dev/null 2>&1; then
+  echo '请安装 Docker 和 Docker Compose 插件。' >&2
+  exit 1
+fi
+docker compose -f docker-compose.yml down
+echo 'AccOps 已停止，数据库和配置卷已保留。'

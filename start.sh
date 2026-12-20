@@ -1,71 +1,40 @@
 #!/usr/bin/env bash
-# AccOps 一键启动脚本
-# 用法: ./start.sh
-#
-# 行为:
-#   1. 杀掉遗留的 uvicorn / vite 进程
-#   2. 后台启动后端 (http://127.0.0.1:$BACKEND_PORT)
-#   3. 后台启动前端 (http://127.0.0.1:$FRONTEND_PORT)
-#   4. 健康检查 + 打印日志路径 + disown 使进程脱离终端常驻
-#
-# 端口可通过环境变量覆盖: BACKEND_PORT / FRONTEND_PORT
-# 日志: /tmp/accops-backend.log / /tmp/accops-frontend.log
-# 停止: ./stop.sh
+# 只在 Docker 中构建和运行 AccOps，不要求宿主机安装 Python 或 Node。
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
 
-set -u
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-BACKEND_LOG=/tmp/accops-backend.log
-FRONTEND_LOG=/tmp/accops-frontend.log
-BACKEND_PORT="${BACKEND_PORT:-17893}"
-FRONTEND_PORT="${FRONTEND_PORT:-17894}"
+compose() { docker compose -f docker-compose.yml "$@"; }
 
-# 非交互 bash 下 .zshrc 的 PATH 不会加载，兜底补上 uv / pnpm 所在路径
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:$HOME/.npm-global/bin:/usr/local/bin:$PATH"
-
-# 让前端通过环境变量感知后端端口（vite.config.ts / config.ts 都会读）
-export VITE_DEV_PROXY_TARGET="http://127.0.0.1:${BACKEND_PORT}"
-# 让后端 CORS 放行前端端口
-export GAM_CORS_ORIGINS="${GAM_CORS_ORIGINS:-http://localhost:${FRONTEND_PORT},http://127.0.0.1:${FRONTEND_PORT}}"
-export GAM_PORT="${GAM_PORT:-$BACKEND_PORT}"
-
-echo "==> 杀掉遗留进程"
-pkill -9 -f "uvicorn app:app" 2>/dev/null || true
-pkill -9 -f "run.py"          2>/dev/null || true
-pkill -9 -f "node.*vite"      2>/dev/null || true
-sleep 1
-
-echo "==> 启动后端 (端口: $BACKEND_PORT, 日志: $BACKEND_LOG)"
-cd "$ROOT/backend"
-nohup uv run uvicorn app:app \
-  --host 127.0.0.1 --port "$BACKEND_PORT" \
-  --reload --reload-exclude ".browser_profiles" \
-  > "$BACKEND_LOG" 2>&1 &
-BACKEND_PID=$!
-disown "$BACKEND_PID" 2>/dev/null || true
-
-echo "==> 启动前端 (端口: $FRONTEND_PORT, 日志: $FRONTEND_LOG)"
-cd "$ROOT/frontend"
-nohup pnpm dev --port "$FRONTEND_PORT" --strictPort > "$FRONTEND_LOG" 2>&1 &
-FRONTEND_PID=$!
-disown "$FRONTEND_PID" 2>/dev/null || true
-
-echo "==> 等待服务就绪..."
-sleep 4
-
-BACKEND_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${BACKEND_PORT}/docs" || echo "000")
-FRONTEND_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${FRONTEND_PORT}" || echo "000")
-
-echo
-echo "后端  pid=$BACKEND_PID  http://127.0.0.1:${BACKEND_PORT}  [$BACKEND_CODE]"
-echo "前端  pid=$FRONTEND_PID  http://127.0.0.1:${FRONTEND_PORT}  [$FRONTEND_CODE]"
-
-if [[ "$BACKEND_CODE" != "200" || "$FRONTEND_CODE" != "200" ]]; then
-  echo
-  echo "⚠️  有服务未就绪，查看日志排查:"
-  echo "    tail -f $BACKEND_LOG"
-  echo "    tail -f $FRONTEND_LOG"
+if ! docker compose version >/dev/null 2>&1; then
+  echo '请安装 Docker 和支持 up --wait 的 Docker Compose 插件。' >&2
+  exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+  echo '无法访问 Docker Engine，请先启动 Docker 或检查当前 Docker 上下文。' >&2
   exit 1
 fi
 
-echo
-echo "✅ 启动完成"
+compose build
+# 宿主端口在创建容器时确定。先从后端配置卷读取页面保存的值；临时覆盖不会写回。
+if [[ -z "${FRONTEND_PORT:-}" ]]; then
+  FRONTEND_PORT="$(compose run --rm --no-deps -T --entrypoint python backend \
+    -c 'from config import ACTIVE; print(ACTIVE.frontend_port)')"
+fi
+if [[ ! "$FRONTEND_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( FRONTEND_PORT > 65535 || FRONTEND_PORT == 17893 )); then
+  echo '前端端口必须为 1 至 65535 之间的整数，且不能与后端端口 17893 相同。' >&2
+  exit 1
+fi
+export FRONTEND_PORT
+
+if ! compose up -d --wait --wait-timeout 180; then
+  compose ps -a >&2 || true
+  echo 'AccOps 启动失败，请运行 docker compose logs --tail=100 查看日志。' >&2
+  exit 1
+fi
+compose ps
+address="$(compose port frontend 8080)"
+printf 'AccOps 已启动：http://%s\n' "$address"
+compose exec -T backend sh -c '
+  if [ -s /app/.accops/recovery-code ]; then
+    printf "数据库连接失败，请在页面输入本次恢复码：%s\n" "$(cat /app/.accops/recovery-code)"
+  fi'

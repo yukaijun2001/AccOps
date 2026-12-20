@@ -7,6 +7,7 @@ import {
   TeamOutlined,
   LogoutOutlined,
   SettingOutlined,
+  ControlOutlined,
   PhoneOutlined,
   DesktopOutlined,
   SunOutlined,
@@ -30,6 +31,7 @@ const menuItems = [
   { key: 'groups', icon: <TeamOutlined />, label: '分组管理' },
   { key: 'sms', icon: <PhoneOutlined />, label: '接码管理' },
   { key: 'settings', icon: <SettingOutlined />, label: '系统设置' },
+  { key: 'environment', icon: <ControlOutlined />, label: '环境配置' },
 ];
 
 const pageTitles: Record<string, string> = {
@@ -38,6 +40,7 @@ const pageTitles: Record<string, string> = {
   groups: '分组管理',
   sms: '接码管理',
   settings: '系统设置',
+  environment: '环境配置',
 };
 
 const menuKeyToPath: Record<string, string> = {
@@ -46,6 +49,7 @@ const menuKeyToPath: Record<string, string> = {
   groups: '/groups',
   sms: '/sms',
   settings: '/settings',
+  environment: '/environment',
 };
 
 const themeModeOptions = [

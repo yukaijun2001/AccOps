@@ -4,6 +4,7 @@ import zhCN from 'antd/locale/zh_CN'
 import { RouterProvider } from 'react-router-dom'
 
 import ErrorBoundary from '@/components/ErrorBoundary'
+import EnvironmentGate from '@/features/settings/EnvironmentGate'
 import { AutomationProvider } from '@/contexts/AutomationProvider'
 import LoginPage from '@/pages/LoginPage'
 import { createRouter } from '@/router'
@@ -55,11 +56,13 @@ function AppInner() {
   return (
     <ConfigProvider locale={zhCN} theme={themeConfig}>
       <AntApp>
-        <AppContent
-          token={token}
-          onLogout={handleLogout}
-          onLoginSuccess={handleLoginSuccess}
-        />
+        <EnvironmentGate onSetup={handleLogout}>
+          <AppContent
+            token={token}
+            onLogout={handleLogout}
+            onLoginSuccess={handleLoginSuccess}
+          />
+        </EnvironmentGate>
       </AntApp>
     </ConfigProvider>
   )

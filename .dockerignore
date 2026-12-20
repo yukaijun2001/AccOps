@@ -1,0 +1,20 @@
+# Only transfer application build inputs; exclude host state and local secrets.
+*
+!docker/
+!backend/
+!frontend/
+**/.env*
+**/.venv/
+**/.accops/
+**/__pycache__/
+**/.browser_profiles/
+**/.automation_logs/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.mypy_cache/
+**/node_modules/
+**/dist/
+**/*.log
+**/*.pyc
+**/*.local
+**/.DS_Store

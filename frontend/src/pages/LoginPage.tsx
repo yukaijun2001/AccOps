@@ -134,7 +134,7 @@ const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
           <div className="login-footer">
             <Text type="secondary" style={{ fontSize: 12 }}>
               <LockOutlined style={{ marginRight: 4 }} />
-              数据使用 AES-256 加密，仅存储在本地
+              主密码用于登录验证，请妥善保管
             </Text>
           </div>
         </Form>

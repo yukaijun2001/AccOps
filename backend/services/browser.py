@@ -44,6 +44,70 @@ logger = logging.getLogger(__name__)
 PROFILES_DIR = Path(__file__).resolve().parent.parent / ".browser_profiles"
 
 
+def _wait_for_login_success(page, email: str, timeout: float = 20.0,
+                            poll_interval: float = 0.5) -> bool:
+    """轮询 Google 登录后的重定向，直到确认目标账号已登录。
+
+    密码提交后 Google 可能先停在 ``RotateCookiesPage``、
+    ``ServiceLogin`` 或短暂的 ``challenge`` URL，随后才回到
+    ``myaccount.google.com``。一次性读取 URL 会产生“登录失败”的假阴性。
+    该函数只读取当前页面状态，不执行额外导航；超时后再做一次头像兜底检查。
+    """
+    target = (email or "").strip().casefold()
+    deadline = time.monotonic() + max(0.0, timeout)
+
+    def _snapshot() -> tuple[str, str]:
+        try:
+            url = safe_url(page)
+        except Exception:
+            url = ""
+        try:
+            html = (page.html or "").casefold()
+        except Exception:
+            html = ""
+        return url.casefold(), html
+
+    def _is_success(url: str, html: str) -> bool:
+        # 页面明确带目标账号身份时，myaccount 主页/子页均可视为成功。
+        has_identity = bool(target) and target in html
+        is_account_page = (
+            "myaccount.google.com" in url
+            and "account/about" not in url
+            and "signin" not in url
+            and "sessionexpired" not in url
+        )
+        if is_account_page and (has_identity or not target):
+            return True
+
+        # 登录完成后的 Google 页面有时不是 myaccount（例如首页/服务页），
+        # 但页面 HTML 会包含目标账号身份。排除登录和验证中的 URL。
+        return (
+            "google.com" in url
+            and has_identity
+            and not any(marker in url for marker in
+                        ("/signin", "challenge", "sessionexpired",
+                         "rotatecookiespage"))
+        )
+
+    while True:
+        url, html = _snapshot()
+        if _is_success(url, html):
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(max(0.05, poll_interval), max(0.0, deadline - time.monotonic())))
+
+    # 最后的可见账号菜单检查，兼容页面 HTML 暂未包含邮箱但已完成登录的情况。
+    try:
+        avatar = (
+            safe_ele(page, "@aria-label=Google Account", timeout=2)
+            or safe_ele(page, "img.gb_q", timeout=1)
+        )
+    except Exception:
+        avatar = None
+    return bool(avatar)
+
+
 @dataclass
 class BrowserInstance:
     """运行中的浏览器实例"""
@@ -251,6 +315,11 @@ class BrowserManager:
         co.set_address(f"127.0.0.1:{port}")
         co.set_argument("--lang", "en-US")
         co.set_user_data_path(str(data_dir))
+        # Docker's default seccomp profile blocks Chromium's user/PID namespace
+        # setup even when chromium-sandbox is installed.  Keep the fallback
+        # container-only: local development still uses Chromium's normal sandbox.
+        if os.environ.get("ACCOPS_DOCKER") == "1":
+            co.set_argument("--no-sandbox")
         if use_headless:
             co.headless()
 
@@ -736,22 +805,11 @@ def login_sync(page, email: str, password: str, totp_secret: str = "",
                 continue
         break
 
-    # 登录成功判断: 多种成功后的 URL 模式
-    url = safe_url(page)
-    ok = (
-        "myaccount" in url
-        or "speedbump" in url  # passkey 引导页 (跳过按钮可能未点到, 但登录已完成)
-        or "accounts.google.com/Default" in url
-        or url.rstrip("/") + "/" == "accounts.google.com/"
-        or ("signin" not in url and "challenge" not in url and "accounts.google.com" in url)
-        or "google.com" in url and "signin" not in url and "challenge" not in url
-    )
-    # 额外检查: 如果页面上有头像/用户菜单, 说明已登录
-    if not ok:
-        avatar = safe_ele(page, "@aria-label=Google Account", timeout=2) or safe_ele(page, "img.gb_q", timeout=1)
-        if avatar:
-            ok = True
-    logger.info(f"登录 {email}: {'OK' if ok else 'FAIL'}, URL: {url}")
+    # Google 在密码提交后经常会经历数次重定向（包括
+    # RotateCookiesPage/ServiceLogin）。不要只检查一次 URL；否则会把
+    # 最终已经登录成功、但尚未完成重定向的页面误判为失败。
+    ok = _wait_for_login_success(page, email)
+    logger.info("登录 %s: %s, URL: %s", email, "OK" if ok else "FAIL", safe_url(page))
     return ok
 
 

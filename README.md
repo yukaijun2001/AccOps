@@ -73,77 +73,57 @@
 | 前端 | React 19 · TypeScript · Ant Design 6 · Vite 7 |
 | 浏览器自动化 | DrissionPage |
 | HTTP RPC | httpx · Google `batchexecute` |
-| 安全 | JWT · bcrypt · AES-256-GCM |
+| 登录认证 | JWT · bcrypt |
 | 包管理 | uv (后端) · pnpm (前端) |
 
 ## Quick Start
 
-### 环境要求
+### Docker Compose 一键启停
 
-- Python 3.11+
-- Node.js 18+
-- PostgreSQL
-- Chrome / Chromium
-
-### 1. 克隆项目
+只需 Bash、已启动的 Docker Engine 和支持 `up --wait` 的 Docker Compose v2.20+。宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。在仓库根目录执行：
 
 ```bash
-git clone https://github.com/Xbang0222/AccOps.git
-cd AccOps
+./start.sh                # 构建镜像，启动服务并等待健康检查
+./stop.sh                 # 移除本项目的容器和网络，保留数据卷
+./stop.sh && ./start.sh   # 重启并应用页面保存的配置
 ```
 
-### 2. 配置环境变量
+打开 [http://127.0.0.1:17894](http://127.0.0.1:17894)（改过端口时以启动输出为准）。首次启动会自动创建数据库、生成随机密码、建表并配置 JWT 密钥。**首次访问只需要设置主密码**，后续使用主密码登录。
+
+| 服务 | 说明 |
+|---|---|
+| `frontend` | Nginx 提供 React 静态资源并反代 API 和 WebSocket，仅发布 `127.0.0.1:17894 → 8080`。 |
+| `backend` | FastAPI 在 Compose 网络的 `backend:17893` 监听，不发布宿主机端口。 |
+| `postgres` | PostgreSQL 17，内网地址 `postgres:5432`，数据库名 `accops`，不发布宿主机端口。 |
+
+查看状态和日志：
 
 ```bash
-cp backend/.env.example backend/.env
-# 编辑 backend/.env 填入你的配置
+docker compose ps
+docker compose logs -f --tail=100 backend frontend postgres
 ```
-
-### 3. 启动后端
-
-```bash
-cd backend
-uv sync
-uv run python run.py
-```
-
-API 文档：http://localhost:8000/docs
-
-### 4. 启动前端
-
-```bash
-cd frontend
-pnpm install
-pnpm dev
-```
-
-访问：http://localhost:5173
-
-### 5. 首次使用
-
-1. 打开 http://localhost:5173
-2. 设置主密码（用于 JWT 认证和数据加密，**无法找回**）
-3. 添加 Google 账号（手动或批量导入）
-4. 创建分组，设置主号
 
 ## Configuration
 
-所有配置通过 `backend/.env` 文件管理：
+### 环境配置
 
-```bash
-cp backend/.env.example backend/.env
-```
+登录后进入侧栏 **环境配置**，数据库地址及容器内网端口由 Compose 管理，无需填写。敏感字段只显示是否已设置，留空保留原值。
 
-| 变量 | 必填 | 说明 |
-|------|:---:|------|
-| `GAM_DATABASE_URL` | ✅ | PostgreSQL 连接串 |
-| `GAM_SECRET_KEY` | ✅ | JWT 签名密钥（随机字符串） |
-| `GAM_OAUTH_CLIENT_ID` | ✅ | Google OAuth Client ID |
-| `GAM_OAUTH_CLIENT_SECRET` | ✅ | Google OAuth Client Secret |
-| `GAM_TOKEN_EXPIRE_MINUTES` | | Token 有效期，默认 `480` 分钟 |
-| `GAM_CORS_ORIGINS` | | CORS 允许源，默认 `http://localhost:5173` |
-| `GAM_HOST` | | 监听地址，默认 `127.0.0.1` |
-| `GAM_PORT` | | 监听端口，默认 `8000` |
+| 配置项 | 生效方式 |
+|---|---|
+| 前端宿主机端口、CORS 来源 | 保存后执行 `./stop.sh && ./start.sh`，脚本会从配置卷读取端口，API 和 WebSocket 自动跟随。 |
+| JWT 签名密钥 | 默认随机生成；可手动设置至少 32 个字符，重启后需重新登录。 |
+| 登录有效期 | 默认 480 分钟；保存后对新签发的令牌生效。 |
+| OAuth Client ID、Client Secret | 按需填写，重启后生效。 |
+
+端口被占用时可以用 `FRONTEND_PORT=18001 ./start.sh` 临时改端口，登录后在页面修正持久配置。该变量只覆盖本次启动，不会写回配置卷。
+
+### 数据与恢复
+
+- `./stop.sh` 保留所有命名卷。备份或恢复时请成套处理 `postgres-data`（数据库）、`db-secret`（数据库密码）和 `app-config`（环境设置及签名密钥）。另有 `browser-profiles`、`automation-logs` 保存浏览器配置和日志。
+- 不要用 `docker compose down -v` 代替停止脚本，否则会删除数据和设置。
+- 宿主机的 `backend/.env` 和 `.accops/` 不会挂入容器。旧部署的数据不会自动迁移。已有数据库需另行备份和迁移；不要把空容器库当作旧库。
+- 如果后端已启动但数据库初始化失败，先检查 `docker compose logs backend postgres`。排除故障后在前端「修复数据库连接」输入本次启动脚本显示的恢复码重试。不要单独删除数据库密码卷。
 
 ### 运行时设置
 
@@ -213,9 +193,12 @@ cp backend/.env.example backend/.env
 ## Project Structure
 
 ```
+start.sh / stop.sh              # Docker Compose 启动、停止
+docker-compose.yml              # 容器、网络、健康检查和持久卷
+docker/                         # 三个 Dockerfile、容器入口和 Nginx 配置
 backend/
 ├── app.py                      # FastAPI 入口
-├── config.py                   # 环境变量配置 (.env 自动加载)
+├── config.py                   # 启动配置与持久化设置
 ├── core/constants.py           # 全局常量 (选择器、RPC ID、OAuth)
 ├── models/
 │   ├── orm.py                  # ORM 模型 (Account, Group, BrowserProfile...)
@@ -231,6 +214,7 @@ backend/
 │   ├── browser.py              # 浏览器配置 + 缓存管理
 │   ├── sms.py                  # 接码管理
 │   ├── cliproxy.py             # CLIProxyAPI 凭证上传与连接测试
+│   ├── environment.py          # 初始化、恢复与环境配置
 │   └── settings.py             # 系统设置
 ├── services/
 │   ├── automation.py           # 自动化核心逻辑 (StepTracker + 自动化函数)
@@ -243,7 +227,7 @@ backend/
 │   ├── tag.py                  # 用户标签 CRUD (含关联账号计数)
 │   ├── cliproxy.py             # 批量上传 OAuth 凭证到 CLIProxyAPI 管理接口
 │   └── sms_api.py              # 接码平台 API (HeroSMS / SMS-Bus)
-└── utils/crypto.py             # AES-256-GCM 加密
+└── utils/crypto.py             # 主密码哈希校验
 
 frontend/src/
 ├── api/                        # Axios 客户端 + API 封装
@@ -267,10 +251,10 @@ frontend/src/
 ## Important Notes
 
 > [!CAUTION]
-> 首次登录需设置主密码，用于 JWT 认证及数据加密，**无法找回**，请妥善保管。
+> 首次登录需设置主密码，用于登录认证，**无法找回**，请妥善保管。
 
 > [!WARNING]
-> Google 登录不支持无头浏览器模式（会被反检测拦截）。服务器环境需配合 **Xvfb** 虚拟显示。
+> 后端容器已包含 Chromium 和 Xvfb 虚拟显示，不使用宿主机的浏览器或桌面。
 
 - 家庭组限制：最多 6 名成员（管理员 + 5 名额），成员 12 个月内只能切换一次
 - 敏感操作（退出/删除/移除）需要 **rapt token**（密码重验证），token 跨操作共享，几分钟内有效

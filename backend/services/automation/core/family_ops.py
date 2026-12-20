@@ -6,7 +6,14 @@ import logging
 from services.automation.core._shared import get_profile_id_from_page
 from services.automation.types import AutomationResult, StepTracker
 from services.browser import browser_manager, get_rapt_sync
-from services.family_api import FamilyAPI, NoInvitationError, RPCError, TokenError
+from services.family_api import (
+    FamilyAPI,
+    FamilyJoinError,
+    FamilyRegionMismatchError,
+    NoInvitationError,
+    RPCError,
+    TokenError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +100,22 @@ def accept_family_invite_sync(page, on_step=None, cancel_token=None) -> Automati
                 return tracker.result(False, error, step="accept")
     except NoInvitationError:
         return tracker.result(False, "没有待接受的邀请", step="no_invite")
-    except (TokenError, RPCError) as e:
+    except FamilyRegionMismatchError:
+        return tracker.result(
+            False,
+            "Google 家庭组要求主号和子号所在国家/地区一致。当前两个账号不在同一国家/地区，"
+            "请先将两个 Google 账号的国家/地区调整为一致，再重新接受邀请。",
+            step="region_mismatch",
+        )
+    except FamilyJoinError as e:
+        return tracker.result(False, str(e), step="join_error")
+    except TokenError:
+        return tracker.result(
+            False,
+            "Google 登录状态已失效，当前浏览器无法读取邀请。请先重新登录该子号浏览器，再接受邀请。",
+            step="auth_expired",
+        )
+    except RPCError as e:
         return tracker.result(False, str(e), step="rpc")
     except Exception as e:
         return tracker.result(False, f"异常: {e}", step="error")

@@ -8,48 +8,25 @@
 
 ---
 
-## 1. 本地开发与验证
+## 1. Docker 部署与验证
 
-### 后端
-
-```bash
-cd backend
-uv sync
-uv run python run.py --reload
-```
-
-验证：
+在仓库根目录执行 `./start.sh`。首次启动自动创建 PostgreSQL 数据库并建表，打开终端显示的页面设置主密码。前端和后端镜像在容器内构建，宿主机不需要 Python、Node.js 或 PostgreSQL。
 
 ```bash
-cd backend
-uv run python -m unittest discover -s tests -p "test_*.py"
-python3 -m compileall app.py config.py deps.py core models routers services utils
+docker compose config --quiet
+docker compose ps
+docker compose logs --tail=100 backend frontend postgres
+./stop.sh && ./start.sh
 ```
 
-### 前端
+Nginx 代理同源 API / WebSocket 到 `backend:17893`，PostgreSQL 仅在内网提供服务。宿主机前端端口由 `./start.sh` 在创建容器前读取配置卷确定；只执行 `docker compose restart` 不会更新端口映射。容器内后端端口和数据库地址为只读配置。
+
+前后端单元测试和静态检查可在开发工具链中单独执行，不需要启动本地服务：
 
 ```bash
-cd frontend
-pnpm install
-pnpm dev
+(cd backend && uv run --locked pytest -q)
+(cd frontend && pnpm install --frozen-lockfile && pnpm lint && pnpm test:run && pnpm build)
 ```
-
-说明：
-
-- 开发环境默认通过 Vite 代理访问后端，请优先保留同源 `/api` 方案。
-- 不要重新把 `VITE_API_BASE_URL` 或 `VITE_WS_BASE_URL` 写死成某个固定端口，除非有明确部署需求。
-- 后端端口变更时，优先改 `VITE_DEV_PROXY_TARGET`，而不是修改前端业务代码。
-
-验证：
-
-```bash
-cd frontend
-pnpm lint
-pnpm test:run
-pnpm build
-```
-
-如果前端访问地址变了，还需要同步检查后端 `GAM_CORS_ORIGINS` 是否包含当前来源。
 
 ---
 
@@ -140,10 +117,9 @@ pnpm build
 
 如果登录页报“无法连接服务器”，优先检查这几项：
 
-1. 前端开发服务器是否正常启动
-2. `VITE_DEV_PROXY_TARGET` 是否指向正确的后端地址
-3. 后端 `GAM_CORS_ORIGINS` 是否包含当前前端来源
-4. 是否有人把 `frontend/src/config.ts` 改回了写死地址
+1. 启动输出的前端地址，以及 `docker compose logs backend frontend`。
+2. 前端地址的 `/api/v1/environment/status` 是否正常返回；`ready=false` 表示需初始化或修复数据库。
+3. 检查 `docker compose ps` 及 Nginx 到 `backend:17893` 的代理。跨域访问时检查「环境配置」的允许来源。
 
 ### 3.2 WebSocket 自动化出错
 
@@ -245,8 +221,8 @@ pnpm build
 建议最少跑：
 
 ```bash
-cd backend && uv run python -m unittest discover -s tests -p "test_*.py"
-cd frontend && pnpm lint && pnpm test:run && pnpm build
+(cd backend && uv run --locked pytest -q)
+(cd frontend && pnpm lint && pnpm test:run && pnpm build)
 ```
 
 ---

@@ -7,7 +7,7 @@ import sys
 from logging.config import fileConfig
 from pathlib import Path
 
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import Connection, create_engine, pool
 
 from alembic import context
 
@@ -18,19 +18,15 @@ _backend_dir = str(Path(__file__).resolve().parents[1])
 if _backend_dir not in sys.path:
     sys.path.insert(0, _backend_dir)
 
-from config import DATABASE_URL  # noqa: E402
 from models.orm import Base  # noqa: E402
 
 # Alembic Config object — gives access to alembic.ini values.
 alembic_cfg = context.config
 
-# Override sqlalchemy.url from the application config so that
-# the database URL is always consistent (env var > default).
-alembic_cfg.set_main_option("sqlalchemy.url", DATABASE_URL)
-
-# Set up Python logging from the .ini file.
-if alembic_cfg.config_file_name is not None:
-    fileConfig(alembic_cfg.config_file_name)
+# 由应用调用时复用调用者的事务及日志，不从配置重新连接另一个库。
+connection = alembic_cfg.attributes.get("connection")
+if connection is None and alembic_cfg.config_file_name is not None:
+    fileConfig(alembic_cfg.config_file_name, disable_existing_loggers=False)
 
 # MetaData for autogenerate support.
 target_metadata = Base.metadata
@@ -42,9 +38,10 @@ def run_migrations_offline() -> None:
     Configures the context with just a URL (no Engine needed).
     Calls to context.execute() emit SQL to the script output.
     """
-    url = alembic_cfg.get_main_option("sqlalchemy.url")
+    from config import DATABASE_URL
+
     context.configure(
-        url=url,
+        url=DATABASE_URL,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -54,28 +51,19 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def run_migrations_online() -> None:
-    """Run migrations in 'online' mode.
-
-    Creates an Engine and associates a connection with the context.
-    """
-    connectable = engine_from_config(
-        alembic_cfg.get_section(alembic_cfg.config_ini_section, {}),
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
-
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-        )
-
-        with context.begin_transaction():
-            context.run_migrations()
+def run_migrations_online(conn: Connection) -> None:
+    context.configure(connection=conn, target_metadata=target_metadata)
+    with context.begin_transaction():
+        context.run_migrations()
 
 
 if context.is_offline_mode():
     run_migrations_offline()
+elif connection is not None:
+    run_migrations_online(connection)
 else:
-    run_migrations_online()
+    # CLI 直接传入 URL，避免 ConfigParser 对密码中的 % 编码做插值。
+    from config import DATABASE_URL
+
+    with create_engine(DATABASE_URL, poolclass=pool.NullPool).connect() as conn:
+        run_migrations_online(conn)

@@ -1,20 +1,41 @@
 """应用工厂 - FastAPI 应用 (RPC 版)"""
+
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 import config
-from models.database import run_migrations
-from routers import accounts, auth, automation, automation_ws, browser, cliproxy, dashboard, groups, settings, sms, tags
+from routers import (
+    accounts,
+    auth,
+    automation,
+    automation_ws,
+    browser,
+    cliproxy,
+    dashboard,
+    environment,
+    groups,
+    settings,
+    sms,
+    tags,
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    run_migrations()
-    yield
-    from services.browser import browser_manager
-    await browser_manager.stop_all()
+    state = app.state.environment = environment.EnvironmentState()
+    state.initialize()
+    try:
+        yield
+    finally:
+        from services.browser import browser_manager
+
+        state.code_file.unlink(missing_ok=True)
+        await browser_manager.stop_all()
 
 
 def create_app() -> FastAPI:
@@ -29,18 +50,27 @@ def create_app() -> FastAPI:
         expose_headers=["Content-Disposition"],
     )
 
-    app.include_router(auth.router,       prefix="/api/v1")
-    app.include_router(dashboard.router,  prefix="/api/v1")
-    app.include_router(accounts.router,   prefix="/api/v1")
-    app.include_router(groups.router,     prefix="/api/v1")
-    app.include_router(browser.router,   prefix="/api/v1")
-    app.include_router(automation.router, prefix="/api/v1")
-    app.include_router(automation_ws.ws_router, prefix="/api/v1")
-    app.include_router(settings.router,   prefix="/api/v1")
-    app.include_router(sms.router,        prefix="/api/v1")
-    app.include_router(tags.router,       prefix="/api/v1")
-    app.include_router(cliproxy.router,  prefix="/api/v1")
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # FastAPI 默认的 422 会回显输入，包括连接串、恢复码和密钥。
+        if request.url.path.endswith(("/environment/setup", "/settings/environment")):
+            return JSONResponse(status_code=422, content={"detail": "环境配置字段或格式不正确。"})
+        return await request_validation_exception_handler(request, exc)
 
+    app.include_router(environment.router, prefix="/api/v1")
+    business = APIRouter(dependencies=[Depends(environment.require_ready)])
+    business.include_router(auth.router)
+    business.include_router(dashboard.router)
+    business.include_router(accounts.router)
+    business.include_router(groups.router)
+    business.include_router(browser.router)
+    business.include_router(automation.router)
+    business.include_router(automation_ws.ws_router)
+    business.include_router(settings.router)
+    business.include_router(sms.router)
+    business.include_router(tags.router)
+    business.include_router(cliproxy.router)
+    app.include_router(business, prefix="/api/v1")
     return app
 
 

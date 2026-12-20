@@ -15,7 +15,7 @@ def auto_login_sync(page, email: str, password: str, totp_secret: str = "",
     """自动登录 Google 账号"""
     tracker = StepTracker("login", on_step)
 
-    tracker.step("打开登录页", "info", "accounts.google.com")
+    tracker.step("开始 Google 登录", "info", "accounts.google.com")
     if cancel_token:
         cancel_token.check()
     ok = login_sync(page, email, password, totp_secret, recovery_email, cancel_token=cancel_token)
@@ -23,7 +23,11 @@ def auto_login_sync(page, email: str, password: str, totp_secret: str = "",
     if ok:
         return tracker.result(True, f"登录成功: {email}")
     else:
-        return tracker.result(False, f"登录失败: {email}", step="login")
+        return tracker.result(
+            False,
+            "AccOps 未确认 Google 登录成功，具体原因未知。其他浏览器的登录状态不会同步到这里。",
+            step="login",
+        )
 
 
 def auto_login_and_get_cookies(

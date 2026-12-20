@@ -181,7 +181,8 @@ def update_account(
 @router.delete("/{account_id}")
 def delete_account(account_id: int, svc: AccountService = Depends(get_account_service)):
     """删除账号"""
-    svc.delete(account_id)
+    if not svc.delete(account_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
     return {"message": "账号删除成功"}
 
 

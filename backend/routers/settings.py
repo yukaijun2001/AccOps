@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from deps import verify_token
+from routers.environment import settings_router
 from services import runtime_config
 
 router = APIRouter(
@@ -11,6 +12,7 @@ router = APIRouter(
     tags=["系统设置"],
     dependencies=[Depends(verify_token)],
 )
+router.include_router(settings_router)
 
 
 class SettingsResponse(BaseModel):

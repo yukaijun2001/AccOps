@@ -57,7 +57,7 @@ class GroupSyncTests(unittest.TestCase):
                 subscription_status="ultra",
                 subscription_expiry="Mar 23, 2026",
             )
-            member = Account(email="member@gmail.com")
+            member = Account(email="member@gmail.com", is_family_pending=True)
             session.add_all([owner, member])
             session.flush()
 
@@ -81,9 +81,48 @@ class GroupSyncTests(unittest.TestCase):
 
         with self.session_scope() as session:
             member = session.query(Account).filter(Account.id == member_id).one()
+            group = session.query(Group).filter(Group.id == group_id).one()
             self.assertEqual(member.family_group_id, group_id)
+            self.assertFalse(member.is_family_pending)
+            self.assertEqual(group.member_count, 2)
             self.assertEqual(member.subscription_status, "ultra")
             self.assertEqual(member.subscription_expiry, "Mar 23, 2026")
+
+    def test_accept_action_clears_pending_for_already_linked_member(self) -> None:
+        with self.session_scope() as session:
+            owner = Account(
+                email="owner@gmail.com",
+                subscription_status="ultra",
+                subscription_expiry="Mar 23, 2026",
+            )
+            member = Account(email="member@gmail.com", is_family_pending=True)
+            session.add_all([owner, member])
+            session.flush()
+
+            group = Group(name="owner family", main_account_id=owner.id)
+            session.add(group)
+            session.flush()
+
+            owner.family_group_id = group.id
+            member.family_group_id = group.id
+            member_id = member.id
+            group_id = group.id
+
+        sync_group_after_action(
+            ACTION_FAMILY_ACCEPT,
+            member_id,
+            True,
+            "accepted",
+            session_factory=self.session_scope,
+        )
+
+        with self.session_scope() as session:
+            member = session.query(Account).filter(Account.id == member_id).one()
+            group = session.query(Group).filter(Group.id == group_id).one()
+            self.assertEqual(member.family_group_id, group_id)
+            self.assertFalse(member.is_family_pending)
+            self.assertEqual(group.member_count, 2)
+            self.assertEqual(member.subscription_status, "ultra")
 
     def test_remove_action_clears_family_state(self) -> None:
         with self.session_scope() as session:
