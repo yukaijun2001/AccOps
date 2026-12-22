@@ -29,6 +29,8 @@ import {
   EyeInvisibleOutlined,
   SearchOutlined,
   ClockCircleOutlined,
+  CompassOutlined,
+  ImportOutlined,
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -43,6 +45,7 @@ import {
 import type { Group, Account } from '@/types';
 import { getErrorMessage } from '@/utils/http';
 import { maskEmail } from '@/utils/mask';
+import { useOnboarding } from '@/features/onboarding/onboardingContext';
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -51,9 +54,11 @@ const GroupManagePage: React.FC = () => {
   const { message } = App.useApp();
   const { token } = antTheme.useToken();
   const navigate = useNavigate();
+  const { refresh: refreshOnboarding, openDrawer: openOnboardingDrawer } = useOnboarding();
   const [groups, setGroups] = useState<Group[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(false);
+  const [searchText, setSearchText] = useState('');
   const [modalVisible, setModalVisible] = useState(false);
   const [editingGroup, setEditingGroup] = useState<Group | null>(null);
   const [masked, setMasked] = useState(false);
@@ -99,6 +104,7 @@ const GroupManagePage: React.FC = () => {
   }, []);
 
   const handleSearchChange = (value: string) => {
+    setSearchText(value);
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
       void loadGroups(value);
@@ -129,6 +135,7 @@ const GroupManagePage: React.FC = () => {
           await deleteGroup(id);
           message.success('分组已删除');
           void loadGroups();
+          void refreshOnboarding({ silent: true });
         } catch {
           message.error('删除失败');
         }
@@ -167,6 +174,7 @@ const GroupManagePage: React.FC = () => {
       }
       setModalVisible(false);
       void loadGroups();
+      void refreshOnboarding({ silent: true });
     } catch (error: unknown) {
       message.error(getErrorMessage(error, '保存失败'));
     }
@@ -181,6 +189,7 @@ const GroupManagePage: React.FC = () => {
             placeholder="搜索邮箱（支持搜子号）"
             prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
             style={{ width: 260 }}
+            value={searchText}
             onChange={(e) => handleSearchChange(e.target.value)}
             allowClear
           />
@@ -203,7 +212,41 @@ const GroupManagePage: React.FC = () => {
       <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', minHeight: 0 }}>
         <Spin spinning={loading}>
           {groups.length === 0 && !loading ? (
-            <Empty description="暂无分组" style={{ marginTop: 60 }} />
+            searchText.trim() ? (
+              <Empty description="未找到匹配的分组" style={{ marginTop: 60 }} />
+            ) : (
+              <div className="onboarding-empty-card">
+                <Flex align="center" gap={8} style={{ marginBottom: 8 }}>
+                  <TeamOutlined style={{ fontSize: 18, color: '#722ed1' }} />
+                  <Text strong style={{ fontSize: 15 }}>
+                    还没有家庭组，先选一个美区主号建组吧
+                  </Text>
+                </Flex>
+                <Text type="secondary" style={{ display: 'block', fontSize: 12.5, marginBottom: 8 }}>
+                  Google 家庭组规则：每个家庭组最多包含 <Text strong>1 个管理员 + 5 个成员</Text>，且主号与成员需处于同一国家/地区（推荐统一美区 US）。
+                </Text>
+                <Text type="secondary" style={{ display: 'block', fontSize: 12, marginBottom: 12 }}>
+                  建组后点击卡片进入详情页，即可一键帮非美区账号改美区、批量邀请成员、自动接受邀请与统一换号。
+                </Text>
+                <Flex gap={8} wrap>
+                  <Button type="primary" icon={<PlusOutlined />} onClick={handleAdd}>
+                    创建第一个分组
+                  </Button>
+                  <Button
+                    icon={<ImportOutlined />}
+                    onClick={() => navigate('/accounts?action=import')}
+                  >
+                    去导入账号
+                  </Button>
+                  <Button
+                    icon={<CompassOutlined />}
+                    onClick={() => openOnboardingDrawer('checklist')}
+                  >
+                    查看新手引导
+                  </Button>
+                </Flex>
+              </div>
+            )
           ) : (
             <Row gutter={[16, 16]}>
               {groups.map((group) => {

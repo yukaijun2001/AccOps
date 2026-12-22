@@ -3,6 +3,7 @@ export * from './auth';
 export * from './accounts';
 export * from './groups';
 export * from './dashboard';
+export * from './onboarding';
 export * from './browser';
 export * from './automation';
 export * from './settings';

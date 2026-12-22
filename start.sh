@@ -26,7 +26,9 @@ if [[ ! "$FRONTEND_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( FRONTEND_PORT > 65535 || 
 fi
 export FRONTEND_PORT
 
-if ! compose up -d --wait --wait-timeout 180; then
+if ! compose up -d --wait --wait-timeout 180 postgres \
+  || ! compose up -d --force-recreate --no-deps --wait --wait-timeout 180 backend \
+  || ! compose up -d --force-recreate --no-deps --wait --wait-timeout 180 frontend; then
   compose ps -a >&2 || true
   echo 'AccOps 启动失败，请运行 docker compose logs --tail=100 查看日志。' >&2
   exit 1

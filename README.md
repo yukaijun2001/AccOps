@@ -11,6 +11,7 @@
 <p align="center">
   <a href="#features">功能</a> ·
   <a href="#quick-start">快速开始</a> ·
+  <a href="#novice-guide">零基础上手</a> ·
   <a href="#configuration">配置</a> ·
   <a href="#architecture">架构</a> ·
   <a href="#license">许可证</a>
@@ -20,17 +21,26 @@
 
 ## Features
 
+### 运营仪表盘与新设备引导
+- **运营总览仪表盘** — 一屏展示账号总量、美区覆盖率、家庭组剩余空位、运行中自动化任务、待处理异常提醒与 10 秒自动静默刷新
+- **新设备新手引导** — 面向零基础用户的 5 步自动打勾上手清单（基于数据库真实进度驱动），区分「必做 5 步」与「按需配置」，提供按需触发的界面聚光灯漫游（Tour）
+- **一键环境与 Google 自检** — 一键检测 PostgreSQL、内置 Chromium、Google 登录/付款中心连通性（毫秒级延迟）与 noVNC 远程桌面能力，异常时直接给出中文排查建议
+- **网页版远程桌面 (noVNC)** — 自动登录遇 Google 图片验证码或安全确认时，直接在网页里接管容器内浏览器手动通过，点「继续执行」自动续跑
+
 ### 账号管理
 - 邮箱、密码、辅助邮箱、2FA 密钥集中存储
 - 实时 TOTP 验证码生成与一键复制
 - 批量导入（支持多种格式，智能识别字段）
 - 服务端排序（按创建时间、邮箱等）
 - 使用状态追踪（`今日可复用` / `已用完`）
+- **家庭组归属与平铺/按组双视图** — 平铺列表直接标注管理员/成员关系与悬停高亮同组，点击家庭组标签可查看整组名单；切换到「按组」树形视图时管理员作父行、成员缩进展示，同组不被分页拆散
+- **纯 HTTP 地区探测与美区筛选** — 免开浏览器批量探测账号原生地区（识别美区 `US` / 其他地区 / 无付款资料），支持按地区筛选与手动标记
 - **用户自定义标签** — 多对多标签体系，按业务维度分类（如 VIP / 待处理）
 - **批量标签操作** — 选中多账号一键追加/替换/移除标签，替换/移除仅显示账号实际持有的标签
 
 ### 分组管理
 - 主号 + 子号分组体系，卡片列表 + 实时日志面板
+- **地区对齐 / 一键改美区** — 自动检测并切换非美区付款资料至美国 `US`（兼容多语言界面，自动处理旧广告订阅阻塞）
 - **统一换号** — 手动指定邮箱列表 → 移除旧子号 → 邀请 → Cookies RPC 接受 → Discover 全量同步
 - 移除子号自动标记 `retired`，便于识别已废弃账号
 
@@ -63,7 +73,7 @@
 - **错误边界** — 页面渲染错误优雅降级，不会白屏
 - **暗黑模式** — 三段式主题切换（跟随系统 / 浅色 / 深色）
 - **可拖拽列宽** — 账号表格支持 Excel 风格列宽调整
-- **浏览器缓存管理** — 可视化缓存占用，一键清理释放空间
+- **浏览器存储自动清理** — 可视化缓存占用，支持启动/定时自动清理与一键手动清理，防止长期运行撑爆磁盘
 
 ## Tech Stack
 
@@ -83,9 +93,8 @@
 只需 Bash、已启动的 Docker Engine 和支持 `up --wait` 的 Docker Compose v2.20+。宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。在仓库根目录执行：
 
 ```bash
-./start.sh                # 构建镜像，启动服务并等待健康检查
-./stop.sh                 # 移除本项目的容器和网络，保留数据卷
-./stop.sh && ./start.sh   # 重启并应用页面保存的配置
+./start.sh                # 构建镜像，启动或无损重启服务（应用页面保存的配置）
+./stop.sh                 # 停止并彻底删除本机的本项目容器、镜像、网络、数据库及本地运行数据
 ```
 
 打开 [http://127.0.0.1:17894](http://127.0.0.1:17894)（改过端口时以启动输出为准）。首次启动会自动创建数据库、生成随机密码、建表并配置 JWT 密钥。**首次访问只需要设置主密码**，后续使用主密码登录。
@@ -103,6 +112,42 @@ docker compose ps
 docker compose logs -f --tail=100 backend frontend postgres
 ```
 
+## Novice Guide
+
+### 新设备零基础 5 步上手
+
+首次部署并设置主密码登录后，**仪表盘顶部**会自动展示「新设备快速上手」卡片（随时也可以点击页面右上角 **使用引导** 打开侧边抽屉，或点击 **界面功能导览** 逐个高亮认识每个菜单）：
+
+1. **检查运行环境与 Google 连通性**
+   点击卡片里的 **一键检测环境**，确认 PostgreSQL、内置 Chromium、`accounts.google.com`、`payments.google.com` 和 noVNC 全部变绿。
+2. **批量导入你的第一批 Google 账号**
+   进入 **账号管理** → 点击导入图标，每行粘贴一个账号（用 `----` 或 `|` 分隔，最少只需 `邮箱----密码`，辅助邮箱和 2FA 密钥会自动识别）：
+   ```text
+   user01@example.com----MyPass123----recovery01@example.com----JBSWY3DPEHPK3PXP
+   user02@example.com----MyPass456----recovery02@example.com
+   ```
+3. **自动登录并保存 Cookies**
+   在账号列表中点击行内登录图标开始自动登录。如果遇到 Google 验证码或安全确认，点击右上角 **远程桌面**（或行内显示器图标），像操作自己电脑一样完成验证后点 **继续执行**，系统会自动保存 Cookies。
+4. **免开浏览器秒测账号地区（建议美区 US）**
+   Google 家庭组要求主号与成员在同一国家/地区。在 **账号管理** 顶部点击 **检测地区**，无需启动浏览器即可批量识别原生美区账号；已知地区的账号也可勾选后通过 **标地区** 手动标记。
+5. **创建家庭组并拉入成员**
+   进入 **分组管理** → **创建分组**，选择一个美区主号建组；进入分组详情页可对非美区账号一键改美区、批量邀请成员并自动接受邀请。回到 **账号管理** 右上角切换到 **按组** 视图即可一眼看清谁是谁的管理员与成员。
+
+> **哪些功能不用一开始就配？**
+> - **系统设置 → 改区/年龄认证默认卡**：只有需要把非美区号切到美区或触发年龄认证时才需要填写。
+> - **接码管理**：只有账号登录要求短信验证时才需要配置。
+> - **系统设置 → CLIProxyAPI**：只有需要把 OAuth 凭证同步到 CLIProxyAPI 时才需要填写。
+> - **环境配置**：Docker 启动已自动完成数据库与密钥初始化，一般保持默认即可。
+
+### 常见问题排查（新设备 FAQ）
+
+| 现象 | 排查与解决 |
+|---|---|
+| 自检提示「无法连接 Google」 | 确认宿主机可访问 Google；若使用本机代理软件，请勾选 **允许局域网连接 (Allow LAN)**；Docker 容器内访问宿主机代理请填写 `host.docker.internal:端口`（不要填 `127.0.0.1`）。 |
+| 自动登录卡在验证码 / 确认页 | 点击顶部 **远程桌面** 打开 noVNC 画面，手动完成图形验证或点击「继续/确认」，再点顶部按钮继续自动执行。 |
+| 改美区时绑卡被银行拒绝 | 属于常见现象：即使绑卡被拒，Google 付款资料的国家往往已经切换为美国 `US`，系统会自动进入付款设置复核地区状态。 |
+| 成员接受邀请提示地区不一致 | 先对主号与成员执行 **检测地区**，确保双方均为 `US`（或同一国家）后再邀请/接受。 |
+
 ## Configuration
 
 ### 环境配置
@@ -111,7 +156,7 @@ docker compose logs -f --tail=100 backend frontend postgres
 
 | 配置项 | 生效方式 |
 |---|---|
-| 前端宿主机端口、CORS 来源 | 保存后执行 `./stop.sh && ./start.sh`，脚本会从配置卷读取端口，API 和 WebSocket 自动跟随。 |
+| 前端宿主机端口、CORS 来源 | 保存后直接执行 `./start.sh`，脚本会从配置卷读取端口并无损重建前后端容器，API 和 WebSocket 自动跟随。 |
 | JWT 签名密钥 | 默认随机生成；可手动设置至少 32 个字符，重启后需重新登录。 |
 | 登录有效期 | 默认 480 分钟；保存后对新签发的令牌生效。 |
 | OAuth Client ID、Client Secret | 按需填写，重启后生效。 |
@@ -120,8 +165,8 @@ docker compose logs -f --tail=100 backend frontend postgres
 
 ### 数据与恢复
 
-- `./stop.sh` 保留所有命名卷。备份或恢复时请成套处理 `postgres-data`（数据库）、`db-secret`（数据库密码）和 `app-config`（环境设置及签名密钥）。另有 `browser-profiles`、`automation-logs` 保存浏览器配置和日志。
-- 不要用 `docker compose down -v` 代替停止脚本，否则会删除数据和设置。
+- **彻底清理**：`./stop.sh` 会删除本机的本项目容器、镜像、网络、PostgreSQL 数据库卷（`postgres-data`、`db-secret`、`app-config`、`browser-profiles`、`automation-logs`）以及宿主机本地运行目录，本机不保留任何与本项目相关的数据（不影响宿主机上其他 Docker 项目）。
+- **保留数据重启**：如果只是想应用新配置或新代码而不清空数据，请直接运行 `./start.sh`（或仅停止容器 `docker compose stop`）。
 - 宿主机的 `backend/.env` 和 `.accops/` 不会挂入容器。旧部署的数据不会自动迁移。已有数据库需另行备份和迁移；不要把空容器库当作旧库。
 - 如果后端已启动但数据库初始化失败，先检查 `docker compose logs backend postgres`。排除故障后在前端「修复数据库连接」输入本次启动脚本显示的恢复码重试。不要单独删除数据库密码卷。
 
@@ -134,6 +179,8 @@ docker compose logs -f --tail=100 backend frontend postgres
 | `debug_mode` | 调试模式：详细日志、截图、页面源码 |
 | `headless_mode` | 无头浏览器（自动登录时强制关闭，Google 会拦截） |
 | `age_verify_enabled` | 年龄认证开关（默认关闭） |
+| `auto_clean_storage` | 浏览器存储自动清理开关与策略配置 |
+| `onboarding_dismissed` | 是否收起仪表盘新手上手卡片（页面可随时切换） |
 | `default_sms_provider_id` | 默认接码提供商 |
 | `cliproxy_base_url` | CLIProxyAPI 部署地址（含 `https://`，不带尾斜杠） |
 | `cliproxy_api_key` | CLIProxyAPI Bearer 认证密钥 |
@@ -205,22 +252,27 @@ backend/
 │   └── schemas.py              # Pydantic 请求/响应模型
 ├── routers/
 │   ├── accounts.py             # 账号管理 (CRUD + 排序 + 标签筛选 + 批量标签)
+│   ├── dashboard.py            # 运营仪表盘聚合统计与异常提醒
+│   ├── onboarding.py           # 新设备新手引导状态 + 一键环境/Google 自检
+│   ├── payments.py             # 付款资料地区修改接口
 │   ├── groups.py               # 分组管理 (CRUD)
 │   ├── tags.py                 # 用户自定义标签 CRUD
 │   ├── automation.py           # 自动化 REST API (登录/家庭组操作)
 │   ├── automation_ws.py        # 自动化 WebSocket (实时步骤推送)
-│   ├── automation_swap.py      # 统一换号 (移除→选号→邀请→接受→同步)
-│   ├── automation_helpers.py   # WebSocket 基础设施 (步骤队列/任务轮询)
 │   ├── browser.py              # 浏览器配置 + 缓存管理
+│   ├── vnc.py                  # 容器远程桌面 (noVNC) 代理与状态
 │   ├── sms.py                  # 接码管理
 │   ├── cliproxy.py             # CLIProxyAPI 凭证上传与连接测试
 │   ├── environment.py          # 初始化、恢复与环境配置
 │   └── settings.py             # 系统设置
 ├── services/
-│   ├── automation.py           # 自动化核心逻辑 (StepTracker + 自动化函数)
-│   ├── automation_utils.py     # 自动化共享工具 (cookies保存/订阅同步)
+│   ├── automation/             # 自动化核心逻辑 (登录/家庭组/换号/步骤追踪)
 │   ├── browser.py              # DrissionPage 浏览器管理
 │   ├── family_api.py           # Google Family batchexecute RPC
+│   ├── region.py               # 纯 HTTP 账号地区探测（免浏览器）
+│   ├── payment_profile.py      # 付款资料地区切换与广告订阅解绑
+│   ├── storage_maintenance.py  # 浏览器缓存/日志自动清理调度
+│   ├── onboarding.py           # 新手引导状态聚合与环境/Google 自检
 │   ├── group_sync.py           # 家庭组与本地分组同步
 │   ├── oauth.py                # OAuth + 手机号验证
 │   ├── age_verification.py     # 年龄认证检测 + 信用卡自动填卡
@@ -232,10 +284,14 @@ backend/
 frontend/src/
 ├── api/                        # Axios 客户端 + API 封装
 ├── features/
+│   ├── dashboard/              # 运营总览 KPI / 家庭组容量 / 异常提醒 / 运行任务
+│   ├── onboarding/             # 新手引导卡片 / 抽屉 / 环境自检面板 / AntD Tour 漫游
+│   ├── family/                 # 家庭组归属展示与平铺/按组双视图工具
+│   ├── region/                 # 地区筛选与展示工具
 │   ├── automation/             # 自动化操作定义与展示
 │   ├── group-detail/           # 分组详情 (卡片 + 日志 + 换号操作)
 │   ├── settings/               # 系统设置组件 (StorageStatsCard)
-│   └── browser/                # 浏览器配置
+│   └── browser/                # 浏览器配置与 noVNC 远程桌面弹窗
 ├── pages/                      # 页面 (账号/分组/接码/设置)
 ├── components/
 │   ├── ErrorBoundary.tsx       # 错误边界 (渲染错误优雅降级)

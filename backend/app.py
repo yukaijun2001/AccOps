@@ -19,6 +19,7 @@ from routers import (
     dashboard,
     environment,
     groups,
+    onboarding,
     payments,
     settings,
     sms,
@@ -70,6 +71,7 @@ def create_app() -> FastAPI:
     business.include_router(dashboard.router)
     business.include_router(accounts.router)
     business.include_router(groups.router)
+    business.include_router(onboarding.router)
     business.include_router(browser.router)
     business.include_router(automation.router)
     business.include_router(automation_ws.ws_router)

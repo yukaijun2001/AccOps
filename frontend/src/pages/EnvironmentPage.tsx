@@ -60,8 +60,8 @@ function EnvironmentForm({ data, onSaved }: { data: Environment; onSaved: (next:
       {data.restart_required ? (
         <Alert type="warning" showIcon title="有已保存的配置等待重启"
           description={<Flex gap={12} wrap="wrap">
-            <Text code copyable>./stop.sh &amp;&amp; ./start.sh</Text>
-            <Text>重启后访问 <Text code>http://127.0.0.1:{data.frontend_port}</Text></Text>
+            <Text code copyable>./start.sh</Text>
+            <Text>直接重新运行即可无损重启并生效，重启后访问 <Text code>http://127.0.0.1:{data.frontend_port}</Text>（注意：./stop.sh 会清空所有容器、镜像与数据库数据）</Text>
           </Flex>} />
       ) : <Text type="secondary">登录有效期用于新签发的令牌，其余修改在下次启动服务时生效。</Text>}
 
@@ -102,7 +102,7 @@ function EnvironmentForm({ data, onSaved }: { data: Environment; onSaved: (next:
 
           <Card title={<Space><DatabaseOutlined />数据库与登录</Space>}>
             <Form.Item name="database_url" label={data.docker ? 'PostgreSQL 容器' : 'PostgreSQL 连接地址'}
-              extra={data.docker ? '由 Docker Compose 自动连接。数据库与后端仅在容器内网通信，停止服务会保留数据。' : '更换数据库不会迁移原数据。切换后将更新签名密钥，需要重新登录。'}>
+              extra={data.docker ? '由 Docker Compose 自动连接。数据库与后端仅在容器内网通信；无损重启请直接运行 ./start.sh，执行 ./stop.sh 会彻底清除本机容器、镜像与数据库所有数据。' : '更换数据库不会迁移原数据。切换后将更新签名密钥，需要重新登录。'}>
               {data.docker ? <Input readOnly /> :
                 <Input.Password autoComplete="new-password" placeholder={data.database_configured ? '已配置，留空保持不变' : 'postgresql://…'} />}
             </Form.Item>

@@ -20,6 +20,7 @@ import type { FilterValue, SorterResult } from 'antd/es/table/interface';
 import type { ResizeCallbackData } from 'react-resizable';
 import {
   ApartmentOutlined,
+  CompassOutlined,
   PlusOutlined,
   SearchOutlined,
   EnvironmentOutlined,
@@ -83,6 +84,8 @@ import ResizableTitle from '@/components/ResizableTitle';
 import { generateTOTP } from '@/utils/totp';
 import { downloadAccountsTxt } from '@/utils/exportAccount';
 import { useAutomation, useAutomationEvents } from '@/contexts/automationContext';
+import { useOnboarding } from '@/features/onboarding/onboardingContext';
+import { IMPORT_FORMAT_SAMPLE } from '@/features/onboarding/onboardingUtils';
 
 const { Text } = Typography;
 
@@ -116,7 +119,8 @@ function getInitialFamilyFilter(params: URLSearchParams): string {
 const AccountsPage: React.FC = () => {
   const { message: msg } = App.useApp();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { refresh: refreshOnboarding, openDrawer: openOnboardingDrawer } = useOnboarding();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
@@ -287,7 +291,13 @@ const AccountsPage: React.FC = () => {
       setFamilyFilter(nextFamily);
       setCurrentPage(1);
     }
-  }, [searchParams]);
+    if (searchParams.get('action') === 'import') {
+      setImportVisible(true);
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('action');
+      setSearchParams(nextParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   useEffect(() => {
     void loadBrowserStatus();
@@ -442,6 +452,7 @@ const AccountsPage: React.FC = () => {
           });
           void loadAccounts();
           void loadGroups();
+          void refreshOnboarding({ silent: true });
         } catch { msg.error('删除失败'); }
       },
     });
@@ -475,6 +486,7 @@ const AccountsPage: React.FC = () => {
       if (data.status === 'detected' || data.status === 'no_profile') {
         msg.success(`${record.email}：${data.message}`);
         void loadAccounts();
+        void refreshOnboarding({ silent: true });
       } else {
         msg.warning(`${record.email}：${data.message}`);
       }
@@ -500,6 +512,7 @@ const AccountsPage: React.FC = () => {
       } else if (data.us_count + data.other_count + data.no_profile_count > 0) {
         msg.success(data.message);
         void loadAccounts();
+        void refreshOnboarding({ silent: true });
       } else {
         msg.warning(data.message);
       }
@@ -521,6 +534,7 @@ const AccountsPage: React.FC = () => {
       const { data } = await batchUpdateRegion(ids, regionCode);
       msg.success(data.message);
       void loadAccounts();
+      void refreshOnboarding({ silent: true });
     } catch (error: unknown) {
       msg.error(getErrorMessage(error, '更新地区标记失败'));
     } finally {
@@ -643,6 +657,7 @@ const AccountsPage: React.FC = () => {
       else msg.error(data.message);
       if (data.success > 0) {
         setImportVisible(false); setImportText(''); void loadAccounts();
+        void refreshOnboarding({ silent: true });
       }
     } catch (error: unknown) {
       msg.error(getErrorMessage(error, '导入失败'));
@@ -740,6 +755,11 @@ const AccountsPage: React.FC = () => {
   const tableComponents = {
     header: { cell: ResizableTitle },
   };
+
+  const hasActiveFilters = Boolean(
+    searchText.trim() || tagFilter.length > 0 || familyFilter || regionFilter,
+  );
+  const showEmptyOnboarding = !loading && total === 0 && !hasActiveFilters;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -909,7 +929,39 @@ const AccountsPage: React.FC = () => {
 
       {/* 表格 */}
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-        <Table<AccountTableRow>
+        {showEmptyOnboarding ? (
+          <div className="onboarding-empty-card">
+            <Flex align="center" gap={8} style={{ marginBottom: 8 }}>
+              <ImportOutlined style={{ fontSize: 18, color: '#1677ff' }} />
+              <Text strong style={{ fontSize: 15 }}>
+                还没有账号，先导入第一批 Google 账号吧
+              </Text>
+            </Flex>
+            <Text type="secondary" style={{ display: 'block', fontSize: 12.5, marginBottom: 8 }}>
+              每行一个账号，用 <Text code>----</Text> 或 <Text code>|</Text> 隔开，最少只需「邮箱----密码」，辅助邮箱和 2FA 密钥系统会自动识别：
+            </Text>
+            <div className="onboarding-code-block">{IMPORT_FORMAT_SAMPLE}</div>
+            <Flex gap={8} wrap style={{ marginTop: 12 }}>
+              <Button
+                type="primary"
+                icon={<ImportOutlined />}
+                onClick={() => setImportVisible(true)}
+              >
+                批量导入账号
+              </Button>
+              <Button icon={<PlusOutlined />} onClick={handleAdd}>
+                手动添加单个
+              </Button>
+              <Button
+                icon={<CompassOutlined />}
+                onClick={() => openOnboardingDrawer('checklist')}
+              >
+                打开新手引导
+              </Button>
+            </Flex>
+          </div>
+        ) : (
+          <Table<AccountTableRow>
           className="accounts-table-excel"
           components={tableComponents}
           columns={columns}
@@ -978,26 +1030,29 @@ const AccountsPage: React.FC = () => {
               });
             },
           }}
-        />
+          />
+        )}
       </div>
 
       {/* 分页 - 固定底部居中 */}
-      <Flex justify="center" align="center" style={{ padding: '12px 0', flexShrink: 0 }}>
-        <Pagination
-          current={currentPage}
-          pageSize={pageSize}
-          total={viewMode === 'grouped' ? unitTotal : total}
-          showSizeChanger
-          pageSizeOptions={['10', '20', '50', '100']}
-          showTotal={() =>
-            viewMode === 'grouped'
-              ? `共 ${total} 个账号（${groupedCount} 个家庭组${ungroupedCount > 0 ? ` · ${ungroupedCount} 个未入组` : ''}）`
-              : `共 ${total} 个账号`
-          }
-          onChange={(p, ps) => { setCurrentPage(p); setPageSize(ps); }}
-          size="small"
-        />
-      </Flex>
+      {!showEmptyOnboarding && (
+        <Flex justify="center" align="center" style={{ padding: '12px 0', flexShrink: 0 }}>
+          <Pagination
+            current={currentPage}
+            pageSize={pageSize}
+            total={viewMode === 'grouped' ? unitTotal : total}
+            showSizeChanger
+            pageSizeOptions={['10', '20', '50', '100']}
+            showTotal={() =>
+              viewMode === 'grouped'
+                ? `共 ${total} 个账号（${groupedCount} 个家庭组${ungroupedCount > 0 ? ` · ${ungroupedCount} 个未入组` : ''}）`
+                : `共 ${total} 个账号`
+            }
+            onChange={(p, ps) => { setCurrentPage(p); setPageSize(ps); }}
+            size="small"
+          />
+        </Flex>
+      )}
 
       {/* 导入弹窗 */}
       <Modal
@@ -1040,7 +1095,7 @@ const AccountsPage: React.FC = () => {
         account={editingAccount}
         tags={tags}
         onClose={() => setModalVisible(false)}
-        onSuccess={() => { void loadAccounts(); void loadGroups(); }}
+        onSuccess={() => { void loadAccounts(); void loadGroups(); void refreshOnboarding({ silent: true }); }}
       />
 
       <TagManageModal

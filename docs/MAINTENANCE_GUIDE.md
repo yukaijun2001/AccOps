@@ -16,7 +16,8 @@
 docker compose config --quiet
 docker compose ps
 docker compose logs --tail=100 backend frontend postgres
-./stop.sh && ./start.sh
+./start.sh   # 无损重建并应用配置
+./stop.sh    # 停止并彻底删除本机本项目容器、镜像与数据库所有数据
 ```
 
 Nginx 代理同源 API / WebSocket 到 `backend:17893`，PostgreSQL 仅在内网提供服务。宿主机前端端口由 `./start.sh` 在创建容器前读取配置卷确定；只执行 `docker compose restart` 不会更新端口映射。容器内后端端口和数据库地址为只读配置。

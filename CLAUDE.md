@@ -412,9 +412,8 @@ cookies 过期时的自动恢复机制 (4 级回退):
 ### 启动项目
 
 ```bash
-./start.sh                 # Docker Compose 构建并启动三个服务
-./stop.sh                  # 移除容器和网络，不删除卷
-./stop.sh && ./start.sh    # 应用已保存设置
+./start.sh                 # Docker Compose 构建并启动/无损重启三个服务（应用已保存设置）
+./stop.sh                  # 彻底删除本机本项目容器、镜像、网络、数据库卷及本地运行数据
 docker compose logs -f --tail=100
 ```
 

@@ -34,6 +34,7 @@ import {
   RuntimeJobsPanel,
 } from '@/features/dashboard/DashboardPanels';
 import { formatClockTime } from '@/features/dashboard/dashboardUtils';
+import { OnboardingBannerCard } from '@/features/onboarding/OnboardingBannerCard';
 import '@/features/dashboard/dashboard.css';
 
 const { Text } = Typography;
@@ -207,6 +208,9 @@ const DashboardPage: React.FC = () => {
           </Button>
         </Flex>
       </Flex>
+
+      {/* 新设备快速上手引导卡片（全部 5 步完成或手动收起后自动隐藏） */}
+      <OnboardingBannerCard />
 
       {/* 顶部 4 张 KPI 卡片 + 可选接码余额汇总条 */}
       <div className="dashboard-grid-wrap">

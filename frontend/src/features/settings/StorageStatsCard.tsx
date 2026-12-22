@@ -48,7 +48,7 @@ function describeApiError(err: unknown): string {
         : null;
 
     if (status === 404 || status === 405) {
-      return '后端未加载新代码，请重启后端 (./stop.sh && ./start.sh)';
+      return '后端未加载新代码，请直接重新运行 ./start.sh 重启服务';
     }
     if (status === 401) return '认证已失效，请重新登录';
     if (!err.response) return '无法连接后端，请确认服务在运行';

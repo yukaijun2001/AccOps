@@ -32,5 +32,6 @@ COPY --chmod=755 docker/backend-entrypoint.sh /usr/local/bin/accops-backend
 RUN install -d -o root -g root -m 1777 /tmp/.X11-unix
 USER accops
 EXPOSE 17893
+LABEL com.accops.project="accops"
 ENTRYPOINT ["accops-backend"]
 CMD ["python", "run.py"]

@@ -7,6 +7,7 @@ COPY frontend/ ./
 RUN pnpm build
 
 FROM nginx:1.29-alpine
+LABEL com.accops.project="accops"
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/frontend/dist/ /usr/share/nginx/html/
 EXPOSE 8080

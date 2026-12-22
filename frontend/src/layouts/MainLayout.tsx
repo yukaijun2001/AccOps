@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Layout, Menu, Button, Typography, Tooltip, Segmented, Grid } from 'antd';
+import { Badge, Layout, Menu, Button, Typography, Tooltip, Segmented, Grid } from 'antd';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import {
   DashboardOutlined,
@@ -13,11 +13,16 @@ import {
   SunOutlined,
   MoonOutlined,
   MenuOutlined,
+  CompassOutlined,
 } from '@ant-design/icons';
 import { theme as antTheme } from 'antd';
 import { useThemeMode, type ThemeMode } from '@/hooks/useThemeMode';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import { RemoteDesktopModal } from '@/features/browser/components/RemoteDesktopModal';
+import { OnboardingProvider } from '@/features/onboarding/OnboardingProvider';
+import { useOnboarding } from '@/features/onboarding/onboardingContext';
+import { OnboardingDrawer } from '@/features/onboarding/OnboardingDrawer';
+import { OnboardingTour } from '@/features/onboarding/OnboardingTour';
 import './MainLayout.css';
 
 const { Header, Sider, Content } = Layout;
@@ -28,12 +33,42 @@ interface MainLayoutProps {
 }
 
 const menuItems = [
-  { key: 'dashboard', icon: <DashboardOutlined />, label: '仪表盘' },
-  { key: 'accounts', icon: <IdcardOutlined />, label: '账号管理' },
-  { key: 'groups', icon: <TeamOutlined />, label: '分组管理' },
-  { key: 'sms', icon: <PhoneOutlined />, label: '接码管理' },
-  { key: 'settings', icon: <SettingOutlined />, label: '系统设置' },
-  { key: 'environment', icon: <ControlOutlined />, label: '环境配置' },
+  {
+    key: 'dashboard',
+    icon: <DashboardOutlined />,
+    title: '仪表盘',
+    label: <span data-tour="nav-dashboard">仪表盘</span>,
+  },
+  {
+    key: 'accounts',
+    icon: <IdcardOutlined />,
+    title: '账号管理',
+    label: <span data-tour="nav-accounts">账号管理</span>,
+  },
+  {
+    key: 'groups',
+    icon: <TeamOutlined />,
+    title: '分组管理',
+    label: <span data-tour="nav-groups">分组管理</span>,
+  },
+  {
+    key: 'sms',
+    icon: <PhoneOutlined />,
+    title: '接码管理',
+    label: <span data-tour="nav-sms">接码管理</span>,
+  },
+  {
+    key: 'settings',
+    icon: <SettingOutlined />,
+    title: '系统设置',
+    label: <span data-tour="nav-settings">系统设置</span>,
+  },
+  {
+    key: 'environment',
+    icon: <ControlOutlined />,
+    title: '环境配置',
+    label: <span data-tour="nav-environment">环境配置</span>,
+  },
 ];
 
 const pageTitles: Record<string, string> = {
@@ -60,16 +95,30 @@ const themeModeOptions = [
   { label: <MoonOutlined />, value: 'dark' },
 ];
 
-const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
-  const screens = Grid.useBreakpoint();
-  const isMobile = screens.md === false;
-  const [desktopCollapsed, setDesktopCollapsed] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [remoteDesktopOpen, setRemoteDesktopOpen] = useState(false);
+interface MainLayoutShellProps {
+  onLogout: () => void;
+  isMobile: boolean;
+  desktopCollapsed: boolean;
+  setDesktopCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
+  mobileMenuOpen: boolean;
+  setMobileMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  onOpenRemoteDesktop: () => void;
+}
+
+const MainLayoutShell: React.FC<MainLayoutShellProps> = ({
+  onLogout,
+  isMobile,
+  desktopCollapsed,
+  setDesktopCollapsed,
+  mobileMenuOpen,
+  setMobileMenuOpen,
+  onOpenRemoteDesktop,
+}) => {
   const navigate = useNavigate();
   const location = useLocation();
   const { token: themeToken } = antTheme.useToken();
   const { mode, isDark, setMode } = useThemeMode();
+  const { state: onboardingState, openDrawer } = useOnboarding();
 
   const pathSegment = location.pathname.split('/')[1] || 'dashboard';
   const selectedKey = Object.keys(menuKeyToPath).includes(pathSegment) ? pathSegment : 'dashboard';
@@ -154,11 +203,28 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
               <Button
                 type="text"
                 size="small"
+                data-tour="header-vnc"
                 icon={<DesktopOutlined />}
-                onClick={() => setRemoteDesktopOpen(true)}
+                onClick={onOpenRemoteDesktop}
                 style={{ color: themeToken.colorTextSecondary }}
               >
                 <span className="header-action-text">远程桌面</span>
+              </Button>
+            </Tooltip>
+            <Tooltip title="新手上手清单、环境检测与小白避坑指南">
+              <Button
+                type="text"
+                size="small"
+                data-tour="header-guide"
+                icon={
+                  <Badge dot={Boolean(onboardingState?.should_show_banner)} offset={[-2, 2]}>
+                    <CompassOutlined />
+                  </Badge>
+                }
+                onClick={() => openDrawer('checklist')}
+                style={{ color: themeToken.colorTextSecondary }}
+              >
+                <span className="header-action-text">使用引导</span>
               </Button>
             </Tooltip>
             <Segmented
@@ -196,12 +262,43 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
           </div>
         </Content>
       </Layout>
+      <OnboardingDrawer />
+      <OnboardingTour />
+    </Layout>
+  );
+};
+
+const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
+  const screens = Grid.useBreakpoint();
+  const isMobile = screens.md === false;
+  const [desktopCollapsed, setDesktopCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [remoteDesktopOpen, setRemoteDesktopOpen] = useState(false);
+
+  return (
+    <OnboardingProvider
+      onBeforeStartTour={() => {
+        if (!isMobile) {
+          setDesktopCollapsed(false);
+        }
+      }}
+      onOpenRemoteDesktop={() => setRemoteDesktopOpen(true)}
+    >
+      <MainLayoutShell
+        onLogout={onLogout}
+        isMobile={isMobile}
+        desktopCollapsed={desktopCollapsed}
+        setDesktopCollapsed={setDesktopCollapsed}
+        mobileMenuOpen={mobileMenuOpen}
+        setMobileMenuOpen={setMobileMenuOpen}
+        onOpenRemoteDesktop={() => setRemoteDesktopOpen(true)}
+      />
       <RemoteDesktopModal
         open={remoteDesktopOpen}
         target={remoteDesktopOpen ? {} : null}
         onClose={() => setRemoteDesktopOpen(false)}
       />
-    </Layout>
+    </OnboardingProvider>
   );
 };
 
