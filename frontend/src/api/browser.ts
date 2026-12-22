@@ -49,6 +49,9 @@ export const launchBrowser = (id: number) =>
 export const stopBrowser = (id: number) =>
   client.post(`${BASE}/${id}/stop`);
 
+export const focusBrowser = (id: number) =>
+  client.post<{ focused: boolean }>(`${BASE}/${id}/focus`);
+
 export const getBrowserStatus = (id: number) =>
   client.get(`${BASE}/${id}/status`);
 

@@ -18,17 +18,18 @@ import {
 import { uploadToCliproxy } from '@/api/cliproxy'
 import type { AutomationOperationDefinition } from '@/features/automation/operationMeta'
 import { createDefaultBrowserProfile } from '@/features/browser/browserProfileDefaults'
+import type { RemoteDesktopTarget } from '@/features/browser/components/RemoteDesktopModal'
 import {
   buildBrowserRuntimeState,
   updateLoadingAccountSet,
   updateRunningAccountSet,
 } from '@/features/browser/runtime'
 import {
-  useAccountOpState,
   useAutomation,
   useAutomationEvents,
+  useAutomationOpStates,
 } from '@/contexts/automationContext'
-import type { Group } from '@/types'
+import type { Account, Group } from '@/types'
 import { getErrorMessage } from '@/utils/http'
 import { generateTOTP } from '@/utils/totp'
 
@@ -53,6 +54,8 @@ export function useGroupDetailController(groupId: number) {
   const [profileMap, setProfileMap] = useState<Record<number, number>>({})
   const [activeOp, setActiveOp] = useState<AutomationOperationDefinition | null>(null)
   const [activeAccountId, setActiveAccountId] = useState<number | null>(null)
+  const [paymentAccountId, setPaymentAccountId] = useState<number | null>(null)
+  const [remoteDesktopTarget, setRemoteDesktopTarget] = useState<RemoteDesktopTarget | null>(null)
   const [formValues, setFormValues] = useState<Record<string, string>>({})
   const [selectedEmails, setSelectedEmails] = useState<string[]>([])
   const [selectedAccountId, setSelectedAccountId] = useState<number | null>(null)
@@ -253,6 +256,11 @@ export function useGroupDetailController(groupId: number) {
       return
     }
 
+    if (operation.key === 'payments-country') {
+      setPaymentAccountId(accountId)
+      return
+    }
+
     // 换号走弹窗
     if (operation.key === 'family-swap') {
       openOperationModal(accountId, operation)
@@ -266,6 +274,50 @@ export function useGroupDetailController(groupId: number) {
 
     openOperationModal(accountId, operation)
   }, [browserRunning, executeViaWs, handleDiscover, msg, openOperationModal])
+
+  const handleClosePaymentsCountry = useCallback(() => {
+    setPaymentAccountId(null)
+  }, [])
+
+  const handleExecutePaymentsCountry = useCallback((accountId: number) => {
+    executeViaWs(accountId, 'payments-country', {}, 'payments-country')
+  }, [executeViaWs])
+
+  const handleOpenRemoteDesktop = useCallback(
+    (account?: Account | null, hint?: string) => {
+      if (account) {
+        setRemoteDesktopTarget({
+          accountId: account.id,
+          profileId: profileMap[account.id] ?? null,
+          email: account.email,
+          hint: hint ?? null,
+        })
+        return
+      }
+      setRemoteDesktopTarget({
+        accountId: null,
+        profileId: null,
+        email: null,
+        hint: hint ?? null,
+      })
+    },
+    [profileMap],
+  )
+
+  const handleCloseRemoteDesktop = useCallback(() => {
+    setRemoteDesktopTarget(null)
+  }, [])
+
+  const handleResumeLogin = useCallback(
+    (accountId: number) => {
+      if (!browserRunning.has(accountId)) {
+        void handleLaunchBrowser(accountId)
+        return
+      }
+      executeViaWs(accountId, 'login', {}, 'login')
+    },
+    [browserRunning, executeViaWs, handleLaunchBrowser],
+  )
 
   const handlePhoneVerify = useCallback((accountId: number, validationUrl: string) => {
     if (!browserRunning.has(accountId)) {
@@ -587,7 +639,28 @@ export function useGroupDetailController(groupId: number) {
     () => (group?.accounts ?? []).find((account) => account.id === selectedAccountId) ?? null,
     [group?.accounts, selectedAccountId],
   )
-  const selectedOpState = useAccountOpState(selectedAccountId)
+  const paymentAccount = useMemo(
+    () => (group?.accounts ?? []).find((account) => account.id === paymentAccountId) ?? null,
+    [group?.accounts, paymentAccountId],
+  )
+  const opStates = useAutomationOpStates()
+  const selectedOpState = selectedAccountId !== null ? (opStates[selectedAccountId] ?? null) : null
+
+  // 页面刷新恢复后台任务时，若尚未手动选中账号，自动聚焦正在执行或有最新日志的账号。
+  useEffect(() => {
+    if (selectedAccountId !== null || !group?.accounts?.length) {
+      return
+    }
+    const running = group.accounts.find((account) => Boolean(opStates[account.id]?.runningOpKey))
+    if (running) {
+      setSelectedAccountId(running.id)
+      return
+    }
+    const withRecentLog = group.accounts.find((account) => Boolean(opStates[account.id]))
+    if (withRecentLog) {
+      setSelectedAccountId(withRecentLog.id)
+    }
+  }, [group?.accounts, opStates, selectedAccountId])
 
   return {
     activeOp,
@@ -607,15 +680,20 @@ export function useGroupDetailController(groupId: number) {
     handleClearStatus,
     handleClearSwapManualEmails,
     handleClearUploadSelection,
+    handleCloseRemoteDesktop,
     handleCopyOAuthJson,
     handleDownloadOAuth,
     handleEmailSearch,
+    handleClosePaymentsCountry,
+    handleExecutePaymentsCountry,
     handleFieldModalOk,
     handleMarkUnusable,
     handleOAuth,
+    handleOpenRemoteDesktop,
     handleOperationClick,
     handlePhoneVerify,
     handleRemoveFromGroup,
+    handleResumeLogin,
     handleSelectAllInviteEmails,
     handleSelectAllMembers,
     handleSelectAllSwapManualEmails,
@@ -629,7 +707,9 @@ export function useGroupDetailController(groupId: number) {
     loading,
     masked,
     memberOptions,
+    paymentAccount,
     profileMap,
+    remoteDesktopTarget,
     selectedAccount,
     selectedAccountId,
     selectedEmails,

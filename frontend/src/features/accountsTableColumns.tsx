@@ -5,6 +5,7 @@ import {
   CopyOutlined,
   CrownOutlined,
   DeleteOutlined,
+  DesktopOutlined,
   DownloadOutlined,
   EditOutlined,
   KeyOutlined,
@@ -30,6 +31,7 @@ export const SELECTION_COLUMN_WIDTH = 32
 interface CreateAccountTableColumnsOptions {
   browserLoading: Set<number>
   browserRunning: Set<number>
+  loginFailHints: Record<number, string>
   masked: boolean
   onClearStatus: (id: number) => void
   onCopyFullAccount: (account: Account) => void
@@ -40,12 +42,14 @@ interface CreateAccountTableColumnsOptions {
   onExportAccount: (account: Account) => void
   onLaunchAndLogin: (account: Account) => void
   onMarkUnusable: (id: number) => void
+  onOpenRemoteDesktop: (account: Account, hint?: string) => void
   onStopBrowser: (accountId: number) => void
 }
 
 export function createAccountTableColumns({
   browserLoading,
   browserRunning,
+  loginFailHints,
   masked,
   onClearStatus,
   onCopyFullAccount,
@@ -56,6 +60,7 @@ export function createAccountTableColumns({
   onExportAccount,
   onLaunchAndLogin,
   onMarkUnusable,
+  onOpenRemoteDesktop,
   onStopBrowser,
 }: CreateAccountTableColumnsOptions): ColumnsType<Account> {
   return [
@@ -170,11 +175,12 @@ export function createAccountTableColumns({
     {
       title: '操作',
       key: 'actions',
-      width: 272,
+      width: 296,
       render: (_, record) => {
         const isRunning = browserRunning.has(record.id)
         const isBrowserLoading = browserLoading.has(record.id)
         const browserHint = browserActionHint(isRunning, isBrowserLoading)
+        const failHint = loginFailHints[record.id]
 
         return (
           <Space size={0}>
@@ -196,6 +202,17 @@ export function createAccountTableColumns({
                 onClick={() => (isRunning ? onStopBrowser(record.id) : onLaunchAndLogin(record))}
               />
             </Tooltip>
+            {isRunning ? (
+              <Tooltip title={failHint ? `打开远程桌面 (noVNC)：${failHint}` : '打开远程桌面 (noVNC)'}>
+                <Button
+                  aria-label="打开远程桌面"
+                  type="text"
+                  size="small"
+                  icon={<DesktopOutlined style={{ color: failHint ? '#fa8c16' : '#1677ff' }} />}
+                  onClick={() => onOpenRemoteDesktop(record, failHint)}
+                />
+              </Tooltip>
+            ) : null}
             {record.password ? (
               <Tooltip title="复制密码">
                 <Button type="text" size="small" icon={<LockOutlined style={{ color: '#faad14' }} />} onClick={() => onCopyText(record.password, '密码')} />

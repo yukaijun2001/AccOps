@@ -9,4 +9,6 @@ export * from './settings';
 export * from './sms';
 export * from './tags';
 export * from './cliproxy';
+export * from './payments';
+export * from './vnc';
 export { default as client } from './client';

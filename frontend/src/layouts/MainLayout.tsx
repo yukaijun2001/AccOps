@@ -16,6 +16,7 @@ import {
 import { theme as antTheme } from 'antd';
 import { useThemeMode, type ThemeMode } from '@/hooks/useThemeMode';
 import ErrorBoundary from '@/components/ErrorBoundary';
+import { RemoteDesktopModal } from '@/features/browser/components/RemoteDesktopModal';
 import './MainLayout.css';
 
 const { Header, Sider, Content } = Layout;
@@ -60,6 +61,7 @@ const themeModeOptions = [
 
 const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
   const [collapsed, setCollapsed] = useState(false);
+  const [remoteDesktopOpen, setRemoteDesktopOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const { token: themeToken } = antTheme.useToken();
@@ -122,6 +124,17 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
             </Text>
           </div>
           <div className="header-right">
+            <Tooltip title="打开容器远程桌面 (noVNC)">
+              <Button
+                type="text"
+                size="small"
+                icon={<DesktopOutlined />}
+                onClick={() => setRemoteDesktopOpen(true)}
+                style={{ color: themeToken.colorTextSecondary }}
+              >
+                远程桌面
+              </Button>
+            </Tooltip>
             <Segmented
               size="small"
               options={themeModeOptions}
@@ -157,6 +170,11 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
           </div>
         </Content>
       </Layout>
+      <RemoteDesktopModal
+        open={remoteDesktopOpen}
+        target={remoteDesktopOpen ? {} : null}
+        onClose={() => setRemoteDesktopOpen(false)}
+      />
     </Layout>
   );
 };

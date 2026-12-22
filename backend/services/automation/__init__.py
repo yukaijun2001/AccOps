@@ -17,9 +17,16 @@ router 层从顶层 `services.automation` 导入业务函数; WS 工具与编排
 按需从 `services.automation.ws_helpers` / `services.automation.orchestrator.swap` 子路径导入。
 """
 from services.automation.core.discover import discover_family_by_cookies
+from services.automation.job_manager import (
+    AutomationJob,
+    AutomationJobManager,
+    JobAlreadyRunningError,
+    automation_job_manager,
+)
 from services.automation.runners import (
     run_accept_family_invite,
     run_auto_login,
+    run_change_payments_country,
     run_create_family_group,
     run_leave_family_group,
     run_oauth,
@@ -44,11 +51,17 @@ __all__ = [
     "ErrorCode",
     "FamilyDiscoverResult",
     "StepTracker",
+    # job manager
+    "AutomationJob",
+    "AutomationJobManager",
+    "JobAlreadyRunningError",
+    "automation_job_manager",
     # discover
     "discover_family_by_cookies",
     # runners
     "run_accept_family_invite",
     "run_auto_login",
+    "run_change_payments_country",
     "run_create_family_group",
     "run_leave_family_group",
     "run_oauth",

@@ -22,6 +22,10 @@ class ErrorCode(StrEnum):
     NO_INVITATION = "no_invitation"
     NETWORK_ERROR = "network_error"
     CANCELLED = "cancelled"
+    CAPTCHA_REQUIRED = "captcha_required"
+    MANUAL_VERIFICATION_REQUIRED = "manual_verification_required"
+    INVALID_CREDENTIALS = "invalid_credentials"
+    LOGIN_REJECTED = "login_rejected"
 
 
 class CancelledError(Exception):
@@ -133,7 +137,14 @@ class StepTracker:
             except Exception as e:
                 logger.debug("[%s] on_step callback error: %s", self.task_name, e)
 
-    def result(self, success: bool, message: str, step: str = "done", extra: dict | None = None) -> AutomationResult:
+    def result(
+        self,
+        success: bool,
+        message: str,
+        step: str = "done",
+        extra: dict | None = None,
+        error_code: ErrorCode | None = None,
+    ) -> AutomationResult:
         total_ms = int((time.time() - self._start_time) * 1000)
         logger.info("[%s] %s %s (%sms)", self.task_name, "[OK]" if success else "[FAIL]", message, total_ms)
 
@@ -144,17 +155,23 @@ class StepTracker:
             steps=[step_log.to_dict() for step_log in self.steps],
             duration_ms=total_ms,
             extra=extra or {},
+            error_code=error_code,
         )
 
         if self.on_step:
             try:
-                self.on_step({
+                payload = {
                     "type": "result",
                     "success": success,
                     "message": message,
                     "step": step,
                     "duration_ms": total_ms,
-                })
+                }
+                if extra:
+                    payload["extra"] = extra
+                if error_code is not None:
+                    payload["error_code"] = error_code.value
+                self.on_step(payload)
             except Exception as e:
                 logger.debug("[%s] on_step result callback error: %s", self.task_name, e)
 

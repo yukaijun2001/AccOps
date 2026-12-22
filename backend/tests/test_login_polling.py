@@ -70,6 +70,19 @@ def test_login_success_rejects_wrong_account_identity():
     assert _wait_for_login_success(page, "target@example.com", timeout=0) is False
 
 
+def test_login_success_matches_gmail_without_dots():
+    page = _FakePage([
+        _LoginState(
+            "https://myaccount.google.com/",
+            "<meta content='alicesmith@gmail.com'>",
+        ),
+    ])
+
+    assert _wait_for_login_success(
+        page, "Alice.Smith@gmail.com", timeout=0
+    ) is True
+
+
 def test_login_success_does_not_accept_rotate_cookies_page():
     page = _FakePage([
         _LoginState(

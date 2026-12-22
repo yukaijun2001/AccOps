@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { getVisibleAutomationOperations } from './operationMeta'
+import { PAYMENTS_COUNTRY_OPERATION, getVisibleAutomationOperations } from './operationMeta'
 
 describe('getVisibleAutomationOperations', () => {
   it('只允许未入组账号看到建组和接受邀请', () => {
@@ -13,6 +13,7 @@ describe('getVisibleAutomationOperations', () => {
     expect(operations.map((operation) => operation.key)).toEqual([
       'family-create',
       'family-accept',
+      'payments-country',
     ])
   })
 
@@ -28,6 +29,24 @@ describe('getVisibleAutomationOperations', () => {
       'family-invite',
       'family-remove',
       'family-swap',
+      'payments-country',
+    ])
+  })
+
+  it('手动建组但尚未在 Google 建组时（member_count 为 0）向主号展示建组按钮', () => {
+    const operations = getVisibleAutomationOperations({
+      family_group_id: 3,
+      is_family_owner: true,
+      family_member_count: 0,
+    })
+
+    expect(operations.map((operation) => operation.key)).toEqual([
+      'family-discover',
+      'family-create',
+      'family-invite',
+      'family-remove',
+      'family-swap',
+      'payments-country',
     ])
   })
 
@@ -41,13 +60,22 @@ describe('getVisibleAutomationOperations', () => {
     expect(operations.some((operation) => operation.key === 'family-invite')).toBe(false)
   })
 
-  it('普通成员没有可见的自动化操作', () => {
+  it('普通成员可以切换 Payments 地区', () => {
     const operations = getVisibleAutomationOperations({
       family_group_id: 12,
       is_family_owner: false,
       family_member_count: 4,
     })
 
-    expect(operations.map((operation) => operation.key)).toEqual([])
+    expect(operations.map((operation) => operation.key)).toEqual(['payments-country'])
+  })
+
+  it('Payments 地区操作需要浏览器并采用危险操作样式', () => {
+    expect(PAYMENTS_COUNTRY_OPERATION).toMatchObject({
+      key: 'payments-country',
+      needBrowser: true,
+      danger: true,
+      role: 'any',
+    })
   })
 })

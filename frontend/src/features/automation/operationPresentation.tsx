@@ -1,5 +1,6 @@
 import {
   CheckCircleOutlined,
+  GlobalOutlined,
   SwapOutlined,
   SyncOutlined,
   TeamOutlined,
@@ -17,6 +18,7 @@ const OPERATION_ICON_MAP: Record<AutomationOperationDefinition['key'], ReactNode
   'family-accept': <CheckCircleOutlined />,
   'family-remove': <UserDeleteOutlined />,
   'family-swap': <SwapOutlined />,
+  'payments-country': <GlobalOutlined />,
 }
 
 export function getAutomationOperationIcon(key: AutomationOperationDefinition['key']): ReactNode {

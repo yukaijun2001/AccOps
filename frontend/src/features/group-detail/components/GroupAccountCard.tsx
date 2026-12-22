@@ -23,6 +23,7 @@ import {
 } from '@ant-design/icons'
 
 import {
+  PAYMENTS_COUNTRY_OPERATION,
   getVisibleAutomationOperations,
   type AutomationOperationDefinition,
 } from '@/features/automation/operationMeta'
@@ -88,6 +89,9 @@ export function GroupAccountCard({
   const runningOpKey = opState?.runningOpKey ?? null
   const memberCount = account.family_member_count ?? 0
   const browserHint = browserActionHint(isRunning, isBrowserLoading)
+  const paymentsDisabled = isThisAccountRunning || !isRunning
+  const isPaymentsRunning = isThisAccountRunning && runningOpKey === PAYMENTS_COUNTRY_OPERATION.key
+  const paymentsIcon = getAutomationOperationIcon(PAYMENTS_COUNTRY_OPERATION.key)
 
   return (
     <div
@@ -235,6 +239,27 @@ export function GroupAccountCard({
                   <Button type="text" size="small" icon={<StopOutlined style={{ color: '#ff4d4f', opacity: 0.6 }} />} onClick={() => onMarkUnusable(account.id)} style={{ padding: '0 4px' }} />
                 </Tooltip>
               )}
+              <Tooltip title={PAYMENTS_COUNTRY_OPERATION.label}>
+                <Button
+                  type="text"
+                  size="small"
+                  disabled={paymentsDisabled && !isPaymentsRunning}
+                  onClick={() => onOperationClick(account.id, PAYMENTS_COUNTRY_OPERATION)}
+                  style={{ padding: '0 4px' }}
+                  icon={
+                    isPaymentsRunning ? (
+                      <LoadingOutlined style={{ color: '#1677ff' }} />
+                    ) : React.isValidElement(paymentsIcon) ? (
+                      React.cloneElement(
+                        paymentsIcon as React.ReactElement<{ style?: React.CSSProperties }>,
+                        { style: { color: paymentsDisabled ? '#d9d9d9' : PAYMENTS_COUNTRY_OPERATION.color } },
+                      )
+                    ) : (
+                      paymentsIcon
+                    )
+                  }
+                />
+              </Tooltip>
               <Tooltip title="接受邀请">
                 <Button
                   type="text"

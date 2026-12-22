@@ -28,7 +28,7 @@ def create_step_handler(msg_queue: queue.Queue, step_offset: int = 0):
     return on_step
 
 
-async def flush_step_messages(ws: WebSocket, msg_queue: queue.Queue):
+async def flush_step_messages(sink, msg_queue: queue.Queue):
     """将队列中的步骤消息转发给前端。"""
     # queue.empty() 与 get_nowait() 之间存在竞态; 以 try/except 收口防御 queue.Empty
     while True:
@@ -37,7 +37,7 @@ async def flush_step_messages(ws: WebSocket, msg_queue: queue.Queue):
         except queue.Empty:
             break
         if message.get("type") != "result":
-            await ws.send_json(message)
+            await sink.send_json(message)
 
 
 async def _poll_cancel_command(ws: WebSocket, cancel_token: CancellationToken) -> bool:
@@ -63,15 +63,23 @@ async def _poll_cancel_command(ws: WebSocket, cancel_token: CancellationToken) -
         return False
 
 
-async def drain_task_queue(ws: WebSocket, msg_queue: queue.Queue, task, cancel_token: CancellationToken) -> bool:
-    """在任务执行期间持续转发步骤, 并监听取消信号。"""
-    while not task.done():
-        await flush_step_messages(ws, msg_queue)
-        if not await _poll_cancel_command(ws, cancel_token):
-            return False
+async def drain_task_queue(sink, msg_queue: queue.Queue, task, cancel_token: CancellationToken) -> bool:
+    """在任务执行期间持续转发步骤到 sink (AutomationJob 或 WebSocket)。
 
-    await flush_step_messages(ws, msg_queue)
-    return True
+    当 sink 是托管任务（非直接 WebSocket）时，不再绑定连接生命周期，
+    仅在显式触发 cancel_token 时返回 False。
+    """
+    is_raw_ws = isinstance(sink, WebSocket)
+    while not task.done():
+        await flush_step_messages(sink, msg_queue)
+        if is_raw_ws:
+            if not await _poll_cancel_command(sink, cancel_token):
+                return False
+        else:
+            await asyncio.sleep(0.1)
+
+    await flush_step_messages(sink, msg_queue)
+    return not cancel_token.is_cancelled
 
 
 def _sanitize_error(exc: Exception) -> str:

@@ -3,10 +3,17 @@ from __future__ import annotations
 
 import logging
 
-from services.automation.types import AutomationResult, StepTracker
-from services.browser import browser_manager, login_sync
+from services.automation.types import AutomationResult, ErrorCode, StepTracker
+from services.browser import browser_manager, login_sync, login_with_detail
 
 logger = logging.getLogger(__name__)
+
+_LOGIN_ERROR_CODE_MAP: dict[str, ErrorCode] = {
+    "captcha_required": ErrorCode.CAPTCHA_REQUIRED,
+    "manual_verification_required": ErrorCode.MANUAL_VERIFICATION_REQUIRED,
+    "invalid_credentials": ErrorCode.INVALID_CREDENTIALS,
+    "login_rejected": ErrorCode.LOGIN_REJECTED,
+}
 
 
 def auto_login_sync(page, email: str, password: str, totp_secret: str = "",
@@ -18,16 +25,33 @@ def auto_login_sync(page, email: str, password: str, totp_secret: str = "",
     tracker.step("开始 Google 登录", "info", "accounts.google.com")
     if cancel_token:
         cancel_token.check()
-    ok = login_sync(page, email, password, totp_secret, recovery_email, cancel_token=cancel_token)
+    outcome = login_with_detail(
+        page,
+        email,
+        password,
+        totp_secret,
+        recovery_email,
+        on_step=tracker.step,
+        cancel_token=cancel_token,
+    )
 
-    if ok:
+    if outcome.success:
         return tracker.result(True, f"登录成功: {email}")
-    else:
-        return tracker.result(
-            False,
-            "AccOps 未确认 Google 登录成功，具体原因未知。其他浏览器的登录状态不会同步到这里。",
-            step="login",
-        )
+
+    error_code = _LOGIN_ERROR_CODE_MAP.get(outcome.error_code)
+    extra = {
+        "needs_manual": outcome.needs_manual,
+        "current_url": outcome.url,
+    }
+    if outcome.error_code:
+        extra["reason_code"] = outcome.error_code
+    return tracker.result(
+        False,
+        outcome.reason or "AccOps 未确认 Google 登录成功，请打开远程桌面 (noVNC) 查看页面状态",
+        step=outcome.step or "login",
+        extra=extra,
+        error_code=error_code,
+    )
 
 
 def auto_login_and_get_cookies(
@@ -47,13 +71,21 @@ def auto_login_and_get_cookies(
 
     if not already_running:
         try:
+            from sqlalchemy.orm import joinedload
+
             from models.database import get_db_session
             from models.orm import BrowserProfile
             with get_db_session() as db:
-                profile = db.query(BrowserProfile).filter(BrowserProfile.id == browser_profile_id).first()
+                profile = (
+                    db.query(BrowserProfile)
+                    .options(joinedload(BrowserProfile.account))
+                    .filter(BrowserProfile.id == browser_profile_id)
+                    .first()
+                )
                 if not profile:
                     logger.warning(f"[auto-login] 找不到浏览器配置 profile_id={browser_profile_id}")
                     return None
+                db.expunge_all()
 
             try:
                 loop = _aio.get_running_loop()

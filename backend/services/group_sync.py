@@ -12,10 +12,12 @@ from sqlalchemy.orm import Session
 from core.constants import (
     ACTION_FAMILY_ACCEPT,
     ACTION_FAMILY_CREATE,
+    ACTION_FAMILY_INVITE,
     ACTION_FAMILY_LEAVE,
     ACTION_FAMILY_REMOVE,
     FAMILY_MAX_MEMBERS,
 )
+from core.parsing import normalize_email
 from models.database import get_db_session
 from models.orm import Account, Group
 
@@ -28,6 +30,25 @@ SessionFactory = Callable[[], Iterator[Session]]
 def _session_scope(session_factory: SessionFactory):
     with session_factory() as db:
         yield db
+
+
+def _find_account_by_email(db: Session, email: str) -> Account | None:
+    cleaned = (email or "").strip()
+    if not cleaned:
+        return None
+    account = db.query(Account).filter(func.lower(Account.email) == cleaned.lower()).first()
+    if account:
+        return account
+    target_norm = normalize_email(cleaned)
+    if not target_norm.endswith("@gmail.com"):
+        return None
+    for candidate in db.query(Account).filter(
+        func.lower(Account.email).like("%@gmail.com")
+        | func.lower(Account.email).like("%@googlemail.com")
+    ).all():
+        if normalize_email(candidate.email) == target_norm:
+            return candidate
+    return None
 
 
 def sync_group_after_action(
@@ -50,6 +71,10 @@ def sync_group_after_action(
 
             if action == ACTION_FAMILY_CREATE:
                 _sync_created_group(db, account)
+                return
+
+            if action == ACTION_FAMILY_INVITE:
+                _sync_invited_member(db, account, extra or {})
                 return
 
             if action == ACTION_FAMILY_ACCEPT:
@@ -82,8 +107,27 @@ def sync_group_from_discover(
                 return
 
             if not discover_result.has_group:
+                had_group = bool(account.family_group_id)
+                owned_group = (
+                    db.query(Group)
+                    .filter(Group.id == account.family_group_id, Group.main_account_id == account.id)
+                    .first()
+                    if account.family_group_id
+                    else None
+                )
+                if owned_group:
+                    if (owned_group.member_count or 0) != 0:
+                        owned_group.member_count = 0
+                        owned_group.updated_at = datetime.now(UTC)
+                    logger.info(
+                        "[discover_sync] 主号 %s 在 Google 暂无家庭组, 保留本地分组 #%s (member_count=0)",
+                        account.email,
+                        owned_group.id,
+                    )
+                    return
+
                 clear_account_family_state(account)
-                if account.family_group_id:
+                if had_group:
                     logger.info("[discover_sync] %s 已不在家庭组, 清除分组关系", account.email)
                 else:
                     logger.info("[discover_sync] %s 无家庭组, 无需更新", account.email)
@@ -100,9 +144,28 @@ def sync_group_from_discover(
 
 
 def _sync_created_group(db: Session, account: Account) -> None:
+    now = datetime.now(UTC)
     if account.family_group_id:
-        logger.info("[sync_group] 账号 %s 已在分组 %s 中, 跳过创建", account.email, account.family_group_id)
-        return
+        group = db.query(Group).filter(Group.id == account.family_group_id).first()
+        if group:
+            if group.main_account_id is None:
+                group.main_account_id = account.id
+            if group.main_account_id == account.id:
+                group.member_count = max(group.member_count or 0, 1)
+                group.updated_at = now
+                if account.status == "retired":
+                    account.status = ""
+                    account.retired_at = None
+                account.updated_at = now
+                logger.info(
+                    "[sync_group] 账号 %s 已在主号分组 #%s 中, 更新成员数=%s",
+                    account.email,
+                    group.id,
+                    group.member_count,
+                )
+                return
+            logger.info("[sync_group] 账号 %s 已在分组 %s 中, 跳过创建", account.email, account.family_group_id)
+            return
 
     group = Group(name=f"{account.email} 的家庭组")
     db.add(group)
@@ -110,8 +173,37 @@ def _sync_created_group(db: Session, account: Account) -> None:
     group.main_account_id = account.id
     group.member_count = max(group.member_count or 0, 1)
     account.family_group_id = group.id
-    account.updated_at = datetime.now(UTC)
+    if account.status == "retired":
+        account.status = ""
+        account.retired_at = None
+    account.updated_at = now
     logger.info("[sync_group] 已创建分组 #%s 并设置 %s 为管理员", group.id, account.email)
+
+
+def _sync_invited_member(db: Session, account: Account, extra: dict) -> None:
+    if extra.get("family_created") or not account.family_group_id:
+        _sync_created_group(db, account)
+    else:
+        group = db.query(Group).filter(Group.id == account.family_group_id).first()
+        if group and group.main_account_id == account.id and (group.member_count or 0) < 1:
+            _sync_created_group(db, account)
+
+    invite_email = (extra.get("invite_email") or "").strip()
+    if not invite_email or not account.family_group_id:
+        return
+
+    invited = _find_account_by_email(db, invite_email)
+    if not invited or invited.id == account.id:
+        return
+    if invited.family_group_id is not None and invited.family_group_id != account.family_group_id:
+        return
+    if invited.family_group_id == account.family_group_id and not invited.is_family_pending:
+        return
+
+    invited.family_group_id = account.family_group_id
+    invited.is_family_pending = True
+    invited.updated_at = datetime.now(UTC)
+    logger.info("[sync_group] 已将受邀成员 %s 标记为分组 #%s 待接受", invited.email, account.family_group_id)
 
 
 def _sync_accepted_group(db: Session, account: Account, extra: dict) -> None:
@@ -199,7 +291,7 @@ def _sync_removed_member(db: Session, extra: dict) -> None:
     if not member_email:
         return
 
-    member = db.query(Account).filter(func.lower(Account.email) == member_email.lower()).first()
+    member = _find_account_by_email(db, member_email)
     if not member or not member.family_group_id:
         return
 
@@ -230,6 +322,9 @@ def _sync_left_group(db: Session, account: Account) -> None:
 
 
 def _sync_manager_discover(db: Session, account: Account, discover_result) -> None:
+    if account.status == "retired":
+        account.status = ""
+        account.retired_at = None
     if account.family_group_id:
         group = db.query(Group).filter(Group.id == account.family_group_id).first()
         if group and group.main_account_id == account.id:
@@ -315,15 +410,18 @@ def _sync_member_discover(db: Session, account: Account, discover_result) -> Non
 def _sync_members_from_discover(db: Session, group_id: int, members: list[dict]) -> None:
     """根据发现的成员列表同步数据库中的成员关系。"""
     try:
+        group = db.query(Group).filter(Group.id == group_id).first()
         discovered_emails = {
-            member.get("email", "").strip().lower()
+            normalize_email(member.get("email", ""))
             for member in members
             if member.get("email", "").strip()
         }
 
         old_members = db.query(Account).filter(Account.family_group_id == group_id).all()
         for old_account in old_members:
-            if old_account.email.lower() in discovered_emails:
+            if group and old_account.id == group.main_account_id:
+                continue
+            if normalize_email(old_account.email) in discovered_emails:
                 continue
             logger.info("[discover_sync] 成员 %s 不在 discover 结果中, 从分组 #%s 移除", old_account.email, group_id)
             clear_account_family_state(old_account)
@@ -348,7 +446,7 @@ def _clear_pending_flag(db: Session, email: str) -> None:
     if not email:
         return
 
-    account = db.query(Account).filter(func.lower(Account.email) == email.lower()).first()
+    account = _find_account_by_email(db, email)
     if account and account.is_family_pending:
         account.is_family_pending = False
         account.updated_at = datetime.now(UTC)
@@ -356,7 +454,7 @@ def _clear_pending_flag(db: Session, email: str) -> None:
 
 def _upsert_discovered_member(db: Session, group_id: int, email: str, is_pending: bool) -> None:
     now = datetime.now(UTC)
-    account = db.query(Account).filter(func.lower(Account.email) == email.lower()).first()
+    account = _find_account_by_email(db, email)
     if not account:
         account = Account(email=email, family_group_id=group_id, is_family_pending=is_pending)
         db.add(account)

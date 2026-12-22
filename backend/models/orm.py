@@ -11,6 +11,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, relationship
@@ -90,6 +91,12 @@ class Account(Base):
     # 关系
     group = relationship("Group", back_populates="accounts", foreign_keys=[family_group_id])
     browser_profiles = relationship("BrowserProfile", back_populates="account", cascade="all, delete-orphan")
+    payment_profile = relationship(
+        "PaymentProfile",
+        back_populates="account",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
     tags = relationship("Tag", secondary=account_tags_table, back_populates="accounts")
 
 
@@ -135,6 +142,46 @@ class BrowserProfile(Base):
 
     # 关系
     account = relationship("Account", back_populates="browser_profiles")
+
+
+class PaymentProfile(Base):
+    """账号的 Google Payments 账单资料与最近一次切换结果。"""
+
+    __tablename__ = "payment_profiles"
+    __table_args__ = (
+        UniqueConstraint("account_id", name="uq_payment_profiles_account_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False)
+
+    country = Column(String(2), nullable=False, default="US")
+    cardholder_name = Column(String(100), nullable=False)
+    address_line1 = Column(String(200), nullable=False)
+    address_line2 = Column(String(200), nullable=False, default="")
+    city = Column(String(100), nullable=False)
+    state = Column(String(2), nullable=False)
+    postal_code = Column(String(16), nullable=False)
+
+    card_number = Column(Text, nullable=False, default="")
+    card_cvc = Column(Text, nullable=False, default="")
+    card_last4 = Column(String(4), nullable=False, default="")
+    expiry_month = Column(Integer, nullable=False)
+    expiry_year = Column(Integer, nullable=False)
+
+    payments_profile_id = Column(String(64), nullable=False, default="")
+    status = Column(String(32), nullable=False, default="configured")
+    payment_method_rejected = Column(Boolean, nullable=False, default=False)
+    provider_error_code = Column(String(64), nullable=False, default="")
+    verified_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), default=lambda: datetime.now(UTC))
+    updated_at = Column(
+        TIMESTAMP(timezone=True),
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    account = relationship("Account", back_populates="payment_profile")
 
 
 class SmsProvider(Base):

@@ -55,7 +55,7 @@ def verify_token(
 ) -> dict:
     """校验 JWT Token"""
     try:
-        return jwt.decode(
+        payload = jwt.decode(
             credentials.credentials,
             config.SECRET_KEY,
             algorithms=[config.ALGORITHM],
@@ -64,6 +64,9 @@ def verify_token(
         raise HTTPException(status_code=401, detail="Token 已过期")
     except jwt.JWTError:
         raise HTTPException(status_code=401, detail="无效的 Token")
+    if payload.get("scope") == "vnc":
+        raise HTTPException(status_code=401, detail="无效的 Token")
+    return payload
 
 
 # ---- Token 工具 ----
@@ -78,7 +81,26 @@ def create_access_token(data: dict) -> str:
 def verify_ws_token(token: str) -> bool:
     """校验 WebSocket 连接的 Token (query param)"""
     try:
-        jwt.decode(token, config.SECRET_KEY, algorithms=[config.ALGORITHM])
-        return True
+        payload = jwt.decode(token, config.SECRET_KEY, algorithms=[config.ALGORITHM])
+        return payload.get("scope") != "vnc"
+    except Exception:
+        return False
+
+
+def create_vnc_token(expires_minutes: int = 15) -> str:
+    """签发仅用于 noVNC WebSocket 代理的短期受限 Token。"""
+    expire = datetime.now(UTC) + timedelta(minutes=max(1, expires_minutes))
+    return jwt.encode(
+        {"sub": "vnc", "scope": "vnc", "exp": expire},
+        config.SECRET_KEY,
+        algorithm=config.ALGORITHM,
+    )
+
+
+def verify_vnc_token(token: str) -> bool:
+    """校验 noVNC WebSocket 专用 Token。"""
+    try:
+        payload = jwt.decode(token, config.SECRET_KEY, algorithms=[config.ALGORITHM])
+        return payload.get("scope") == "vnc"
     except Exception:
         return False

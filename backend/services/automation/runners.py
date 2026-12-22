@@ -11,6 +11,7 @@ from services.automation.core.family_ops import (
     send_family_invite_sync,
 )
 from services.automation.core.login import auto_login_sync
+from services.automation.core.payments_ops import change_payments_country_sync
 from services.automation.types import AutomationResult, FamilyDiscoverResult
 from services.browser import browser_manager
 
@@ -122,4 +123,31 @@ async def run_phone_verify(profile_id: int, validation_url: str, on_step=None,
         message=result.get("message", ""),
         step="phone_verify",
         extra=result,
+    )
+
+
+async def run_change_payments_country(
+    profile_id: int,
+    account_id: int,
+    payment_config: dict,
+    password: str,
+    totp_secret: str = "",
+    target_country: str = "US",
+    on_step=None,
+    cancel_token=None,
+) -> AutomationResult:
+    """切换 Payments 账单地区，最终以 Settings 可见国家为准。"""
+    page, err = _get_page_or_fail(profile_id)
+    if err:
+        return err
+    return await _run_sync(
+        change_payments_country_sync,
+        page,
+        payment_config,
+        password,
+        totp_secret,
+        target_country=target_country,
+        account_id=account_id,
+        on_step=on_step,
+        cancel_token=cancel_token,
     )

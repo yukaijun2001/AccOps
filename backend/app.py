@@ -19,9 +19,11 @@ from routers import (
     dashboard,
     environment,
     groups,
+    payments,
     settings,
     sms,
     tags,
+    vnc,
 )
 
 
@@ -32,9 +34,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        from services.automation.job_manager import automation_job_manager
         from services.browser import browser_manager
 
         state.code_file.unlink(missing_ok=True)
+        await automation_job_manager.shutdown()
         await browser_manager.stop_all()
 
 
@@ -66,10 +70,14 @@ def create_app() -> FastAPI:
     business.include_router(browser.router)
     business.include_router(automation.router)
     business.include_router(automation_ws.ws_router)
+    business.include_router(payments.router)
     business.include_router(settings.router)
     business.include_router(sms.router)
     business.include_router(tags.router)
     business.include_router(cliproxy.router)
+    business.include_router(vnc.router)
+    business.include_router(vnc.assets_router)
+    business.include_router(vnc.ws_router)
     app.include_router(business, prefix="/api/v1")
     return app
 

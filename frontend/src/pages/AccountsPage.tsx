@@ -42,6 +42,10 @@ import {
 import { createAccountTableColumns, SELECTION_COLUMN_WIDTH } from '@/features/accountsTableColumns';
 import { createDefaultBrowserProfile } from '@/features/browser/browserProfileDefaults';
 import {
+  RemoteDesktopModal,
+  type RemoteDesktopTarget,
+} from '@/features/browser/components/RemoteDesktopModal';
+import {
   buildBrowserRuntimeState,
   updateLoadingAccountSet,
   updateRunningAccountSet,
@@ -90,6 +94,8 @@ const AccountsPage: React.FC = () => {
   const [browserRunning, setBrowserRunning] = useState<Set<number>>(new Set());
   const [browserLoading, setBrowserLoading] = useState<Set<number>>(new Set());
   const [profileMap, setProfileMap] = useState<Record<number, number>>({});
+  const [remoteDesktopTarget, setRemoteDesktopTarget] = useState<RemoteDesktopTarget | null>(null);
+  const [loginFailHints, setLoginFailHints] = useState<Record<number, string>>({});
 
   // 批量导出
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
@@ -105,8 +111,19 @@ const AccountsPage: React.FC = () => {
 
   const { execute: executeAutomation } = useAutomation();
   useAutomationEvents({
-    onSuccess: () => {
+    onSuccess: (_opKey, _message, accountId) => {
+      setLoginFailHints((prev) => {
+        if (!(accountId in prev)) return prev;
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
       void loadAccounts();
+    },
+    onFail: (opKey, message, accountId) => {
+      if (opKey === 'login') {
+        setLoginFailHints((prev) => ({ ...prev, [accountId]: message }));
+      }
     },
   });
 
@@ -178,6 +195,12 @@ const AccountsPage: React.FC = () => {
     const accountId = record.id;
     setBrowserLoading((prev) => updateLoadingAccountSet(prev, accountId, true));
     try {
+      setLoginFailHints((prev) => {
+        if (!(accountId in prev)) return prev;
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
       let profileId = profileMap[accountId];
       if (!profileId) {
         const res = await createBrowserProfile(createDefaultBrowserProfile(accountId, record.email));
@@ -204,12 +227,37 @@ const AccountsPage: React.FC = () => {
     try {
       await stopBrowser(profileId);
       setBrowserRunning((prev) => updateRunningAccountSet(prev, accountId, false));
+      setLoginFailHints((prev) => {
+        if (!(accountId in prev)) return prev;
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
       msg.success('浏览器已停止');
     } catch (error: unknown) {
       msg.error(getErrorMessage(error, '停止失败'));
     } finally {
       setBrowserLoading((prev) => updateLoadingAccountSet(prev, accountId, false));
     }
+  };
+
+  const handleOpenRemoteDesktop = (record: Account, hint?: string) => {
+    setRemoteDesktopTarget({
+      accountId: record.id,
+      profileId: profileMap[record.id] ?? null,
+      email: record.email,
+      hint: hint ?? null,
+    });
+  };
+
+  const handleResumeLogin = (accountId: number) => {
+    setLoginFailHints((prev) => {
+      if (!(accountId in prev)) return prev;
+      const next = { ...prev };
+      delete next[accountId];
+      return next;
+    });
+    executeAutomation(accountId, 'login', {}, 'login');
   };
 
   const handleAdd = () => { setEditingAccount(null); setModalVisible(true); };
@@ -379,6 +427,7 @@ const AccountsPage: React.FC = () => {
   const baseColumns = createAccountTableColumns({
     browserLoading,
     browserRunning,
+    loginFailHints,
     masked,
     onCopyFullAccount: copyFullAccount,
     onCopyText: copyToClipboard,
@@ -387,6 +436,7 @@ const AccountsPage: React.FC = () => {
     onEdit: handleEdit,
     onExportAccount: handleExportSingle,
     onLaunchAndLogin: handleLaunchAndLogin,
+    onOpenRemoteDesktop: handleOpenRemoteDesktop,
     onStopBrowser: handleStopBrowser,
     onMarkUnusable: handleMarkUnusable,
     onClearStatus: handleClearStatus,
@@ -698,6 +748,12 @@ const AccountsPage: React.FC = () => {
           )}
         </Flex>
       </Modal>
+      <RemoteDesktopModal
+        open={remoteDesktopTarget !== null}
+        target={remoteDesktopTarget}
+        onClose={() => setRemoteDesktopTarget(null)}
+        onResumeLogin={handleResumeLogin}
+      />
     </div>
   );
 };

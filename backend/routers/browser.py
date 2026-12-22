@@ -197,6 +197,15 @@ async def get_browser_status(profile_id: int):
     return browser_manager.get_status(profile_id)
 
 
+@router.post("/{profile_id}/focus")
+async def focus_browser(profile_id: int):
+    """将运行中的浏览器窗口置顶聚焦，便于在 noVNC 中操作。"""
+    if not browser_manager.is_running(profile_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="浏览器未在运行")
+    focused = await asyncio.to_thread(browser_manager.focus_window, profile_id)
+    return {"focused": focused, "profile_id": profile_id}
+
+
 @router.delete("/{profile_id}/data")
 async def clear_profile_data(profile_id: int, db: Session = Depends(get_db)):
     """清除浏览器数据（保留配置记录）"""

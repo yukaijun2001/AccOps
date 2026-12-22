@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from core.constants import (
     ACTION_FAMILY_ACCEPT,
     ACTION_FAMILY_CREATE,
+    ACTION_FAMILY_INVITE,
     ACTION_FAMILY_LEAVE,
     ACTION_FAMILY_REMOVE,
 )
@@ -26,6 +27,7 @@ from services.automation import (
     run_remove_family_member,
     run_send_family_invite,
 )
+from services.automation.job_manager import automation_job_manager
 from services.automation.persistence import (
     decrypt_field,
     handle_login_success,
@@ -144,8 +146,24 @@ async def send_family_invite(req: FamilyInviteRequest, db: Session = Depends(get
 
     profile_id = _get_profile_id(req.account_id, db)
     result = await run_send_family_invite(profile_id, req.invite_email)
-    if result.success:
+    family_created = bool(result.extra and result.extra.get("family_created"))
+    if result.success or family_created:
         save_browser_cookies(req.account_id, profile_id)
+    if result.success:
+        sync_group_after_action(
+            ACTION_FAMILY_INVITE,
+            req.account_id,
+            True,
+            result.message,
+            {"invite_email": req.invite_email, "family_created": family_created},
+        )
+    elif family_created:
+        sync_group_after_action(
+            ACTION_FAMILY_CREATE,
+            req.account_id,
+            True,
+            "自动创建家庭组成功",
+        )
     return result.to_dict()
 
 
@@ -273,3 +291,18 @@ async def download_oauth_credential(account_id: int, db: Session = Depends(get_d
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---- 后台托管任务查询与取消 ----
+
+@router.get("/jobs")
+async def list_automation_jobs():
+    """列出所有运行中及近期完成的自动化任务快照（供页面刷新后恢复进度与日志）。"""
+    return {"jobs": automation_job_manager.list_jobs()}
+
+
+@router.post("/jobs/{account_id}/cancel")
+async def cancel_automation_job(account_id: int):
+    """显式取消指定账号正在运行的自动化任务。"""
+    cancelled = await automation_job_manager.cancel(account_id)
+    return {"cancelled": cancelled, "account_id": account_id}

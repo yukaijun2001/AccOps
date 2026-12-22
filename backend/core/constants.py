@@ -194,6 +194,7 @@ ACTION_FAMILY_BATCH_REMOVE = "family-batch-remove"
 ACTION_FAMILY_SWAP = "family-swap"
 ACTION_OAUTH = "oauth"
 ACTION_PHONE_VERIFY = "phone-verify"
+ACTION_PAYMENTS_COUNTRY = "payments-country"
 
 # -- Replace workflow phase labels --
 PHASE_REMOVE_OLD = "--- 移除旧成员 ---"

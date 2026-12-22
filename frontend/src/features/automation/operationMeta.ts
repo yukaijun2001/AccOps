@@ -6,7 +6,14 @@ export interface AutomationOperationField {
 }
 
 export interface AutomationOperationDefinition {
-  key: 'family-discover' | 'family-create' | 'family-invite' | 'family-accept' | 'family-remove' | 'family-swap'
+  key:
+    | 'family-discover'
+    | 'family-create'
+    | 'family-invite'
+    | 'family-accept'
+    | 'family-remove'
+    | 'family-swap'
+    | 'payments-country'
   label: string
   color: string
   needBrowser: boolean
@@ -19,6 +26,15 @@ export interface AutomationAccountState {
   family_group_id?: number | null
   is_family_owner?: boolean
   family_member_count?: number | null
+}
+
+export const PAYMENTS_COUNTRY_OPERATION: AutomationOperationDefinition = {
+  key: 'payments-country',
+  label: '改美区',
+  color: '#2f54eb',
+  needBrowser: true,
+  danger: true,
+  role: 'any',
 }
 
 export const FAMILY_AUTOMATION_OPERATIONS: AutomationOperationDefinition[] = [
@@ -68,6 +84,7 @@ export const FAMILY_AUTOMATION_OPERATIONS: AutomationOperationDefinition[] = [
     danger: true,
     role: 'owner',
   },
+  PAYMENTS_COUNTRY_OPERATION,
 ]
 
 export function getVisibleAutomationOperations(
@@ -75,7 +92,8 @@ export function getVisibleAutomationOperations(
 ): AutomationOperationDefinition[] {
   const hasGroup = Boolean(account.family_group_id)
   const isOwner = Boolean(account.is_family_owner)
-  const isFull = (account.family_member_count ?? 0) >= 6
+  const memberCount = account.family_member_count ?? 0
+  const isFull = memberCount >= 6
 
   return FAMILY_AUTOMATION_OPERATIONS.filter((operation) => {
     if (!operation.role || operation.role === 'any') {
@@ -91,7 +109,11 @@ export function getVisibleAutomationOperations(
     }
 
     if (operation.role === 'no-group') {
-      return !hasGroup
+      if (!hasGroup) {
+        return true
+      }
+      // 手动创建的本地分组尚未在 Google 建组（memberCount === 0）时，允许主号直接点击“建组”
+      return isOwner && operation.key === 'family-create' && memberCount === 0
     }
 
     return true

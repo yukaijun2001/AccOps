@@ -1,12 +1,14 @@
 import React, { useMemo } from 'react'
 import { Button, Checkbox, Empty, Flex, Spin, Tag, Tooltip, Typography } from 'antd'
-import { ArrowLeftOutlined, CloudUploadOutlined, EyeInvisibleOutlined, EyeOutlined, LoginOutlined, PoweroffOutlined, SafetyCertificateOutlined, TeamOutlined, UsergroupAddOutlined } from '@ant-design/icons'
+import { ArrowLeftOutlined, CloudUploadOutlined, DesktopOutlined, EyeInvisibleOutlined, EyeOutlined, LoginOutlined, PoweroffOutlined, SafetyCertificateOutlined, TeamOutlined, UsergroupAddOutlined } from '@ant-design/icons'
 import { useNavigate, useParams } from 'react-router-dom'
 
+import { RemoteDesktopModal } from '@/features/browser/components/RemoteDesktopModal'
 import { GroupAccountCard } from '@/features/group-detail/components/GroupAccountCard'
 import { GroupOperationLogPanel } from '@/features/group-detail/components/GroupOperationLogPanel'
 import { GroupOperationModal } from '@/features/group-detail/components/GroupOperationModal'
 import { useGroupDetailController } from '@/features/group-detail/useGroupDetailController'
+import { PaymentsCountryModal } from '@/features/payments/components/PaymentsCountryModal'
 
 const { Text } = Typography
 
@@ -145,6 +147,20 @@ const GroupDetailPage: React.FC = () => {
             onClick={() => void controller.handleBatchStop()}
           />
         </Tooltip>
+        <Tooltip title="打开容器远程桌面 (noVNC)">
+          <Button
+            size="small"
+            type="text"
+            icon={<DesktopOutlined />}
+            onClick={() =>
+              controller.handleOpenRemoteDesktop(
+                controller.selectedAccount && controller.browserRunning.has(controller.selectedAccount.id)
+                  ? controller.selectedAccount
+                  : null,
+              )
+            }
+          />
+        </Tooltip>
         <Tooltip title={controller.masked ? '显示邮箱' : '隐藏邮箱'}>
           <Button
             type="text"
@@ -192,6 +208,11 @@ const GroupDetailPage: React.FC = () => {
         <GroupOperationLogPanel
           account={controller.selectedAccount}
           opState={controller.selectedOpState}
+          isBrowserRunning={
+            controller.selectedAccount ? controller.browserRunning.has(controller.selectedAccount.id) : false
+          }
+          onOpenRemoteDesktop={controller.handleOpenRemoteDesktop}
+          onResumeLogin={controller.handleResumeLogin}
         />
       </div>
 
@@ -215,6 +236,18 @@ const GroupDetailPage: React.FC = () => {
         onSearchEmails={controller.handleEmailSearch}
         capacity={modalCapacity}
         selectAll={modalSelectAll}
+      />
+      <PaymentsCountryModal
+        account={controller.paymentAccount}
+        open={controller.paymentAccount !== null}
+        onCancel={controller.handleClosePaymentsCountry}
+        onExecute={controller.handleExecutePaymentsCountry}
+      />
+      <RemoteDesktopModal
+        open={controller.remoteDesktopTarget !== null}
+        target={controller.remoteDesktopTarget}
+        onClose={controller.handleCloseRemoteDesktop}
+        onResumeLogin={controller.handleResumeLogin}
       />
     </div>
   )

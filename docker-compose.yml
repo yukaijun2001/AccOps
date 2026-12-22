@@ -34,6 +34,7 @@ services:
       BACKEND_HOST: "0.0.0.0"
       BACKEND_PORT: "17893"
       FRONTEND_PORT: "${FRONTEND_PORT:-17894}"
+      TZ: "${TZ:-Asia/Shanghai}"
     # Docker embedded resolver may inherit an empty upstream list from Colima/VPN DNS.
     dns:
       - 8.8.8.8

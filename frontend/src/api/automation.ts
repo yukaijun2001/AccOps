@@ -1,4 +1,5 @@
 /** 自动化操作相关 API */
+import type { AutomationJobSnapshot } from '@/types/automation';
 import client, { API_PREFIX } from './client';
 
 const BASE = `${API_PREFIX}/automation`;
@@ -70,3 +71,11 @@ export const downloadOAuthCredential = async (accountId: number) => {
   const filename = match ? decodeURIComponent(match[1]) : 'credential.json';
   return { blob: res.data, filename };
 };
+
+/** 查询服务端正在运行及近期完成的自动化任务（用于刷新页面后恢复进度） */
+export const getAutomationJobs = () =>
+  client.get<{ jobs: AutomationJobSnapshot[] }>(`${BASE}/jobs`);
+
+/** 显式取消指定账号的后台自动化任务 */
+export const cancelAutomationJob = (accountId: number) =>
+  client.post<{ cancelled: boolean; account_id: number }>(`${BASE}/jobs/${accountId}/cancel`);

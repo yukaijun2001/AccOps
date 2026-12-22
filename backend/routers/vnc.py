@@ -1,0 +1,256 @@
+"""noVNC 远程桌面静态资源与 JWT 鉴权 WebSocket-to-VNC 代理。
+
+安全设计：
+- x11vnc 仅监听容器回环 127.0.0.1:5900，不对外暴露端口。
+- 用户必须先通过已鉴权 API `POST /api/v1/vnc/session` 换取短期受限 VNC Token（scope="vnc"）。
+- WebSocket 代理 `WS /api/v1/ws/vnc` 强制校验 VNC Token 后再转发至 127.0.0.1:5900。
+- 静态资源路由仅映射 `ACCOPS_NOVNC_DIR` 目录内的文件，严格禁止路径穿越。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import mimetypes
+import os
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from deps import create_vnc_token, verify_token, verify_vnc_token
+from models.database import get_db
+from models.orm import BrowserProfile
+from services.browser import browser_manager
+
+logger = logging.getLogger(__name__)
+
+VNC_HOST = "127.0.0.1"
+VNC_SESSION_TTL_MINUTES = 15
+
+_EXTRA_MIME_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".json": "application/json; charset=utf-8",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".mp3": "audio/mpeg",
+    ".oga": "audio/ogg",
+}
+
+router = APIRouter(
+    prefix="/vnc",
+    tags=["远程桌面"],
+    dependencies=[Depends(verify_token)],
+)
+assets_router = APIRouter(tags=["远程桌面"])
+ws_router = APIRouter(tags=["远程桌面"])
+
+
+class VncSessionRequest(BaseModel):
+    profile_id: int | None = None
+    account_id: int | None = None
+
+
+def _get_vnc_port() -> int:
+    try:
+        port = int(os.environ.get("ACCOPS_VNC_PORT", "5900"))
+        if 1 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    return 5900
+
+
+def _get_novnc_dir() -> Path:
+    return Path(os.environ.get("ACCOPS_NOVNC_DIR", "/usr/share/novnc"))
+
+
+async def check_vnc_available() -> tuple[bool, str]:
+    """检查 noVNC 静态资源与本地 x11vnc 服务是否可用。"""
+    novnc_dir = _get_novnc_dir()
+    if not (novnc_dir / "vnc.html").is_file():
+        return (
+            False,
+            "当前环境未启用内置 noVNC（仅 Docker 部署内置远程桌面；本地模式请直接查看桌面浏览器窗口）",
+        )
+
+    port = _get_vnc_port()
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(VNC_HOST, port),
+            timeout=0.5,
+        )
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        return True, ""
+    except OSError:
+        return False, f"容器 VNC 服务未就绪 (127.0.0.1:{port} 无法连接)"
+    except TimeoutError:
+        return False, f"容器 VNC 服务响应超时 (127.0.0.1:{port})"
+
+
+def _resolve_target_profile_id(db: Session, payload: VncSessionRequest | None) -> int | None:
+    if payload is None:
+        return None
+    if payload.profile_id is not None:
+        return payload.profile_id
+    if payload.account_id is not None:
+        profiles = (
+            db.query(BrowserProfile)
+            .filter(BrowserProfile.account_id == payload.account_id)
+            .all()
+        )
+        for profile in profiles:
+            if browser_manager.is_running(profile.id):
+                return profile.id
+        if profiles:
+            return profiles[-1].id
+    return None
+
+
+@router.get("/status")
+async def get_vnc_status():
+    """查询远程桌面 (noVNC) 是否可用。"""
+    available, reason = await check_vnc_available()
+    return {"available": available, "reason": reason}
+
+
+@router.post("/session")
+async def create_vnc_session(
+    payload: VncSessionRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    """签发短期 noVNC 访问链接，并在指定账号/配置时将其浏览器窗口置顶。"""
+    available, reason = await check_vnc_available()
+    if not available:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=reason,
+        )
+
+    target_profile_id = _resolve_target_profile_id(db, payload)
+    focused = False
+    if target_profile_id is not None:
+        focused = await asyncio.to_thread(browser_manager.focus_window, target_profile_id)
+
+    vnc_token = create_vnc_token(VNC_SESSION_TTL_MINUTES)
+    ws_path = f"api/v1/ws/vnc?token={vnc_token}"
+    encoded_path = quote(ws_path, safe="")
+    viewer_url = (
+        "/api/v1/novnc/vnc.html"
+        f"#autoconnect=1&resize=scale&reconnect=1&reconnect_delay=1500&path={encoded_path}"
+    )
+    return {
+        "available": True,
+        "viewer_url": viewer_url,
+        "expires_in": VNC_SESSION_TTL_MINUTES * 60,
+        "focused": focused,
+        "profile_id": target_profile_id,
+    }
+
+
+@assets_router.get("/novnc")
+@assets_router.get("/novnc/{asset_path:path}")
+async def serve_novnc_asset(asset_path: str = "vnc.html"):
+    """安全提供 noVNC 前端静态文件（不含用户数据；真实 VNC 连接需经 /ws/vnc 鉴权）。"""
+    novnc_dir = _get_novnc_dir().resolve()
+    if not novnc_dir.is_dir():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="noVNC 未安装")
+
+    rel = (asset_path or "vnc.html").lstrip("/")
+    if not rel:
+        rel = "vnc.html"
+    target = (novnc_dir / rel).resolve()
+    if not target.is_relative_to(novnc_dir) or not target.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在")
+
+    media_type = _EXTRA_MIME_TYPES.get(target.suffix.lower())
+    if media_type is None:
+        media_type, _ = mimetypes.guess_type(str(target))
+    return FileResponse(target, media_type=media_type)
+
+
+@ws_router.websocket("/ws/vnc")
+async def vnc_websocket_proxy(ws: WebSocket):
+    """受 VNC Token 鉴权的 WebSocket <-> 127.0.0.1:5900 TCP 双向字节流代理。"""
+    token = ws.query_params.get("token", "")
+    if not token or not verify_vnc_token(token):
+        await ws.close(code=4001, reason="Invalid VNC token")
+        return
+
+    requested_protocols = [
+        item.strip()
+        for item in ws.headers.get("sec-websocket-protocol", "").split(",")
+        if item.strip()
+    ]
+    subprotocol = (
+        "binary"
+        if "binary" in requested_protocols
+        else (requested_protocols[0] if requested_protocols else None)
+    )
+    await ws.accept(subprotocol=subprotocol)
+
+    port = _get_vnc_port()
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(VNC_HOST, port),
+            timeout=3.0,
+        )
+    except Exception as exc:
+        logger.warning("无法连接容器 VNC 服务 (127.0.0.1:%s): %s", port, exc)
+        with contextlib.suppress(Exception):
+            await ws.close(code=1011, reason="VNC unavailable")
+        return
+
+    async def ws_to_tcp() -> None:
+        try:
+            while True:
+                message = await ws.receive()
+                msg_type = message.get("type")
+                if msg_type == "websocket.disconnect":
+                    break
+                raw_bytes = message.get("bytes")
+                if raw_bytes is None and message.get("text") is not None:
+                    raw_bytes = message["text"].encode("utf-8")
+                if raw_bytes:
+                    writer.write(raw_bytes)
+                    await writer.drain()
+        except (WebSocketDisconnect, ConnectionResetError, BrokenPipeError):
+            pass
+
+    async def tcp_to_ws() -> None:
+        try:
+            while True:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    break
+                await ws.send_bytes(chunk)
+        except (WebSocketDisconnect, ConnectionResetError, BrokenPipeError, RuntimeError):
+            pass
+
+    tasks = [
+        asyncio.create_task(ws_to_tcp()),
+        asyncio.create_task(tcp_to_ws()),
+    ]
+    try:
+        _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    finally:
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
+        with contextlib.suppress(Exception):
+            await ws.close()

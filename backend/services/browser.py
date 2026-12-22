@@ -11,10 +11,13 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from DrissionPage import ChromiumOptions, WebPage
 
@@ -23,11 +26,9 @@ from core.constants import (
     BROWSER_PORT_MIN,
     SEL_EMAIL_INPUT,
     SEL_EMAIL_NEXT,
-    SEL_SKIP,
-    SEL_SKIP_LATER_CN,
-    SEL_SKIP_LATER_CN2,
-    SEL_SKIP_NOT_NOW,
+    SEL_PASSWORD_INPUT,
 )
+from core.parsing import with_google_hl
 from services.auth_steps import enter_password, enter_totp
 from services.page_wait import (
     safe_click,
@@ -43,6 +44,332 @@ logger = logging.getLogger(__name__)
 # 浏览器用户数据根目录
 PROFILES_DIR = Path(__file__).resolve().parent.parent / ".browser_profiles"
 
+_DOCKER_WEBGL_ARGS = (
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
+    "--enable-webgl",
+    "--ignore-gpu-blocklist",
+)
+
+
+@dataclass
+class LoginOutcome:
+    """Google 登录结果及诊断详情。"""
+
+    success: bool
+    reason: str
+    error_code: str = ""
+    step: str = "login"
+    url: str = ""
+    needs_manual: bool = False
+
+
+def _email_identity_candidates(email: str) -> set[str]:
+    """生成邮箱等价匹配集合（兼容 Gmail 点号与 googlemail.com）。"""
+    raw_target = (email or "").strip().casefold()
+    candidates = {raw_target} if raw_target else set()
+    local, separator, domain = raw_target.rpartition("@")
+    if separator and domain in {"gmail.com", "googlemail.com"}:
+        compact = local.replace(".", "")
+        candidates.update({
+            f"{compact}@gmail.com",
+            f"{compact}@googlemail.com",
+        })
+    return candidates
+
+
+def _sanitize_url_for_display(url: str) -> str:
+    """仅保留 scheme://host/path，避免把 TL/dsh 等敏感参数展示给前端。"""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        if parts.scheme and parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}{parts.path}"
+    except Exception:
+        pass
+    return raw.split("?", 1)[0]
+
+
+def _parse_xvfb_resolution(spec: str | None) -> tuple[int, int]:
+    """从 WxHxD（如 1440x900x24）解析 Xvfb 分辨率，失败回退 1440x900。"""
+    text = (spec or "").strip().lower()
+    parts = text.split("x")
+    if len(parts) >= 2:
+        try:
+            width = int(parts[0])
+            height = int(parts[1])
+            if width >= 640 and height >= 480:
+                return width, height
+        except ValueError:
+            pass
+    return 1440, 900
+
+
+def build_chromium_options(
+    port: int,
+    data_dir: Path | str,
+    profile=None,
+    *,
+    headless: bool = False,
+    in_docker: bool | None = None,
+    xvfb_screen: str | None = None,
+) -> ChromiumOptions:
+    """构建 DrissionPage 的 ChromiumOptions（含容器指纹优化与 profile 配置应用）。"""
+    is_docker = (os.environ.get("ACCOPS_DOCKER") == "1") if in_docker is None else in_docker
+    language = (getattr(profile, "language", "") or "en-US").strip() or "en-US"
+    user_agent = (getattr(profile, "user_agent", "") or "").strip()
+    webrtc_disabled = getattr(profile, "webrtc_disabled", True)
+    if webrtc_disabled is None:
+        webrtc_disabled = True
+
+    req_width = getattr(profile, "screen_width", None) or 1440
+    req_height = getattr(profile, "screen_height", None) or 900
+    if is_docker:
+        xvfb_w, xvfb_h = _parse_xvfb_resolution(
+            xvfb_screen if xvfb_screen is not None else os.environ.get("ACCOPS_XVFB_SCREEN")
+        )
+        win_width = max(800, min(int(req_width), xvfb_w))
+        win_height = max(600, min(int(req_height), xvfb_h))
+    else:
+        win_width = max(800, int(req_width))
+        win_height = max(600, int(req_height))
+
+    co = ChromiumOptions()
+    co.set_address(f"127.0.0.1:{port}")
+    co.set_user_data_path(str(data_dir))
+    co.set_argument("--lang", language)
+    co.set_argument("--accept-lang", language)
+    co.set_argument("--disable-blink-features=AutomationControlled")
+    co.set_argument(f"--window-size={win_width},{win_height}")
+    co.set_argument("--window-position=0,0")
+
+    if user_agent:
+        co.set_argument(f"--user-agent={user_agent}")
+
+    if webrtc_disabled:
+        co.set_argument("--webrtc-ip-handling-policy=disable_non_proxied_udp")
+        co.set_argument("--force-webrtc-ip-handling-policy")
+
+    # Docker's default seccomp profile blocks Chromium's user/PID namespace
+    # setup even when chromium-sandbox is installed.  Keep the fallback
+    # container-only: local development still uses Chromium's normal sandbox.
+    if is_docker:
+        co.set_argument("--no-sandbox")
+        # 无 GPU 容器默认 WebGL 为 null，容易触发 Google BotGuard / reCAPTCHA；
+        # 显式启用 SwiftShader 软渲染补齐 WebGL/WebGL2 上下文。
+        for arg in _DOCKER_WEBGL_ARGS:
+            co.set_argument(arg)
+
+    if headless:
+        co.headless()
+
+    # 代理
+    if profile is not None and getattr(profile, "proxy_type", "") and getattr(profile, "proxy_host", ""):
+        proxy_url = f"{profile.proxy_type}://{profile.proxy_host}:{profile.proxy_port}"
+        co.set_argument(f"--proxy-server={proxy_url}")
+
+    return co
+
+
+def _page_text_snapshot(page) -> tuple[str, str, str]:
+    """安全读取当前页面 (url, html, inner_text)。"""
+    try:
+        url = safe_url(page)
+    except Exception:
+        url = ""
+    try:
+        html = page.html or ""
+    except Exception:
+        html = ""
+    text = ""
+    try:
+        text = str(page.run_js("return document.body ? document.body.innerText : ''") or "")
+    except Exception:
+        pass
+    return url, html, text
+
+
+def diagnose_google_login_state(
+    url: str,
+    html: str,
+    text: str = "",
+    *,
+    has_totp: bool = False,
+    phase: str = "login",
+) -> LoginOutcome | None:
+    """根据 Google 页面 URL、HTML 与可见文本诊断登录阻塞原因。
+
+    返回 None 表示当前页面未命中明确的阻塞/错误特征。
+    """
+    url_lower = (url or "").casefold()
+    html_lower = (html or "").casefold()
+    text_lower = (text or "").casefold()
+    # 优先使用可见文本，缺失时回退到 HTML，避免单测只提供 HTML 时漏检。
+    haystack = text_lower or html_lower
+    clean_url = _sanitize_url_for_display(url)
+
+    # 1. reCAPTCHA / 人机验证
+    if (
+        "challenge/recaptcha" in url_lower
+        or "challenge/captcha" in url_lower
+        or "confirm you're not a robot" in haystack
+        or "confirm you’re not a robot" in haystack
+        or "type the text you hear or see" in haystack
+        or "输入您听到或看到的文字" in haystack
+        or (
+            "accounts.google.com" in url_lower
+            and "challenge" in url_lower
+            and "google.com/recaptcha/" in html_lower
+        )
+    ):
+        return LoginOutcome(
+            success=False,
+            reason="触发 Google reCAPTCHA 人机验证，请打开远程桌面 (noVNC) 手动完成验证后点击“继续登录”",
+            error_code="captcha_required",
+            step=phase,
+            url=clean_url,
+            needs_manual=True,
+        )
+
+    # 2. 账号不存在
+    if (
+        "couldn't find your google account" in haystack
+        or "couldn’t find your google account" in haystack
+        or "找不到您的 google 账号" in haystack
+        or "找不到您的google账号" in haystack
+    ):
+        return LoginOutcome(
+            success=False,
+            reason="Google 账号不存在，请检查邮箱拼写",
+            error_code="invalid_credentials",
+            step="email",
+            url=clean_url,
+            needs_manual=False,
+        )
+
+    # 3. 密码错误
+    if (
+        "wrong password" in haystack
+        or "密码错误" in haystack
+        or "try again or click forgot password" in haystack
+    ):
+        return LoginOutcome(
+            success=False,
+            reason="Google 账号密码错误，请核对账号密码",
+            error_code="invalid_credentials",
+            step="password",
+            url=clean_url,
+            needs_manual=False,
+        )
+
+    # 4. 账号被停用/删除
+    if (
+        "disabled" in url_lower
+        or "deletedaccount" in url_lower
+        or "your account has been disabled" in haystack
+        or "您的账号已被停用" in haystack
+    ):
+        return LoginOutcome(
+            success=False,
+            reason="Google 账号已被停用或删除",
+            error_code="login_rejected",
+            step=phase,
+            url=clean_url,
+            needs_manual=False,
+        )
+
+    # 5. Google 拒绝登录 / 环境不被信任
+    if (
+        "deniedsigninrejected" in url_lower
+        or "/signin/rejected" in url_lower
+        or "this browser or app may not be secure" in haystack
+        or "此浏览器或应用可能不安全" in haystack
+        or "couldn't sign you in" in haystack
+        or "couldn’t sign you in" in haystack
+        or "无法登录" in haystack
+    ):
+        return LoginOutcome(
+            success=False,
+            reason="Google 拒绝了此次登录（IP/风控受限或浏览器环境被拦截），建议更换干净代理或打开远程桌面 (noVNC) 查看详情",
+            error_code="login_rejected",
+            step=phase,
+            url=clean_url,
+            needs_manual=True,
+        )
+
+    # 6. 手机短信/语音验证
+    if (
+        "challenge/iap" in url_lower
+        or "challenge/ipp" in url_lower
+        or "challenge/sms" in url_lower
+        or "confirm your phone number" in haystack
+        or "get a verification code" in haystack
+        or "获取验证码" in haystack
+    ):
+        return LoginOutcome(
+            success=False,
+            reason="Google 要求手机/短信验证，请打开远程桌面 (noVNC) 手动完成验证后点击“继续登录”",
+            error_code="manual_verification_required",
+            step="challenge",
+            url=clean_url,
+            needs_manual=True,
+        )
+
+    # 7. 设备推送确认
+    if "challenge/dp" in url_lower or "challenge/az" in url_lower:
+        return LoginOutcome(
+            success=False,
+            reason="Google 要求在已登录设备/手机上确认本次登录，请打开远程桌面 (noVNC) 切换其他验证方式或在设备上确认",
+            error_code="manual_verification_required",
+            step="challenge",
+            url=clean_url,
+            needs_manual=True,
+        )
+
+    # 8. 2FA / TOTP 验证页
+    if "challenge/totp" in url_lower or "challenge/ootp" in url_lower:
+        if "wrong code" in haystack or "验证码有误" in haystack or "代码不正确" in haystack:
+            return LoginOutcome(
+                success=False,
+                reason="2FA (TOTP) 验证码校验失败，请检查 TOTP 密钥或容器系统时间，也可在远程桌面 (noVNC) 手动输入",
+                error_code="invalid_credentials",
+                step="totp",
+                url=clean_url,
+                needs_manual=True,
+            )
+        if not has_totp:
+            return LoginOutcome(
+                success=False,
+                reason="账号开启了 2FA 验证，但未配置 TOTP 密钥；请补充密钥或打开远程桌面 (noVNC) 手动完成验证",
+                error_code="invalid_credentials",
+                step="totp",
+                url=clean_url,
+                needs_manual=True,
+            )
+
+    # 9. 其他需要人工选择或确认的 challenge 页（如备用邮箱/安全密钥/选择页）
+    if any(marker in url_lower for marker in (
+        "challenge/selection",
+        "challenge/kpe",
+        "challenge/kpp",
+        "challenge/sk",
+        "challenge/bc",
+        "challenge/ipe",
+    )):
+        return LoginOutcome(
+            success=False,
+            reason="Google 需要额外的二次验证（如备用邮箱/验证方式选择），请打开远程桌面 (noVNC) 手动完成验证",
+            error_code="manual_verification_required",
+            step="challenge",
+            url=clean_url,
+            needs_manual=True,
+        )
+
+    return None
+
 
 def _wait_for_login_success(page, email: str, timeout: float = 20.0,
                             poll_interval: float = 0.5) -> bool:
@@ -53,7 +380,8 @@ def _wait_for_login_success(page, email: str, timeout: float = 20.0,
     ``myaccount.google.com``。一次性读取 URL 会产生“登录失败”的假阴性。
     该函数只读取当前页面状态，不执行额外导航；超时后再做一次头像兜底检查。
     """
-    target = (email or "").strip().casefold()
+    raw_target = (email or "").strip().casefold()
+    identity_candidates = _email_identity_candidates(email)
     deadline = time.monotonic() + max(0.0, timeout)
 
     def _snapshot() -> tuple[str, str]:
@@ -69,14 +397,14 @@ def _wait_for_login_success(page, email: str, timeout: float = 20.0,
 
     def _is_success(url: str, html: str) -> bool:
         # 页面明确带目标账号身份时，myaccount 主页/子页均可视为成功。
-        has_identity = bool(target) and target in html
+        has_identity = any(candidate in html for candidate in identity_candidates)
         is_account_page = (
             "myaccount.google.com" in url
             and "account/about" not in url
             and "signin" not in url
             and "sessionexpired" not in url
         )
-        if is_account_page and (has_identity or not target):
+        if is_account_page and (has_identity or not raw_target):
             return True
 
         # 登录完成后的 Google 页面有时不是 myaccount（例如首页/服务页），
@@ -102,10 +430,120 @@ def _wait_for_login_success(page, email: str, timeout: float = 20.0,
         avatar = (
             safe_ele(page, "@aria-label=Google Account", timeout=2)
             or safe_ele(page, "img.gb_q", timeout=1)
+            or safe_ele(page, 'css:a[href*="SignOutOptions"]', timeout=1)
         )
     except Exception:
         avatar = None
     return bool(avatar)
+
+
+_LOGIN_SKIP_LABELS = (
+    "以后再说",
+    "稍后再说",
+    "暂不设置",
+    "现在不设置",
+    "Not now",
+    "Maybe later",
+    "Remind me later",
+    "Skip",
+)
+
+
+def _click_login_skip(page) -> str:
+    """点击登录后的可跳过提示，返回命中的按钮文字。
+
+    单独用元素定位容易受页面刚刷新、按钮由 c-wiz 延迟挂载影响；这里用实时
+    DOM 扫描并按可见性过滤。Passkey 引导页使用 "以后再说" / "Not now"。
+    """
+    labels = json.dumps(_LOGIN_SKIP_LABELS, ensure_ascii=False)
+    js = r"""
+    return (function(labels) {
+      var wanted = labels.map(function(value) {
+        return String(value).trim().toLowerCase();
+      });
+      var nodes = document.querySelectorAll(
+        'button, a, [role="button"], [jsname][role="link"]'
+      );
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (!node.getClientRects().length) continue;
+        if (node.getAttribute('aria-disabled') === 'true' || node.disabled) continue;
+        var text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (wanted.indexOf(text.toLowerCase()) !== -1) {
+          node.click();
+          return text;
+        }
+      }
+      return '';
+    })(__ACC_LOGIN_SKIP_LABELS__)
+    """.replace("__ACC_LOGIN_SKIP_LABELS__", labels)
+
+    surfaces = [page]
+    try:
+        surfaces.extend(page.get_frames() or [])
+    except Exception:
+        pass
+    for surface in surfaces:
+        try:
+            clicked = str(surface.run_js(js) or "").strip()
+            if clicked:
+                return clicked
+        except Exception:
+            continue
+    return ""
+
+
+def _finish_login_challenges(
+    page,
+    email: str,
+    totp_secret: str = "",
+    *,
+    timeout: float = 25.0,
+    cancel_token=None,
+) -> bool:
+    """轮询登录后的 TOTP 与可跳过引导页，直到登录成功或超时。
+
+    Google 在密码提交后可能异步跳到 Passkey 引导页；用户要求全部可跳过项
+    直接点“以后再说”/“Not now”。同时兼容 TOTP 页面延迟出现。
+    """
+    deadline = time.monotonic() + timeout
+    last_totp_at = 0.0
+    last_totp_url = ""
+
+    while time.monotonic() < deadline:
+        if cancel_token:
+            cancel_token.check()
+        if _wait_for_login_success(page, email, timeout=0):
+            return True
+
+        url = safe_url(page)
+        if (
+            totp_secret
+            and "challenge" in url.casefold()
+            and (url != last_totp_url or time.monotonic() - last_totp_at >= 12)
+        ):
+            totp_input = safe_ele(
+                page,
+                'css:input[autocomplete="one-time-code"], input[type="tel"]',
+                timeout=0.2,
+                retries=1,
+            )
+            if totp_input and enter_totp(page, totp_secret, timeout=3):
+                last_totp_at = time.monotonic()
+                last_totp_url = url
+                logger.info("登录 TOTP 已提交: %s", url)
+                wait_page_stable(page, timeout=10)
+                continue
+
+        skipped = _click_login_skip(page)
+        if skipped:
+            logger.info("跳过登录中间页按钮: %s (%s)", skipped, url)
+            time.sleep(0.8)
+            wait_page_stable(page, timeout=8)
+            continue
+
+        time.sleep(0.5)
+    return _wait_for_login_success(page, email, timeout=0)
 
 
 @dataclass
@@ -308,27 +746,25 @@ class BrowserManager:
         data_dir = self._get_data_dir(profile_id, account_email)
         use_headless = headless if headless is not None else self._is_headless_mode()
 
-        co = ChromiumOptions()
         # 每个实例使用独立随机端口，避免接管已有浏览器
         import random
         port = random.randint(BROWSER_PORT_MIN, BROWSER_PORT_MAX)
-        co.set_address(f"127.0.0.1:{port}")
-        co.set_argument("--lang", "en-US")
-        co.set_user_data_path(str(data_dir))
-        # Docker's default seccomp profile blocks Chromium's user/PID namespace
-        # setup even when chromium-sandbox is installed.  Keep the fallback
-        # container-only: local development still uses Chromium's normal sandbox.
-        if os.environ.get("ACCOPS_DOCKER") == "1":
-            co.set_argument("--no-sandbox")
-        if use_headless:
-            co.headless()
-
-        # 代理
-        if hasattr(profile, "proxy_type") and profile.proxy_type and profile.proxy_host:
-            proxy_url = f"{profile.proxy_type}://{profile.proxy_host}:{profile.proxy_port}"
-            co.set_argument(f"--proxy-server={proxy_url}")
+        co = build_chromium_options(
+            port,
+            data_dir,
+            profile,
+            headless=use_headless,
+        )
 
         page = WebPage(chromium_options=co)
+
+        # 若配置了自定义时区，通过 CDP 覆盖浏览器时区，避免与代理地区或 UTC 冲突。
+        timezone = (getattr(profile, "timezone", "") or "").strip()
+        if timezone:
+            try:
+                page.run_cdp("Emulation.setTimezoneOverride", timezoneId=timezone)
+            except Exception as exc:
+                logger.debug("设置浏览器时区覆盖失败 (%s): %s", timezone, exc)
 
         instance = BrowserInstance(
             profile_id=profile_id,
@@ -338,6 +774,46 @@ class BrowserManager:
         self._instances[profile_id] = instance
         logger.info(f"Browser launched: profile_id={profile_id}")
         return instance
+
+    def focus_window(self, profile_id: int) -> bool:
+        """将指定 profile 的浏览器窗口置顶聚焦，便于在 noVNC 远程桌面中操作。"""
+        if not self.is_running(profile_id):
+            return False
+        instance = self._instances.get(profile_id)
+        if not instance or not instance.page:
+            return False
+
+        focused = False
+        try:
+            instance.page.run_cdp("Page.bringToFront")
+            focused = True
+        except Exception as exc:
+            logger.debug("CDP Page.bringToFront 失败 (profile_id=%s): %s", profile_id, exc)
+
+        pid = self._instance_pid(instance)
+        if pid and shutil.which("xdotool"):
+            try:
+                res = subprocess.run(
+                    ["xdotool", "search", "--pid", str(pid)],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                window_ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+                if window_ids:
+                    subprocess.run(
+                        ["xdotool", "windowactivate", "--sync", window_ids[-1]],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    focused = True
+            except Exception as exc:
+                logger.debug("xdotool 激活窗口失败 (profile_id=%s, pid=%s): %s", profile_id, pid, exc)
+
+        return focused
 
     async def stop(self, profile_id: int) -> None:
         """停止浏览器实例"""
@@ -716,101 +1192,373 @@ browser_manager = BrowserManager()
 # ── 登录与 rapt 获取 ─────────────────────────────────────
 
 
-def login_sync(page, email: str, password: str, totp_secret: str = "",
-               recovery_email: str = "", cancel_token=None) -> bool:
-    """DrissionPage 同步登录 Google 账号
+def _has_password_input(page) -> bool:
+    return bool(
+        safe_ele(page, SEL_PASSWORD_INPUT, timeout=0.2, retries=1)
+        or safe_ele(page, 'input[type="password"]', timeout=0.2, retries=1)
+    )
 
-    Returns: True = 登录成功
+
+def _wait_for_password_or_blocker(
+    page,
+    email: str,
+    *,
+    has_totp: bool,
+    timeout: float = 15.0,
+    cancel_token=None,
+) -> tuple[str, LoginOutcome | None]:
+    """邮箱提交后联合等待密码框出现，同时实时识别 reCAPTCHA/报错以便快速失败。
+
+    Returns:
+        ("password", None) | ("logged_in", None) | ("blocked", LoginOutcome) | ("timeout", None)
     """
-    # 先检测是否已登录 (user-data-dir 保留了上次会话)
-    if cancel_token:
-        cancel_token.check()
-    safe_navigate(page, "https://myaccount.google.com/", min_wait=2.0)
-    url = safe_url(page)
-    # 已登录会停在 myaccount.google.com, 未登录会重定向到 google.com/account/about 或 accounts.google.com
-    if "myaccount.google.com" in url and "account/about" not in url and "signin" not in url:
-        # 确认是目标账号 (页面上应该有邮箱)
-        try:
-            page_text = page.html or ""
-        except Exception:
-            logger.debug("page.html 读取失败, 作为空字符串处理", exc_info=True)
-            page_text = ""
-        if email.lower() in page_text.lower():
-            logger.info(f"账号已登录 (session 有效), email={email}")
-            return True
-        else:
-            logger.info(f"浏览器已登录其他账号, 继续登录 {email}")
-
-    if cancel_token:
-        cancel_token.check()
-    safe_navigate(page, "https://accounts.google.com/signin", min_wait=1.5)
-
-    # 已登录检测: 如果直接跳转到 myaccount 说明已登录
-    if "myaccount.google.com" in safe_url(page):
-        logger.info(f"账号已登录 (跳转到 myaccount), email={email}")
-        return True
-
-    # 邮箱
-    email_input = safe_ele(page, SEL_EMAIL_INPUT, timeout=10)
-    if not email_input:
-        use_another = safe_ele(page, "text:Use another account", timeout=3)
-        if use_another:
-            safe_click(use_another, page=page)
-            wait_page_stable(page, timeout=8)
-            email_input = safe_ele(page, SEL_EMAIL_INPUT, timeout=10)
-    if not email_input:
-        logger.error(f"找不到邮箱输入框, URL: {safe_url(page)}")
-        return False
-
-    safe_input(email_input, email, page=page)
-    time.sleep(0.5)
-    email_next = safe_ele(page, SEL_EMAIL_NEXT, timeout=5)
-    if email_next:
-        safe_click(email_next, page=page)
-    else:
-        logger.warning(f"找不到邮箱下一步按钮, URL: {safe_url(page)}")
-    wait_page_stable(page, timeout=10)
-
-    # 密码
-    if cancel_token:
-        cancel_token.check()
-    time.sleep(1)
-    if not enter_password(page, password, timeout=15):
-        logger.error("找不到密码输入框")
-        return False
-
-    # TOTP
-    if "challenge" in safe_url(page) and totp_secret:
-        enter_totp(page, totp_secret, timeout=10)
-
-    wait_page_stable(page, timeout=8)
-
-    # 处理登录后的中间页 (passkey 引导、恢复选项提示等)
-    for _ in range(3):
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
         if cancel_token:
             cancel_token.check()
-        url = safe_url(page)
-        if "speedbump" in url or "passkeyenrollment" in url or "signinoptions" in url:
-            # 点击 "以后再说" / "Not now" / "Skip" 跳过
-            skip_btn = (
-                safe_ele(page, SEL_SKIP_LATER_CN, timeout=2)
-                or safe_ele(page, SEL_SKIP_NOT_NOW, timeout=2)
-                or safe_ele(page, SEL_SKIP, timeout=2)
-                or safe_ele(page, SEL_SKIP_LATER_CN2, timeout=1)
-            )
-            if skip_btn:
-                safe_click(skip_btn, page=page)
-                logger.info(f"跳过中间页: {url}")
-                wait_page_stable(page, timeout=8)
-                continue
-        break
+        if _wait_for_login_success(page, email, timeout=0):
+            return "logged_in", None
+        if _has_password_input(page):
+            return "password", None
 
-    # Google 在密码提交后经常会经历数次重定向（包括
-    # RotateCookiesPage/ServiceLogin）。不要只检查一次 URL；否则会把
-    # 最终已经登录成功、但尚未完成重定向的页面误判为失败。
-    ok = _wait_for_login_success(page, email)
-    logger.info("登录 %s: %s, URL: %s", email, "OK" if ok else "FAIL", safe_url(page))
-    return ok
+        url, html, text = _page_text_snapshot(page)
+        diagnosed = diagnose_google_login_state(
+            url,
+            html,
+            text,
+            has_totp=has_totp,
+            phase="password",
+        )
+        if diagnosed is not None:
+            return "blocked", diagnosed
+
+        if time.monotonic() >= deadline:
+            return "timeout", None
+        time.sleep(min(0.4, max(0.0, deadline - time.monotonic())))
+
+
+def _finish_login_with_diagnosis(
+    page,
+    email: str,
+    totp_secret: str = "",
+    *,
+    timeout: float = 25.0,
+    cancel_token=None,
+) -> LoginOutcome:
+    """处理密码提交后的 TOTP / Passkey 跳过 / 重定向，并在阻塞时返回明确原因。"""
+    deadline = time.monotonic() + timeout
+    last_totp_at = 0.0
+    last_totp_url = ""
+    manual_blocker_since: float | None = None
+    manual_blocker: LoginOutcome | None = None
+    has_totp = bool(totp_secret)
+
+    while time.monotonic() < deadline:
+        if cancel_token:
+            cancel_token.check()
+        if _wait_for_login_success(page, email, timeout=0):
+            return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(safe_url(page)))
+
+        url, html, text = _page_text_snapshot(page)
+        url_lower = url.casefold()
+
+        # 优先尝试提交 TOTP（包含 challenge/selection 选择 Authenticator）
+        if (
+            has_totp
+            and "challenge" in url_lower
+            and (url != last_totp_url or time.monotonic() - last_totp_at >= 12)
+        ):
+            totp_input = safe_ele(
+                page,
+                'css:input[autocomplete="one-time-code"], input[type="tel"]',
+                timeout=0.2,
+                retries=1,
+            )
+            can_select_auth = "challenge/selection" in url_lower and any(
+                kw in (text or html).casefold()
+                for kw in ("authenticator", "验证器")
+            )
+            if (totp_input or can_select_auth) and enter_totp(page, totp_secret, timeout=3):
+                last_totp_at = time.monotonic()
+                last_totp_url = url
+                manual_blocker_since = None
+                manual_blocker = None
+                logger.info("登录 TOTP 已提交: %s", _sanitize_url_for_display(url))
+                wait_page_stable(page, timeout=10)
+                continue
+
+        skipped = _click_login_skip(page)
+        if skipped:
+            manual_blocker_since = None
+            manual_blocker = None
+            logger.info("跳过登录中间页按钮: %s (%s)", skipped, _sanitize_url_for_display(url))
+            time.sleep(0.8)
+            wait_page_stable(page, timeout=8)
+            continue
+
+        diagnosed = diagnose_google_login_state(
+            url,
+            html,
+            text,
+            has_totp=has_totp,
+            phase="challenge",
+        )
+        if diagnosed is not None:
+            # 密码错误、账号停用、reCAPTCHA、明确拒绝可立即返回；其他 challenge 给 2.5s 缓冲避开瞬时跳转
+            if diagnosed.error_code in {"invalid_credentials", "captcha_required", "login_rejected"}:
+                return diagnosed
+            now = time.monotonic()
+            if manual_blocker_since is None or (manual_blocker and manual_blocker.error_code != diagnosed.error_code):
+                manual_blocker_since = now
+                manual_blocker = diagnosed
+            elif now - manual_blocker_since >= 2.5:
+                return diagnosed
+        else:
+            manual_blocker_since = None
+            manual_blocker = None
+
+        time.sleep(0.5)
+
+    if _wait_for_login_success(page, email, timeout=0):
+        return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(safe_url(page)))
+
+    url, html, text = _page_text_snapshot(page)
+    diagnosed = diagnose_google_login_state(url, html, text, has_totp=has_totp, phase="challenge")
+    if diagnosed is not None:
+        return diagnosed
+
+    clean_url = _sanitize_url_for_display(url)
+    hint = f"（当前页面: {clean_url}）" if clean_url else ""
+    return LoginOutcome(
+        success=False,
+        reason=f"AccOps 未确认 Google 登录成功{hint}，可打开远程桌面 (noVNC) 查看页面状态",
+        error_code="manual_verification_required",
+        step="login",
+        url=clean_url,
+        needs_manual=True,
+    )
+
+
+def login_with_detail(
+    page,
+    email: str,
+    password: str,
+    totp_secret: str = "",
+    recovery_email: str = "",
+    *,
+    on_step: Callable[[str, str, str], None] | None = None,
+    cancel_token=None,
+) -> LoginOutcome:
+    """DrissionPage 同步登录 Google 账号，返回结构化诊断结果。
+
+    支持断点续登：如果用户刚在远程桌面 (noVNC) 完成 reCAPTCHA 或部分验证，
+    浏览器正停在目标账号的密码页 / 2FA 页 / 引导页，直接从当前页面继续完成登录，
+    不再强行跳回 accounts.google.com/signin 冲掉已通过的人机验证。
+    """
+    def _emit(name: str, status: str, message: str = "") -> None:
+        if on_step:
+            try:
+                on_step(name, status, message)
+            except Exception:
+                pass
+
+    identity_candidates = _email_identity_candidates(email)
+    has_totp = bool(totp_secret)
+
+    if cancel_token:
+        cancel_token.check()
+
+    # 0. 先检查当前页面：若已登录或正处于目标账号的登录中途，直接续接
+    cur_url, cur_html, cur_text = _page_text_snapshot(page)
+    cur_url_lower = cur_url.casefold()
+    cur_html_lower = cur_html.casefold()
+    cur_has_identity = any(candidate in cur_html_lower for candidate in identity_candidates)
+
+    if _wait_for_login_success(page, email, timeout=0):
+        logger.info("账号当前已在登录态, email=%s", email)
+        _emit("检查登录状态", "ok", "账号已登录")
+        return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(cur_url))
+
+    resume_stage = ""
+    if "accounts.google.com" in cur_url_lower and "sessionexpired" not in cur_url_lower:
+        if cur_has_identity and ("challenge/recaptcha" in cur_url_lower or "challenge/captcha" in cur_url_lower):
+            diagnosed = diagnose_google_login_state(cur_url, cur_html, cur_text, has_totp=has_totp, phase="recaptcha")
+            if diagnosed is not None:
+                logger.warning("当前页面仍停在人机验证: %s", diagnosed.url)
+                _emit("人机验证拦截", "fail", diagnosed.reason)
+                return diagnosed
+        if cur_has_identity and _has_password_input(page):
+            resume_stage = "password"
+            _emit("续接当前登录流程", "ok", "检测到密码输入页，跳过邮箱步骤")
+        elif cur_has_identity and any(
+            marker in cur_url_lower for marker in ("challenge/totp", "challenge/ootp", "challenge/selection")
+        ):
+            resume_stage = "challenge"
+            _emit("续接当前登录流程", "ok", "检测到二次验证页，继续处理")
+        elif "speedbump/" in cur_url_lower:
+            resume_stage = "challenge"
+            _emit("续接当前登录流程", "ok", "检测到登录后引导页，尝试自动跳过")
+
+    if not resume_stage:
+        # 1. 检测 user-data-dir 已有会话是否有效
+        _emit("检查已有会话", "info", "myaccount.google.com")
+        safe_navigate(page, with_google_hl("https://myaccount.google.com/"), min_wait=2.0)
+        url, html, _ = _page_text_snapshot(page)
+        url_lower = url.casefold()
+        html_lower = html.casefold()
+        if "myaccount.google.com" in url_lower and "account/about" not in url_lower and "signin" not in url_lower:
+            if any(candidate in html_lower for candidate in identity_candidates):
+                logger.info("账号已登录 (session 有效), email=%s", email)
+                _emit("检查已有会话", "ok", "复用有效会话")
+                return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(url))
+            logger.info("浏览器已登录其他账号, 继续登录 %s", email)
+
+        if cancel_token:
+            cancel_token.check()
+        _emit("打开 Google 登录页", "info", "accounts.google.com/signin")
+        safe_navigate(page, with_google_hl("https://accounts.google.com/signin"), min_wait=1.5)
+
+        if _wait_for_login_success(page, email, timeout=0):
+            logger.info("账号已登录 (跳转到 myaccount), email=%s", email)
+            _emit("打开 Google 登录页", "ok", "已自动跳转到账号主页")
+            return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(safe_url(page)))
+
+        # 2. 输入邮箱
+        email_input = safe_ele(page, SEL_EMAIL_INPUT, timeout=10)
+        if not email_input:
+            use_another = (
+                safe_ele(page, "text:Use another account", timeout=3)
+                or safe_ele(page, "text:使用其他账号", timeout=1)
+                or safe_ele(page, 'css:li [jsname="V1ur5d"][data-identifier=""]', timeout=1)
+                or safe_ele(page, 'css:div[data-identifier=""]', timeout=1)
+            )
+            if use_another:
+                safe_click(use_another, page=page)
+                wait_page_stable(page, timeout=8)
+                email_input = safe_ele(page, SEL_EMAIL_INPUT, timeout=10)
+        if not email_input:
+            url, html, text = _page_text_snapshot(page)
+            diagnosed = diagnose_google_login_state(url, html, text, has_totp=has_totp, phase="email")
+            if diagnosed is not None:
+                logger.error("找不到邮箱输入框 (%s): %s", diagnosed.error_code, diagnosed.url)
+                _emit("输入邮箱", "fail", diagnosed.reason)
+                return diagnosed
+            clean_url = _sanitize_url_for_display(url)
+            reason = f"找不到邮箱输入框（当前页面: {clean_url or '未知'}），请打开远程桌面 (noVNC) 查看"
+            logger.error("找不到邮箱输入框, URL: %s", clean_url)
+            _emit("输入邮箱", "fail", reason)
+            return LoginOutcome(
+                success=False,
+                reason=reason,
+                error_code="manual_verification_required",
+                step="email",
+                url=clean_url,
+                needs_manual=True,
+            )
+
+        _emit("输入邮箱", "info", email)
+        safe_input(email_input, email, page=page)
+        time.sleep(0.5)
+        email_next = safe_ele(page, SEL_EMAIL_NEXT, timeout=5)
+        if email_next:
+            safe_click(email_next, page=page)
+        else:
+            logger.warning("找不到邮箱下一步按钮, URL: %s", _sanitize_url_for_display(safe_url(page)))
+        wait_page_stable(page, timeout=10)
+        _emit("输入邮箱", "ok", "已提交邮箱")
+
+        # 3. 联合等待密码框或识别风控/人机验证拦截
+        if cancel_token:
+            cancel_token.check()
+        wait_state, blocker = _wait_for_password_or_blocker(
+            page,
+            email,
+            has_totp=has_totp,
+            timeout=15.0,
+            cancel_token=cancel_token,
+        )
+        if wait_state == "logged_in":
+            _emit("等待密码页", "ok", "账号已登录")
+            return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(safe_url(page)))
+        if wait_state == "blocked" and blocker is not None:
+            logger.error("邮箱提交后登录受阻 [%s]: %s (%s)", blocker.error_code, blocker.reason, blocker.url)
+            _emit("等待密码页", "fail", blocker.reason)
+            return blocker
+        if wait_state == "timeout":
+            url, html, text = _page_text_snapshot(page)
+            clean_url = _sanitize_url_for_display(url)
+            reason = f"提交邮箱后未出现密码输入框（当前页面: {clean_url or '未知'}），请打开远程桌面 (noVNC) 查看"
+            logger.error("找不到密码输入框, URL: %s", clean_url)
+            _emit("等待密码页", "fail", reason)
+            return LoginOutcome(
+                success=False,
+                reason=reason,
+                error_code="manual_verification_required",
+                step="password",
+                url=clean_url,
+                needs_manual=True,
+            )
+
+    # 4. 输入密码
+    if resume_stage != "challenge":
+        if cancel_token:
+            cancel_token.check()
+        _emit("输入密码", "info", "提交账号密码")
+        if not enter_password(page, password, timeout=10):
+            url, html, text = _page_text_snapshot(page)
+            diagnosed = diagnose_google_login_state(url, html, text, has_totp=has_totp, phase="password")
+            if diagnosed is not None:
+                _emit("输入密码", "fail", diagnosed.reason)
+                return diagnosed
+            clean_url = _sanitize_url_for_display(url)
+            reason = f"找不到密码输入框（当前页面: {clean_url or '未知'}），请打开远程桌面 (noVNC) 查看"
+            logger.error("找不到密码输入框, URL: %s", clean_url)
+            _emit("输入密码", "fail", reason)
+            return LoginOutcome(
+                success=False,
+                reason=reason,
+                error_code="manual_verification_required",
+                step="password",
+                url=clean_url,
+                needs_manual=True,
+            )
+        _emit("输入密码", "ok", "已提交密码")
+
+    # 5. 处理 TOTP、可跳过引导页与最终登录确认
+    if cancel_token:
+        cancel_token.check()
+    _emit("完成验证与跳转", "info", "等待 Google 登录完成")
+    outcome = _finish_login_with_diagnosis(
+        page,
+        email,
+        totp_secret,
+        cancel_token=cancel_token,
+    )
+    if outcome.success:
+        _emit("完成验证与跳转", "ok", outcome.url or "已进入账号页")
+    else:
+        _emit("完成验证与跳转", "fail", outcome.reason)
+    logger.info(
+        "登录 %s: %s (%s), URL: %s",
+        email,
+        "OK" if outcome.success else "FAIL",
+        outcome.error_code or "ok",
+        outcome.url or _sanitize_url_for_display(safe_url(page)),
+    )
+    return outcome
+
+
+def login_sync(page, email: str, password: str, totp_secret: str = "",
+               recovery_email: str = "", cancel_token=None) -> bool:
+    """DrissionPage 同步登录 Google 账号（向后兼容布尔返回值）。"""
+    return login_with_detail(
+        page,
+        email,
+        password,
+        totp_secret,
+        recovery_email,
+        cancel_token=cancel_token,
+    ).success
 
 
 def handle_reauth_sync(page, password: str, totp_secret: str = "") -> str | None:
@@ -847,5 +1595,5 @@ def handle_reauth_sync(page, password: str, totp_secret: str = "") -> str | None
 
 def get_rapt_sync(page, target_path: str, password: str, totp_secret: str = "") -> str | None:
     """导航到需要 rapt 的页面, 完成重验证, 返回 rapt token"""
-    safe_navigate(page, f"https://myaccount.google.com{target_path}", min_wait=2.0)
+    safe_navigate(page, with_google_hl(f"https://myaccount.google.com{target_path}"), min_wait=2.0)
     return handle_reauth_sync(page, password, totp_secret)

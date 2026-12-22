@@ -81,9 +81,12 @@ describe('group-detail utils', () => {
 
     expect(next[1]).toEqual({
       runningOpKey: 'login',
+      lastOpKey: 'login',
       steps: [],
       resultMsg: 'done',
       resultSuccess: true,
+      resultErrorCode: null,
+      resultExtra: null,
     })
   })
 })
