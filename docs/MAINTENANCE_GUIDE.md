@@ -10,8 +10,8 @@
 
 ## 1. Docker 部署与验证
 
-- **macOS**：在仓库根目录执行 `./start.sh`（仅适用于 macOS）。脚本会先执行 `scripts/ensure-env.sh` 自检依赖，全部采用纯命令行方案（不安装桌面端 Docker）：无 `brew` 时先自动安装 `brew`，再通过 `brew` 补齐 `curl`/`git`/`docker`/`docker-compose`/`colima` 并启动 Colima。
-- **Windows**：在仓库根目录运行 `start.bat`（支持双击，内部调用 `scripts/start-windows.ps1` 与 `scripts/ensure-env.ps1`）。脚本采用纯命令行方案（不安装桌面端 Docker）：无 `scoop` 时先自动安装 `scoop`，通过 `scoop` 补齐 `curl`/`git`/`docker`/`docker-compose` CLI，并在无头 WSL2 中自动安装/启动原生 `dockerd`（仅监听 `127.0.0.1:2375`）通过 `docker context` 直连。
+- **macOS**：在仓库根目录执行 `./start.sh`（仅适用于 macOS）。脚本会先在本地工作区干净时自动快进拉取远程最新代码（离线或有本地改动时自动跳过，`ACCOPS_AUTO_UPDATE=0` 可关闭），再执行 `scripts/ensure-env.sh` 自检依赖，全部采用纯命令行方案（不安装桌面端 Docker）：无 `brew` 时先自动安装 `brew`，再通过 `brew` 补齐 `curl`/`git`/`docker`/`docker-compose`/`docker-buildx`/`colima` 并启动 Colima（同时自动修复 Colima 虚拟机 DNS）。
+- **Windows**：在仓库根目录运行 `start.bat`（支持双击，内部调用 `scripts/start-windows.ps1` 与 `scripts/ensure-env.ps1`）。脚本同样会先自动安全拉取远程最新代码，再采用纯命令行方案（不安装桌面端 Docker）：无 `scoop` 时先自动安装 `scoop`，通过 `scoop` 补齐 `curl`/`git`/`docker`/`docker-compose`/`docker-buildx` CLI，并在无头 WSL2 中自动安装/启动原生 `dockerd`（仅监听 `127.0.0.1:2375` 且自动修复 DNS）通过 `docker context` 直连。
 
 首次启动自动创建 PostgreSQL 数据库并建表，打开终端显示的页面设置主密码。前端和后端镜像在容器内构建，宿主机不需要 Python、Node.js 或 PostgreSQL。
 

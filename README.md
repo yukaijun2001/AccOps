@@ -90,7 +90,7 @@
 
 ### Docker Compose 一键启停
 
-宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。启动脚本会自动检测当前设备的 **curl、Git、Docker、Docker Compose v2 (≥ 2.20) 与 Docker 服务运行状态**，缺少什么就自动下载并补齐，随后构建镜像并启动服务：
+宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。启动脚本会先在本地代码干净且联网时**自动 `git pull --ff-only` 同步仓库最新版本**（本地有未提交修改或离线时自动跳过，也可通过 `ACCOPS_AUTO_UPDATE=0` 禁用），随后检测当前设备的 **curl、Git、Docker、Docker Compose v2 (≥ 2.20)、Docker Buildx 与 Docker 服务运行状态**，缺少什么就自动下载并补齐，最后构建镜像并无损启动服务：
 
 **macOS**（仅适用于 macOS，纯命令行 Docker，不安装桌面端：优先使用 Homebrew，无则自动安装 `brew`，自动补齐 `docker` + `docker-compose` + `colima`）：
 

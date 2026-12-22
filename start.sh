@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # macOS 专属启动脚本（Windows 电脑请使用 start.bat）
 # 只在纯命令行 Docker（Colima + docker CLI）中构建和运行 AccOps，不安装桌面端 Docker，也不要求宿主机安装 Python 或 Node。
-# 启动前会自动执行 macOS 宿主机环境自检（brew / curl / git / docker / colima / docker compose v2），缺失项优先通过 brew 自动下载补齐。
+# 启动前会自动安全拉取仓库最新代码（本地干净且联网时）并执行 macOS 宿主机环境自检，缺失项优先通过 brew 自动下载补齐。
 set -euo pipefail
-cd -- "$(dirname -- "$0")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+SCRIPT_SELF="${SCRIPT_DIR}/$(basename -- "$0")"
+cd -- "$SCRIPT_DIR"
 
 if [[ "$(uname -s 2>/dev/null || echo unknown)" != "Darwin" ]]; then
   echo '错误：start.sh 仅适用于 macOS。Windows 电脑请使用项目根目录下的 start.bat。' >&2
@@ -17,6 +19,54 @@ if [[ "${1:-}" == "--check-only" ]]; then
   ensure_host_env --check-only
   exit $?
 fi
+
+auto_update_repo() {
+  if [[ "${ACCOPS_AUTO_UPDATE:-1}" == "0" ]]; then
+    _info "已禁用启动前自动拉取更新（ACCOPS_AUTO_UPDATE=0），使用本地代码启动。"
+    return 0
+  fi
+  if [[ "${ACCOPS_AUTO_UPDATED:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ ! -e ".git" ]]; then
+    return 0
+  fi
+
+  refresh_host_path
+  if ! _is_git_usable; then
+    return 0
+  fi
+
+  local upstream dirty before_sha after_sha pull_out
+  if ! upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
+    return 0
+  fi
+
+  # 仅检查已跟踪文件，避免 .agents/、skills-lock.json 等本地未跟踪文件阻挡正常更新
+  dirty="$(git status --porcelain --untracked-files=no 2>/dev/null || true)"
+  if [[ -n "$dirty" ]]; then
+    _warn "检测到本地存在未提交的代码改动，跳过自动拉取更新（保留本地改动），继续使用当前代码启动。"
+    return 0
+  fi
+
+  before_sha="$(git rev-parse --short HEAD 2>/dev/null || echo '')"
+  printf '[AccOps] 正在检查远程仓库更新（%s）...\n' "$upstream"
+  if pull_out="$(GIT_TERMINAL_PROMPT=0 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 pull --ff-only 2>&1)"; then
+    after_sha="$(git rev-parse --short HEAD 2>/dev/null || echo '')"
+    if [[ -n "$before_sha" && -n "$after_sha" && "$before_sha" != "$after_sha" ]]; then
+      _ok "代码已自动更新：${before_sha} -> ${after_sha}，正在使用最新脚本继续启动..."
+      ACCOPS_AUTO_UPDATED=1 exec "$SCRIPT_SELF" "$@"
+    fi
+    _ok "代码已是最新版本（${after_sha:-HEAD}）"
+  else
+    _warn "自动拉取远程更新未成功（可能离线、网络受限或分支已分叉），继续使用当前本地代码启动。"
+    if [[ -n "$pull_out" ]]; then
+      _info "$(printf '%s' "$pull_out" | tail -n 1)"
+    fi
+  fi
+}
+
+auto_update_repo "$@"
 
 if [[ "${ACCOPS_SKIP_ENV_CHECK:-0}" != "1" ]]; then
   ensure_host_env

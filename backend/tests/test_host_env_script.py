@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -548,6 +549,165 @@ def test_real_host_check_only_succeeds() -> None:
     assert "宿主机依赖自检全部通过" in res.stdout
 
 
+def _prepare_local_git_pair(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """在 tmp_path 中构造 origin 裸仓库、writer 克隆库和 target 克隆库（带 stub docker）。"""
+    origin = tmp_path / "origin.git"
+    writer = tmp_path / "writer"
+    target = tmp_path / "target"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(origin), str(writer)], check=True, capture_output=True)
+
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "tester@example.com",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "tester@example.com",
+    }
+    (writer / "scripts").mkdir()
+    shutil.copy2(START_SH, writer / "start.sh")
+    shutil.copy2(ENSURE_ENV_SCRIPT, writer / "scripts" / "ensure-env.sh")
+    (writer / "version.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(writer), env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "init v1"], cwd=str(writer), env=git_env, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "HEAD"], cwd=str(writer), env=git_env, check=True)
+
+    subprocess.run(["git", "clone", str(origin), str(target)], check=True, capture_output=True)
+
+    # 给 target 准备一个极简 stub docker（仅记录启动并成功返回，避免真正触发 docker compose）
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    _write_exec(
+        stub_bin / "docker",
+        """#!/usr/bin/env bash
+case "${1:-}" in
+  compose)
+    case "${4:-}" in
+      build|up|ps|exec) exit 0 ;;
+      run) echo "17894"; exit 0 ;;
+      port) echo "127.0.0.1:17894"; exit 0 ;;
+    esac
+    exit 0
+    ;;
+esac
+exit 0
+""",
+    )
+    return origin, writer, target
+
+
+def test_start_sh_auto_updates_clean_repo_and_reexecs_new_script(tmp_path: Path) -> None:
+    _, writer, target = _prepare_local_git_pair(tmp_path)
+    stub_bin = tmp_path / "stub_bin"
+
+    # 在远端推送一次新提交（包含 version.txt 与 start.sh 自身更新标记）
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "tester@example.com",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "tester@example.com",
+    }
+    (writer / "version.txt").write_text("v2\n", encoding="utf-8")
+    start_text = (writer / "start.sh").read_text(encoding="utf-8")
+    (writer / "start.sh").write_text(
+        start_text.replace("compose build", "echo 'RUNNING_UPDATED_START_SH'\ncompose build"),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=str(writer), env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "update v2"], cwd=str(writer), env=git_env, check=True)
+    subprocess.run(["git", "push"], cwd=str(writer), env=git_env, check=True)
+
+    # 模拟本机存在未跟踪文件（类似 .agents/、skills-lock.json），不应阻挡自动更新
+    (target / "untracked-note.txt").write_text("keep me\n", encoding="utf-8")
+
+    run_env = {
+        **os.environ,
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
+        "ACCOPS_SKIP_ENV_CHECK": "1",
+    }
+    res = subprocess.run(
+        ["/bin/bash", str(target / "start.sh")],
+        cwd=str(tmp_path),  # 刻意从仓库外目录调用，验证相对/绝对重入路径安全
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert "代码已自动更新" in res.stdout
+    assert "RUNNING_UPDATED_START_SH" in res.stdout
+    assert (target / "version.txt").read_text(encoding="utf-8") == "v2\n"
+    assert (target / "untracked-note.txt").read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_start_sh_skips_auto_update_when_dirty_or_disabled_or_offline(tmp_path: Path) -> None:
+    _, writer, target = _prepare_local_git_pair(tmp_path)
+    stub_bin = tmp_path / "stub_bin"
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "tester@example.com",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "tester@example.com",
+    }
+    (writer / "version.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(writer), env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "update v2"], cwd=str(writer), env=git_env, check=True)
+    subprocess.run(["git", "push"], cwd=str(writer), env=git_env, check=True)
+
+    run_env = {
+        **os.environ,
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
+        "ACCOPS_SKIP_ENV_CHECK": "1",
+    }
+
+    # 1. ACCOPS_AUTO_UPDATE=0 时跳过拉取
+    res_disabled = subprocess.run(
+        ["/bin/bash", str(target / "start.sh")],
+        cwd=str(target),
+        env={**run_env, "ACCOPS_AUTO_UPDATE": "0"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res_disabled.returncode == 0
+    assert "ACCOPS_AUTO_UPDATE=0" in res_disabled.stdout
+    assert (target / "version.txt").read_text(encoding="utf-8") == "v1\n"
+
+    # 2. 本地已跟踪文件有未提交改动时跳过拉取且保留本地修改
+    (target / "version.txt").write_text("local-edit\n", encoding="utf-8")
+    res_dirty = subprocess.run(
+        ["/bin/bash", str(target / "start.sh")],
+        cwd=str(target),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res_dirty.returncode == 0
+    assert "检测到本地存在未提交的代码改动" in (res_dirty.stdout + res_dirty.stderr)
+    assert (target / "version.txt").read_text(encoding="utf-8") == "local-edit\n"
+
+    # 3. 远程不可达（离线）时仅告警，不阻塞继续启动
+    (target / "version.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", str(tmp_path / "nonexistent-origin.git")],
+        cwd=str(target),
+        check=True,
+    )
+    res_offline = subprocess.run(
+        ["/bin/bash", str(target / "start.sh")],
+        cwd=str(target),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res_offline.returncode == 0
+    assert "自动拉取远程更新未成功" in (res_offline.stdout + res_offline.stderr)
+
+
 @pytest.mark.parametrize(
     ("bat_path", "expected_target"),
     [
@@ -618,6 +778,12 @@ def test_windows_scripts_cover_scoop_env_check_start_and_full_cleanup() -> None:
     start_text = START_WIN_PS1.read_text(encoding="utf-8-sig")
     assert "Ensure-HostEnv -CheckOnly" in start_text
     assert "$env:DOCKER_BUILDKIT = '1'" in start_text
+    assert "Invoke-AutoUpdateRepo" in start_text
+    assert "GIT_TERMINAL_PROMPT" in start_text
+    assert "--untracked-files=no" in start_text
+    assert "pull', '--ff-only'" in start_text or "pull --ff-only" in start_text
+    assert "ACCOPS_AUTO_UPDATE" in start_text
+    assert "ACCOPS_AUTO_UPDATED" in start_text
     assert "from config import ACTIVE; print(ACTIVE.frontend_port)" in start_text
     assert "17893" in start_text
     assert "--force-recreate" in start_text

@@ -1,6 +1,6 @@
 ﻿# AccOps Windows 启动脚本（由项目根目录下的 start.bat 调用）
 # 只在纯命令行 Docker（Scoop CLI + WSL2 无头 dockerd）中构建和运行 AccOps，不安装桌面端 Docker，也不要求宿主机安装 Python 或 Node。
-# 启动前会自动执行 Windows 宿主机环境自检（scoop / curl / git / docker / docker compose v2 / WSL2 dockerd），缺失项自动补齐。
+# 启动前会自动安全拉取仓库最新代码（本地干净且联网时）并执行 Windows 宿主机环境自检，缺失项自动补齐。
 
 [CmdletBinding()]
 param(
@@ -25,6 +25,104 @@ if ($ExtraArgs) {
         if ($arg -eq '--check-only' -or $arg -eq '-check-only') {
             $script:RunCheckOnly = $true
         }
+    }
+}
+
+function Invoke-AutoUpdateRepo {
+    if ($env:ACCOPS_AUTO_UPDATE -eq '0') {
+        Write-Host '  • 已禁用启动前自动拉取更新（ACCOPS_AUTO_UPDATE=0），使用本地代码启动。' -ForegroundColor Cyan
+        return $false
+    }
+    if ($env:ACCOPS_AUTO_UPDATED -eq '1') {
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
+        return $false
+    }
+
+    $gitCmd = Get-Command -Name 'git.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $gitBin = if ($gitCmd) { $gitCmd.Source } else { $null }
+    if (-not $gitBin) {
+        foreach ($candidate in @(
+            $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'scoop\shims\git.exe' } else { $null }),
+            $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'Git\cmd\git.exe' } else { $null })
+        )) {
+            if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                $gitBin = $candidate
+                break
+            }
+        }
+    }
+    if (-not $gitBin) {
+        return $false
+    }
+
+    $oldPref = $ErrorActionPreference
+    $oldPrompt = $env:GIT_TERMINAL_PROMPT
+    $ErrorActionPreference = 'Continue'
+    $env:GIT_TERMINAL_PROMPT = '0'
+    try {
+        $global:LASTEXITCODE = 0
+        $upstreamRaw = & $gitBin rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>&1
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $upstream = (($upstreamRaw | ForEach-Object { $_.ToString() }) -join '').Trim()
+        if ([string]::IsNullOrWhiteSpace($upstream)) { return $false }
+
+        # 仅检查已跟踪文件，避免本地未跟踪文件阻挡正常更新
+        $global:LASTEXITCODE = 0
+        $dirtyRaw = & $gitBin status --porcelain --untracked-files=no 2>&1
+        $dirtyText = (($dirtyRaw | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+        if (-not [string]::IsNullOrWhiteSpace($dirtyText)) {
+            Write-Host '  ! 检测到本地存在未提交的代码改动，跳过自动拉取更新（保留本地改动），继续使用当前代码启动。' -ForegroundColor Yellow
+            return $false
+        }
+
+        $global:LASTEXITCODE = 0
+        $beforeSha = ((& $gitBin rev-parse --short HEAD 2>&1 | ForEach-Object { $_.ToString() }) -join '').Trim()
+
+        Write-Host ("[AccOps] 正在检查远程仓库更新（" + $upstream + "）...")
+        $global:LASTEXITCODE = 0
+        $pullOut = & $gitBin -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 pull --ff-only 2>&1
+        $pullCode = $LASTEXITCODE
+        if ($pullCode -eq 0) {
+            $global:LASTEXITCODE = 0
+            $afterSha = ((& $gitBin rev-parse --short HEAD 2>&1 | ForEach-Object { $_.ToString() }) -join '').Trim()
+            if (-not [string]::IsNullOrWhiteSpace($beforeSha) -and -not [string]::IsNullOrWhiteSpace($afterSha) -and $beforeSha -ne $afterSha) {
+                Write-Host ("  ✓ 代码已自动更新：" + $beforeSha + " -> " + $afterSha + "，正在使用最新脚本继续启动...") -ForegroundColor Green
+                return $true
+            }
+            Write-Host ("  ✓ 代码已是最新版本（" + $afterSha + "）") -ForegroundColor Green
+            return $false
+        }
+
+        Write-Host '  ! 自动拉取远程更新未成功（可能离线、网络受限或分支已分叉），继续使用当前本地代码启动。' -ForegroundColor Yellow
+        $pullLines = @($pullOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
+        if ($pullLines.Count -gt 0) {
+            Write-Host ("  • " + $pullLines[$pullLines.Count - 1]) -ForegroundColor Cyan
+        }
+        return $false
+    } catch {
+        Write-Host ("  ! 检查远程更新时出现异常，继续使用当前本地代码启动：" + $_.Exception.Message) -ForegroundColor Yellow
+        return $false
+    } finally {
+        $ErrorActionPreference = $oldPref
+        if ($null -eq $oldPrompt) {
+            Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
+        } else {
+            $env:GIT_TERMINAL_PROMPT = $oldPrompt
+        }
+    }
+}
+
+if (-not $script:RunCheckOnly) {
+    if (Invoke-AutoUpdateRepo) {
+        $env:ACCOPS_AUTO_UPDATED = '1'
+        if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
+            & $PSCommandPath @ExtraArgs
+        } else {
+            & $PSCommandPath
+        }
+        exit $LASTEXITCODE
     }
 }
 
