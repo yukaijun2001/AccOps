@@ -23,6 +23,8 @@ if [[ "${ACCOPS_SKIP_ENV_CHECK:-0}" != "1" ]]; then
 fi
 
 compose() { "${DOCKER_CMD[@]}" compose -f docker-compose.yml "$@"; }
+export DOCKER_BUILDKIT=1
+export COMPOSE_DOCKER_CLI_BUILD=1
 
 compose build
 # 宿主端口在创建容器时确定。先从后端配置卷读取页面保存的值；临时覆盖不会写回。

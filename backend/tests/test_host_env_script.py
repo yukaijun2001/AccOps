@@ -368,11 +368,17 @@ GITBIN
   chmod +x "{stub_bin}/git"
   exit 0
 fi
-if [[ "$1" == "install" && "$2" == "docker" && "$3" == "docker-compose" && "$4" == "colima" ]]; then
+if [[ "$1" == "install" && "$2" == "docker" && "$3" == "docker-compose" && "$4" == "docker-buildx" && "$5" == "colima" ]]; then
   cat > "{stub_bin}/colima" <<'COLIMABIN'
 #!/usr/bin/env bash
 echo "colima $*" >> "{state_dir}/calls.log"
-touch "{state_dir}/colima_started"
+if [[ "$1" == "start" ]]; then
+  touch "{state_dir}/colima_started"
+  exit 0
+fi
+if [[ "$1" == "ssh" ]]; then
+  exit 0
+fi
 exit 0
 COLIMABIN
   chmod +x "{stub_bin}/colima"
@@ -392,6 +398,7 @@ case "${{1:-}}" in
     exit 1
     ;;
   compose) echo "2.32.4" ;;
+  buildx) echo "github.com/docker/buildx v0.21.3" ;;
 esac
 DOCKERBIN
   chmod +x "{stub_bin}/docker"
@@ -410,8 +417,9 @@ fi
     calls = (state_dir / "calls.log").read_text(encoding="utf-8")
     assert "Homebrew/install/HEAD/install.sh" in calls
     assert "brew install git" in calls
-    assert "brew install docker docker-compose colima" in calls
+    assert "brew install docker docker-compose docker-buildx colima" in calls
     assert "colima start" in calls
+    assert "--dns 223.5.5.5" in calls
     assert "--cask docker" not in calls
     assert "宿主机依赖自检全部通过" in res.stdout
 
@@ -449,7 +457,23 @@ exit 1
         stub_bin / "colima",
         f"""#!/usr/bin/env bash
 echo "colima $*" >> "{state_dir}/calls.log"
-touch "{state_dir}/docker_started"
+if [[ "$1" == "start" ]]; then
+  touch "{state_dir}/docker_started"
+  exit 0
+fi
+if [[ "$1" == "ssh" ]]; then
+  if [[ "$*" == *"sudo rm -f /etc/resolv.conf"* ]]; then
+    touch "{state_dir}/dns_fixed"
+    exit 0
+  fi
+  if [[ "$*" == *"getent ahosts"* ]]; then
+    [[ -f "{state_dir}/dns_fixed" ]] && exit 0 || exit 1
+  fi
+  if [[ "$*" == *"daemon.json"* ]]; then
+    exit 1
+  fi
+  exit 0
+fi
 exit 0
 """,
     )
@@ -468,6 +492,9 @@ case "${{1:-}}" in
     echo "colima"
     exit 0
     ;;
+  ps)
+    exit 0
+    ;;
   info)
     if [[ -f "{state_dir}/docker_started" ]]; then
       echo "Server Version: 27.3.1"
@@ -484,6 +511,13 @@ case "${{1:-}}" in
     echo "2.15.0"
     exit 0
     ;;
+  buildx)
+    if [[ -x "{fake_home}/.docker/cli-plugins/docker-buildx" ]]; then
+      echo "github.com/docker/buildx v0.21.3"
+      exit 0
+    fi
+    exit 1
+    ;;
 esac
 """,
     )
@@ -492,8 +526,11 @@ esac
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     calls = (state_dir / "calls.log").read_text(encoding="utf-8")
     assert "colima start" in calls
+    assert "sudo rm -f /etc/resolv.conf" in calls
     assert "docker-compose-darwin-aarch64" in calls
+    assert "buildx-v0.21.3.darwin-arm64" in calls
     assert (fake_home / ".docker" / "cli-plugins" / "docker-compose").is_file()
+    assert (fake_home / ".docker" / "cli-plugins" / "docker-buildx").is_file()
     assert "宿主机依赖自检全部通过" in res.stdout
 
 
@@ -568,15 +605,19 @@ def test_windows_scripts_cover_scoop_env_check_start_and_full_cleanup() -> None:
     assert "'install', 'curl'" in ensure_text
     assert "'install', 'git'" in ensure_text
     assert "'install', 'docker', 'docker-compose'" in ensure_text
+    assert "'install', 'docker-buildx'" in ensure_text
+    assert "buildx-$($script:BuildxDownloadVersion).windows-" in ensure_text
     assert "wsl.exe" in ensure_text
     assert "tcp://127.0.0.1:2375" in ensure_text
     assert "accops-wsl" in ensure_text
+    assert "rm -f /etc/resolv.conf" in ensure_text
     assert "dockerd -H unix:///var/run/docker.sock -H __WSL_DOCKER_HOST__" in ensure_text
     assert "docker-compose-windows-" in ensure_text
     assert "--check-only" in ensure_text
 
     start_text = START_WIN_PS1.read_text(encoding="utf-8-sig")
     assert "Ensure-HostEnv -CheckOnly" in start_text
+    assert "$env:DOCKER_BUILDKIT = '1'" in start_text
     assert "from config import ACTIVE; print(ACTIVE.frontend_port)" in start_text
     assert "17893" in start_text
     assert "--force-recreate" in start_text

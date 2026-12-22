@@ -60,6 +60,9 @@ function Invoke-ComposeCapture {
     return (Invoke-NativeCapture -FilePath $script:DockerBin -Arguments $allArgs)
 }
 
+$env:DOCKER_BUILDKIT = '1'
+$env:COMPOSE_DOCKER_CLI_BUILD = '1'
+
 if ((Invoke-ComposeStream -ComposeArgs @('build')) -ne 0) {
     Write-Host 'AccOps 镜像构建失败，请检查上方构建日志。' -ForegroundColor Red
     exit 1

@@ -29,6 +29,8 @@ try {
 
 $script:MinComposeVersion = if ($env:ACCOPS_MIN_COMPOSE_VERSION) { $env:ACCOPS_MIN_COMPOSE_VERSION } else { '2.20.0' }
 $script:ComposeDownloadVersion = if ($env:ACCOPS_COMPOSE_VERSION) { $env:ACCOPS_COMPOSE_VERSION } else { 'v2.32.4' }
+$script:BuildxDownloadVersion = if ($env:ACCOPS_BUILDX_VERSION) { $env:ACCOPS_BUILDX_VERSION } else { 'v0.21.3' }
+$script:DnsServers = @('223.5.5.5', '8.8.8.8', '1.1.1.1')
 $script:DockerWaitSeconds = 180
 if ($env:ACCOPS_DOCKER_WAIT_SECONDS) {
     $parsedWait = 0
@@ -422,6 +424,31 @@ function Sync-ScoopComposePlugin {
     }
 }
 
+function Sync-ScoopBuildxPlugin {
+    $buildxExe = Find-Executable -Name 'docker-buildx.exe'
+    if (-not $buildxExe) {
+        $shimCandidate = Join-SafePath $env:USERPROFILE 'scoop\shims\docker-buildx.exe'
+        if ($shimCandidate -and (Test-Path -LiteralPath $shimCandidate -PathType Leaf)) {
+            $buildxExe = $shimCandidate
+        }
+    }
+    if (-not $buildxExe) { return }
+
+    $pluginDir = Join-SafePath $env:USERPROFILE '.docker\cli-plugins'
+    if (-not $pluginDir) { return }
+    $pluginTarget = Join-Path $pluginDir 'docker-buildx.exe'
+    if (-not (Test-Path -LiteralPath $pluginDir)) {
+        New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null
+    }
+    try {
+        if ($buildxExe -ne $pluginTarget) {
+            Copy-Item -LiteralPath $buildxExe -Destination $pluginTarget -Force
+        }
+    } catch {
+        Write-AccWarn ("同步 docker-buildx.exe 到 CLI 插件目录失败：" + $_.Exception.Message)
+    }
+}
+
 function Ensure-Docker {
     param([switch]$CheckOnly)
     Refresh-HostPath
@@ -442,8 +469,10 @@ function Ensure-Docker {
     Write-AccWarn '未检测到 Docker CLI，正在优先通过 Scoop 自动安装纯命令行版本（不安装桌面端）...'
     if (Ensure-Scoop) {
         [void](Invoke-Scoop -Arguments @('install', 'docker', 'docker-compose'))
+        [void](Invoke-Scoop -Arguments @('install', 'docker-buildx'))
         Refresh-HostPath
         Sync-ScoopComposePlugin
+        Sync-ScoopBuildxPlugin
     }
 
     Refresh-HostPath
@@ -558,6 +587,12 @@ function Start-HeadlessWslDockerEngine {
 
     Write-AccInfo ("使用无头 WSL2 发行版 [" + $distro + "] 运行原生 dockerd...")
 
+    # 0. 先修复 WSL 内可能存在的悬空 /etc/resolv.conf 软链（如 stub-resolv.conf），防止后续 apt/curl/dockerd 查 [::1]:53 报 connection refused
+    $dnsListSpace = ($script:DnsServers -join ' ')
+    $dnsJsonArray = (($script:DnsServers | ForEach-Object { '"' + $_ + '"' }) -join ', ')
+    $fixDnsCmd = "if [ ! -f /etc/resolv.conf ] || ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null || ! getent ahosts registry-1.docker.io >/dev/null 2>&1; then rm -f /etc/resolv.conf && printf 'nameserver %s\n' " + $dnsListSpace + " > /etc/resolv.conf; fi"
+    [void](Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', $fixDnsCmd))
+
     # 1. 在 WSL 内检查并按需自动安装原生 dockerd（纯命令行）
     $checkDaemon = Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', 'command -v dockerd')
     if ($checkDaemon.ExitCode -ne 0) {
@@ -575,13 +610,20 @@ function Start-HeadlessWslDockerEngine {
 cat <<'EOF' > /usr/local/bin/accops-dockerd.sh
 #!/bin/sh
 set -e
-mkdir -p /var/log /var/run
+mkdir -p /var/log /var/run /etc/docker
+if [ ! -f /etc/resolv.conf ] || ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf 2>/dev/null; then
+  rm -f /etc/resolv.conf
+  printf 'nameserver %s\n' __DNS_LIST_SPACE__ > /etc/resolv.conf
+fi
+if [ ! -s /etc/docker/daemon.json ]; then
+  printf '{"dns":[__DNS_JSON_ARRAY__]}\n' > /etc/docker/daemon.json
+fi
 rm -f /var/run/docker.pid
 exec dockerd -H unix:///var/run/docker.sock -H __WSL_DOCKER_HOST__ >> /var/log/accops-dockerd.log 2>&1
 EOF
 chmod +x /usr/local/bin/accops-dockerd.sh
 '@
-    $setupScriptLf = $setupScript.Replace("`r`n", "`n").Replace('__WSL_DOCKER_HOST__', $script:WslDockerHost)
+    $setupScriptLf = $setupScript.Replace("`r`n", "`n").Replace('__WSL_DOCKER_HOST__', $script:WslDockerHost).Replace('__DNS_LIST_SPACE__', $dnsListSpace).Replace('__DNS_JSON_ARRAY__', $dnsJsonArray)
     $setupRes = Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', $setupScriptLf)
     if ($setupRes.ExitCode -ne 0) {
         Write-AccErr ("写入 WSL dockerd 启动脚本失败：" + $setupRes.Output)
@@ -660,6 +702,68 @@ function Ensure-DockerRunning {
     Write-AccErr ("等待 " + $script:DockerWaitSeconds + " 秒后仍无法连接 Docker Engine。")
     Write-AccErr '请检查 WSL2 内的 /var/log/accops-dockerd.log（可执行 wsl -u root -- tail -n 50 /var/log/accops-dockerd.log）后重新运行 start.bat。'
     return $false
+}
+
+function Ensure-WslDockerDns {
+    param([switch]$CheckOnly)
+    $dockerBin = Find-Executable -Name 'docker.exe'
+    if (-not $dockerBin) { return $true }
+
+    $ctxRes = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('context', 'show')
+    if ($ctxRes.ExitCode -ne 0 -or $ctxRes.Output -ne $script:WslContextName) {
+        return $true
+    }
+
+    $wslBin = Find-Executable -Name 'wsl.exe'
+    if (-not $wslBin) {
+        $sysWsl = Join-SafePath $env:SystemRoot 'System32\wsl.exe'
+        if ($sysWsl -and (Test-Path -LiteralPath $sysWsl -PathType Leaf)) { $wslBin = $sysWsl }
+    }
+    if (-not $wslBin) { return $true }
+
+    $distro = Get-WslLinuxDistro -WslBin $wslBin
+    if (-not $distro) { return $true }
+
+    $probeCmd = "test -f /etc/resolv.conf && grep -qE '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf && getent ahosts registry-1.docker.io >/dev/null 2>&1"
+    $probeRes = Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', $probeCmd)
+    if ($probeRes.ExitCode -eq 0) {
+        Write-AccOk ("Docker DNS: WSL2 [" + $distro + "] 解析正常")
+        return $true
+    }
+
+    if ($CheckOnly -or -not $script:AutoInstall) {
+        Write-AccErr ("Docker DNS: WSL2 [" + $distro + "] /etc/resolv.conf 失效或无法解析 registry-1.docker.io")
+        $script:MissingDeps.Add('wsl-dns')
+        return $false
+    }
+
+    Write-AccWarn ("检测到 WSL2 [" + $distro + "] /etc/resolv.conf 失效，正在自动修复 DNS...")
+    $dnsListSpace = ($script:DnsServers -join ' ')
+    $repairCmd = "rm -f /etc/resolv.conf && printf 'nameserver %s\n' " + $dnsListSpace + " > /etc/resolv.conf"
+    [void](Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', $repairCmd))
+
+    $psRes = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('ps', '-q')
+    if ($psRes.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($psRes.Output)) {
+        Write-AccInfo '正在重启 WSL2 dockerd 使新 DNS 立即生效...'
+        [void](Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', 'pkill -x dockerd 2>/dev/null || true'))
+        Start-Sleep -Seconds 2
+        [void](Start-HeadlessWslDockerEngine -DockerBin $dockerBin)
+        $waited = 0
+        while ($waited -lt 30) {
+            $infoProbe = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('info')
+            if ($infoProbe.ExitCode -eq 0) { break }
+            Start-Sleep -Seconds 2
+            $waited += 2
+        }
+    }
+
+    $recheck = Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', 'getent ahosts registry-1.docker.io >/dev/null 2>&1')
+    if ($recheck.ExitCode -eq 0) {
+        Write-AccOk ("Docker DNS: 已自动修复（" + $dnsListSpace + "）")
+    } else {
+        Write-AccWarn ("已写入公网 DNS（" + $dnsListSpace + "），但仍无法直接解析 registry-1.docker.io，请检查宿主机网络或代理设置。")
+    }
+    return $true
 }
 
 function Get-ComposeVersion {
@@ -760,6 +864,86 @@ function Ensure-DockerCompose {
     return $false
 }
 
+function Install-BuildxPluginBinary {
+    $arch = Get-WindowsArch
+    $url = "https://github.com/docker/buildx/releases/download/$($script:BuildxDownloadVersion)/buildx-$($script:BuildxDownloadVersion).windows-$($arch.HostArch).exe"
+    $pluginDir = Join-SafePath $env:USERPROFILE '.docker\cli-plugins'
+    if (-not $pluginDir) {
+        Write-AccErr '无法确定用户目录（USERPROFILE），无法安装 Docker Buildx 插件。'
+        return $false
+    }
+    $targetBin = Join-Path $pluginDir 'docker-buildx.exe'
+    $tmpBin = Join-Path ([System.IO.Path]::GetTempPath()) ("accops-docker-buildx-" + [guid]::NewGuid().ToString('N') + '.exe')
+
+    if (-not (Test-Path -LiteralPath $pluginDir)) {
+        New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null
+    }
+
+    Write-AccInfo ("正在下载 Docker Buildx " + $script:BuildxDownloadVersion + " (windows-" + $arch.HostArch + ")...")
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $tmpBin -UseBasicParsing -TimeoutSec 180
+        Move-Item -LiteralPath $tmpBin -Destination $targetBin -Force
+        return $true
+    } catch {
+        if (Test-Path -LiteralPath $tmpBin) {
+            Remove-Item -LiteralPath $tmpBin -Force -ErrorAction SilentlyContinue
+        }
+        Write-AccErr ("下载 Docker Buildx 插件失败：" + $url)
+        Write-AccErr ("错误详情：" + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Ensure-DockerBuildx {
+    param([switch]$CheckOnly)
+    $dockerBin = Find-Executable -Name 'docker.exe'
+    if (-not $dockerBin) { return $false }
+
+    $verRes = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('buildx', 'version')
+    if ($verRes.ExitCode -eq 0 -and $verRes.Lines.Count -gt 0) {
+        Write-AccOk ("docker buildx: " + $verRes.Lines[0])
+        return $true
+    }
+
+    Sync-ScoopBuildxPlugin
+    $verRes = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('buildx', 'version')
+    if ($verRes.ExitCode -eq 0 -and $verRes.Lines.Count -gt 0) {
+        Write-AccOk ("docker buildx: " + $verRes.Lines[0] + '（已自动同步插件）')
+        return $true
+    }
+
+    if ($CheckOnly -or -not $script:AutoInstall) {
+        Write-AccErr 'docker buildx: 未安装插件'
+        $script:MissingDeps.Add('docker-buildx')
+        return $false
+    }
+
+    Write-AccWarn '未检测到 Docker Buildx 插件，正在优先通过 Scoop 自动补齐...'
+    if (Ensure-Scoop) {
+        [void](Invoke-Scoop -Arguments @('install', 'docker-buildx'))
+        Refresh-HostPath
+        Sync-ScoopBuildxPlugin
+        $verRes = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('buildx', 'version')
+        if ($verRes.ExitCode -eq 0 -and $verRes.Lines.Count -gt 0) {
+            Write-AccOk ("docker buildx: " + $verRes.Lines[0] + '（已通过 Scoop 补齐）')
+            return $true
+        }
+    }
+
+    if (-not (Install-BuildxPluginBinary)) {
+        return $false
+    }
+
+    $verRes = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('buildx', 'version')
+    if ($verRes.ExitCode -eq 0 -and $verRes.Lines.Count -gt 0) {
+        Write-AccOk ("docker buildx: " + $verRes.Lines[0] + '（已自动补齐）')
+        return $true
+    }
+
+    Write-AccErr 'Docker Buildx 插件自动补齐失败，请手动下载 docker-buildx.exe 至 %USERPROFILE%\.docker\cli-plugins\ 后重试。'
+    return $false
+}
+
 function Check-DiskSpace {
     try {
         $rootPath = [System.IO.Path]::GetPathRoot((Get-Location).Path)
@@ -794,8 +978,13 @@ function Ensure-HostEnv {
     if (-not (Ensure-Curl -CheckOnly:$CheckOnly)) { $failed = $true }
     if (-not (Ensure-Git -CheckOnly:$CheckOnly)) { $failed = $true }
     if (Ensure-Docker -CheckOnly:$CheckOnly) {
-        if (-not (Ensure-DockerRunning -CheckOnly:$CheckOnly)) { $failed = $true }
+        if (Ensure-DockerRunning -CheckOnly:$CheckOnly) {
+            if (-not (Ensure-WslDockerDns -CheckOnly:$CheckOnly)) { $failed = $true }
+        } else {
+            $failed = $true
+        }
         if (-not (Ensure-DockerCompose -CheckOnly:$CheckOnly)) { $failed = $true }
+        if (-not (Ensure-DockerBuildx -CheckOnly:$CheckOnly)) { $failed = $true }
     } else {
         $failed = $true
     }

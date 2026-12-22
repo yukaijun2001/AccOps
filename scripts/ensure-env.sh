@@ -9,11 +9,13 @@
 
 ACCOPS_MIN_COMPOSE_VERSION="${ACCOPS_MIN_COMPOSE_VERSION:-2.20.0}"
 ACCOPS_COMPOSE_VERSION="${ACCOPS_COMPOSE_VERSION:-v2.32.4}"
+ACCOPS_BUILDX_VERSION="${ACCOPS_BUILDX_VERSION:-v0.21.3}"
 ACCOPS_DOCKER_WAIT_SECONDS="${ACCOPS_DOCKER_WAIT_SECONDS:-120}"
 ACCOPS_AUTO_INSTALL="${ACCOPS_AUTO_INSTALL:-1}"
 ACCOPS_COLIMA_CPU="${ACCOPS_COLIMA_CPU:-2}"
 ACCOPS_COLIMA_MEMORY="${ACCOPS_COLIMA_MEMORY:-4}"
 ACCOPS_COLIMA_DISK="${ACCOPS_COLIMA_DISK:-30}"
+ACCOPS_DNS_SERVERS="${ACCOPS_DNS_SERVERS:-223.5.5.5 8.8.8.8 1.1.1.1}"
 
 # 供 start.sh 复用的 Docker 调用命令
 if [[ -z "${DOCKER_CMD+x}" ]]; then
@@ -260,18 +262,35 @@ _link_brew_compose_plugin() {
   return 1
 }
 
+_link_brew_buildx_plugin() {
+  local brew_prefix candidate
+  brew_prefix="$(brew --prefix 2>/dev/null || true)"
+  for candidate in \
+    "$(brew --prefix docker-buildx 2>/dev/null || true)/bin/docker-buildx" \
+    "${brew_prefix}/opt/docker-buildx/bin/docker-buildx" \
+    "${brew_prefix}/bin/docker-buildx"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      mkdir -p "${HOME}/.docker/cli-plugins"
+      ln -sf "$candidate" "${HOME}/.docker/cli-plugins/docker-buildx"
+      return 0
+    fi
+  done
+  return 1
+}
+
 _install_docker_cli_macos() {
   if ! ensure_homebrew_macos; then
-    _err "缺少 Homebrew，无法自动安装纯命令行 Docker 工具链（docker / docker-compose / colima）。"
+    _err "缺少 Homebrew，无法自动安装纯命令行 Docker 工具链（docker / docker-compose / docker-buildx / colima）。"
     return 1
   fi
-  _info "通过 Homebrew 安装纯命令行 Docker 工具链（brew install docker docker-compose colima）..."
-  if ! brew install docker docker-compose colima; then
-    _err "Homebrew 安装 docker / docker-compose / colima 失败，请检查网络或手动执行 brew install docker docker-compose colima。"
+  _info "通过 Homebrew 安装纯命令行 Docker 工具链（brew install docker docker-compose docker-buildx colima）..."
+  if ! brew install docker docker-compose docker-buildx colima; then
+    _err "Homebrew 安装 docker / docker-compose / docker-buildx / colima 失败，请检查网络或手动执行 brew install docker docker-compose docker-buildx colima。"
     return 1
   fi
   refresh_host_path
   _link_brew_compose_plugin || true
+  _link_brew_buildx_plugin || true
   return 0
 }
 
@@ -373,6 +392,68 @@ ensure_docker_compose() {
   return 1
 }
 
+_install_buildx_plugin_binary() {
+  local url target_dir target_bin tmp_bin
+  url="https://github.com/docker/buildx/releases/download/${ACCOPS_BUILDX_VERSION}/buildx-${ACCOPS_BUILDX_VERSION}.darwin-${HOST_ARCH}"
+  target_dir="${HOME}/.docker/cli-plugins"
+  target_bin="${target_dir}/docker-buildx"
+  mkdir -p "$target_dir"
+  tmp_bin="$(mktemp)"
+
+  _info "正在下载 Docker Buildx ${ACCOPS_BUILDX_VERSION} (darwin-${HOST_ARCH})..."
+  if ! curl -fSL --connect-timeout 15 --max-time 180 "$url" -o "$tmp_bin"; then
+    rm -f "$tmp_bin"
+    _err "下载 Docker Buildx 插件失败：${url}"
+    return 1
+  fi
+
+  chmod +x "$tmp_bin"
+  mv "$tmp_bin" "$target_bin"
+}
+
+ensure_docker_buildx() {
+  local ver
+  ver="$("${DOCKER_CMD[@]}" buildx version 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$ver" ]]; then
+    _ok "docker buildx: ${ver}"
+    return 0
+  fi
+
+  # 可能已通过 Homebrew 安装但尚未软链到 ~/.docker/cli-plugins
+  if _link_brew_buildx_plugin; then
+    ver="$("${DOCKER_CMD[@]}" buildx version 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$ver" ]]; then
+      _ok "docker buildx: ${ver}（已自动链接插件）"
+      return 0
+    fi
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 || "$ACCOPS_AUTO_INSTALL" != "1" ]]; then
+    _err "docker buildx: 未安装插件（缺少 buildx 将回退 classic builder 并可能影响 Dockerfile 构建）"
+    MISSING_DEPS+=("docker-buildx")
+    return 1
+  fi
+
+  _warn "未检测到 Docker Buildx 插件，正在优先通过 Homebrew 自动补齐..."
+  if ensure_homebrew_macos && { brew upgrade docker-buildx >/dev/null 2>&1 || brew install docker-buildx >/dev/null 2>&1; }; then
+    _link_brew_buildx_plugin || true
+    ver="$("${DOCKER_CMD[@]}" buildx version 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$ver" ]]; then
+      _ok "docker buildx: ${ver}（已通过 Homebrew 补齐）"
+      return 0
+    fi
+  fi
+
+  _install_buildx_plugin_binary || return 1
+  ver="$("${DOCKER_CMD[@]}" buildx version 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$ver" ]]; then
+    _ok "docker buildx: ${ver}（已自动补齐）"
+    return 0
+  fi
+  _err "Docker Buildx 插件自动补齐失败，请手动执行 brew install docker-buildx 并软链至 ~/.docker/cli-plugins/docker-buildx。"
+  return 1
+}
+
 _start_colima_daemon_macos() {
   refresh_host_path
   if ! command -v colima >/dev/null 2>&1; then
@@ -384,14 +465,106 @@ _start_colima_daemon_macos() {
     refresh_host_path
   fi
 
+  local dns_args=()
+  local dns_ip
+  for dns_ip in ${ACCOPS_DNS_SERVERS}; do
+    dns_args+=(--dns "$dns_ip")
+  done
+
   _info "正在启动纯命令行容器引擎 Colima（cpu=${ACCOPS_COLIMA_CPU}, memory=${ACCOPS_COLIMA_MEMORY}GB, disk=${ACCOPS_COLIMA_DISK}GB）..."
-  if ! colima start --cpu "${ACCOPS_COLIMA_CPU}" --memory "${ACCOPS_COLIMA_MEMORY}" --disk "${ACCOPS_COLIMA_DISK}"; then
-    _warn "带默认资源参数启动 Colima 未成功，尝试使用既有配置启动（colima start）..."
-    colima start || true
+  if ! colima start --cpu "${ACCOPS_COLIMA_CPU}" --memory "${ACCOPS_COLIMA_MEMORY}" --disk "${ACCOPS_COLIMA_DISK}" "${dns_args[@]}"; then
+    _warn "带默认资源与 DNS 参数启动 Colima 未成功，尝试仅附带 DNS 参数或既有配置启动..."
+    colima start "${dns_args[@]}" || colima start || true
   fi
 
   if "${DOCKER_CMD[@]}" context ls --format '{{.Name}}' 2>/dev/null | grep -qx 'colima'; then
     "${DOCKER_CMD[@]}" context use colima >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+ensure_docker_dns_macos() {
+  # 仅在当前使用 Colima 时检查虚拟机 DNS（规避 Ubuntu stub-resolv.conf 断链导致 dockerd 查 [::1]:53 报 connection refused）
+  if ! command -v colima >/dev/null 2>&1; then
+    return 0
+  fi
+  local current_ctx
+  current_ctx="$("${DOCKER_CMD[@]}" context show 2>/dev/null || echo '')"
+  if [[ "$current_ctx" != "colima" ]]; then
+    return 0
+  fi
+
+  if colima ssh -- sh -c 'test -f /etc/resolv.conf && grep -qE "^[[:space:]]*nameserver[[:space:]]+" /etc/resolv.conf && getent ahosts registry-1.docker.io >/dev/null 2>&1' 2>/dev/null; then
+    _ok "Docker DNS: Colima 虚拟机解析正常"
+    return 0
+  fi
+
+  # 若 daemon.json 已配置代理（由代理负责域名解析），检查状态并提示但不强制中断运行中的容器
+  local has_proxy=0
+  if colima ssh -- sh -c 'sudo grep -qE "\"(http|https)-proxy\"[[:space:]]*:" /etc/docker/daemon.json 2>/dev/null' 2>/dev/null; then
+    has_proxy=1
+  fi
+
+  if [[ "$CHECK_ONLY" -eq 1 || "$ACCOPS_AUTO_INSTALL" != "1" ]]; then
+    if [[ "$has_proxy" -eq 1 ]]; then
+      _ok "Docker DNS: 已通过 Colima daemon.json 代理处理解析"
+      return 0
+    fi
+    _err "Docker DNS: Colima 虚拟机 /etc/resolv.conf 缺失或失效（拉取镜像时会报 lookup on [::1]:53 connection refused）"
+    MISSING_DEPS+=("colima-dns")
+    return 1
+  fi
+
+  _warn "检测到 Colima 虚拟机 /etc/resolv.conf 失效或无法解析 registry-1.docker.io，正在自动修复 DNS..."
+  local dns_json=""
+  local dns_ip
+  for dns_ip in ${ACCOPS_DNS_SERVERS}; do
+    if [[ -n "$dns_json" ]]; then
+      dns_json="${dns_json}, \"${dns_ip}\""
+    else
+      dns_json="\"${dns_ip}\""
+    fi
+  done
+
+  # 删除可能存在的悬空软链（如 ../run/systemd/resolve/stub-resolv.conf）并写入真实公网 DNS
+  if ! colima ssh -- sh -c "sudo rm -f /etc/resolv.conf && printf 'nameserver %s\n' ${ACCOPS_DNS_SERVERS} | sudo tee /etc/resolv.conf >/dev/null"; then
+    _warn "写入 Colima /etc/resolv.conf 未成功，请检查 colima ssh 状态。"
+    return 0
+  fi
+
+  # 同步把 dns 数组合并写入 /etc/docker/daemon.json（保留已有 proxies 等全部配置）
+  colima ssh -- sudo python3 -c "
+import json, pathlib
+p = pathlib.Path('/etc/docker/daemon.json')
+data = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
+if not data.get('dns'):
+    data['dns'] = [${dns_json}]
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, indent=2) + '\n')
+" >/dev/null 2>&1 || true
+
+  # 若未配置代理且当前没有运行中的业务容器，则重启 VM 内 docker 服务确保 dockerd 立即加载新 DNS
+  local running_containers
+  running_containers="$("${DOCKER_CMD[@]}" ps -q 2>/dev/null || true)"
+  if [[ "$has_proxy" -eq 0 && -z "$running_containers" ]]; then
+    _info "正在刷新 Colima 内 dockerd 使新 DNS 立即生效..."
+    colima ssh -- sh -c 'sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true' >/dev/null 2>&1 || true
+    local waited=0
+    while (( waited < 30 )); do
+      if "${DOCKER_CMD[@]}" info >/dev/null 2>&1; then
+        break
+      fi
+      sleep 2
+      waited=$(( waited + 2 ))
+    done
+  fi
+
+  if colima ssh -- sh -c 'getent ahosts registry-1.docker.io >/dev/null 2>&1' 2>/dev/null; then
+    _ok "Docker DNS: 已自动修复（${ACCOPS_DNS_SERVERS}）"
+  elif [[ "$has_proxy" -eq 1 ]]; then
+    _ok "Docker DNS: 已写入公网 DNS 并保留现有代理配置"
+  else
+    _warn "已写入公网 DNS（${ACCOPS_DNS_SERVERS}），但当前仍无法直接解析 registry-1.docker.io；若设备处于受限网络，请开启代理或检查网络连通性。"
   fi
   return 0
 }
@@ -480,8 +653,13 @@ ensure_host_env() {
   ensure_curl || failed=1
   ensure_git || failed=1
   if ensure_docker; then
-    ensure_docker_running || failed=1
+    if ensure_docker_running; then
+      ensure_docker_dns_macos || failed=1
+    else
+      failed=1
+    fi
     ensure_docker_compose || failed=1
+    ensure_docker_buildx || failed=1
   else
     failed=1
   fi
