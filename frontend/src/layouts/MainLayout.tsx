@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Layout, Menu, Button, Typography, Tooltip, Segmented } from 'antd';
+import { Layout, Menu, Button, Typography, Tooltip, Segmented, Grid } from 'antd';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import {
   DashboardOutlined,
@@ -12,6 +12,7 @@ import {
   DesktopOutlined,
   SunOutlined,
   MoonOutlined,
+  MenuOutlined,
 } from '@ant-design/icons';
 import { theme as antTheme } from 'antd';
 import { useThemeMode, type ThemeMode } from '@/hooks/useThemeMode';
@@ -60,7 +61,10 @@ const themeModeOptions = [
 ];
 
 const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
-  const [collapsed, setCollapsed] = useState(false);
+  const screens = Grid.useBreakpoint();
+  const isMobile = screens.md === false;
+  const [desktopCollapsed, setDesktopCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [remoteDesktopOpen, setRemoteDesktopOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
@@ -74,18 +78,30 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
   const handleMenuClick = ({ key }: { key: string }) => {
     const path = menuKeyToPath[key];
     if (path) navigate(path);
+    if (isMobile) setMobileMenuOpen(false);
   };
 
   const borderColor = themeToken.colorBorderSecondary;
+  const siderCollapsed = isMobile ? !mobileMenuOpen : desktopCollapsed;
 
   return (
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
+      {isMobile && mobileMenuOpen && (
+        <div
+          className="mobile-sider-mask"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
       <Sider
-        collapsible
-        collapsed={collapsed}
-        onCollapse={setCollapsed}
+        collapsible={!isMobile}
+        collapsed={siderCollapsed}
+        collapsedWidth={isMobile ? 0 : 80}
+        trigger={isMobile ? null : undefined}
+        onCollapse={setDesktopCollapsed}
         theme={isDark ? 'dark' : 'light'}
         width={200}
+        className={isMobile ? 'mobile-sider' : undefined}
         style={{
           borderRight: `1px solid ${borderColor}`,
           height: '100vh',
@@ -94,7 +110,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
       >
         <div className="logo-header" style={{ borderBottomColor: borderColor }}>
           <img src="/logo-64.png" alt="AccOps" className="logo-icon" />
-          {!collapsed && (
+          {!siderCollapsed && (
             <Text strong style={{ fontSize: 15, whiteSpace: 'nowrap' }}>
               账号管理
             </Text>
@@ -119,7 +135,17 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
           }}
         >
           <div className="header-left">
-            <Text strong style={{ fontSize: 16 }}>
+            {isMobile && (
+              <Button
+                type="text"
+                size="small"
+                icon={<MenuOutlined />}
+                aria-label="展开导航菜单"
+                onClick={() => setMobileMenuOpen((prev) => !prev)}
+                style={{ color: themeToken.colorText }}
+              />
+            )}
+            <Text strong style={{ fontSize: 16, whiteSpace: 'nowrap' }}>
               {pageTitle}
             </Text>
           </div>
@@ -132,7 +158,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
                 onClick={() => setRemoteDesktopOpen(true)}
                 style={{ color: themeToken.colorTextSecondary }}
               >
-                远程桌面
+                <span className="header-action-text">远程桌面</span>
               </Button>
             </Tooltip>
             <Segmented
@@ -148,7 +174,7 @@ const MainLayout: React.FC<MainLayoutProps> = ({ onLogout }) => {
                 onClick={onLogout}
                 style={{ color: themeToken.colorTextTertiary }}
               >
-                退出
+                <span className="header-action-text">退出</span>
               </Button>
             </Tooltip>
           </div>

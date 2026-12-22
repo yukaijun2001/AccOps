@@ -20,6 +20,7 @@ class SettingsResponse(BaseModel):
     headless_mode: bool
     default_sms_provider_id: str
     age_verify_enabled: bool
+    auto_clean_storage: bool
     card_number: str
     card_expiry: str
     card_cvv: str
@@ -33,6 +34,7 @@ class SettingsUpdateRequest(BaseModel):
     headless_mode: bool | None = None
     default_sms_provider_id: str | None = None
     age_verify_enabled: bool | None = None
+    auto_clean_storage: bool | None = None
     card_number: str | None = None
     card_expiry: str | None = None
     card_cvv: str | None = None
@@ -41,7 +43,7 @@ class SettingsUpdateRequest(BaseModel):
     cliproxy_api_key: str | None = None
 
 
-_BOOL_KEYS = ("debug_mode", "headless_mode", "age_verify_enabled")
+_BOOL_KEYS = ("debug_mode", "headless_mode", "age_verify_enabled", "auto_clean_storage")
 _STR_KEYS = (
     "default_sms_provider_id",
     "card_number",
@@ -59,6 +61,7 @@ def _build_response() -> SettingsResponse:
         headless_mode=runtime_config.get_bool("headless_mode"),
         default_sms_provider_id=runtime_config.get_str("default_sms_provider_id"),
         age_verify_enabled=runtime_config.get_bool("age_verify_enabled"),
+        auto_clean_storage=runtime_config.get_bool("auto_clean_storage"),
         card_number=runtime_config.get_str("card_number"),
         card_expiry=runtime_config.get_str("card_expiry"),
         card_cvv=runtime_config.get_str("card_cvv"),

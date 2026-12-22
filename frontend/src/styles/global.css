@@ -173,3 +173,115 @@ code {
   display: none !important;
   box-shadow: none !important;
 }
+
+/* 账号表家庭组归属列与同组联动高亮 */
+.account-email-cell-inline {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-width: calc(100% - 26px);
+  vertical-align: middle;
+}
+
+.account-email-main-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.account-email-meta-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.account-email-meta-row.is-child {
+  padding-left: 14px;
+}
+
+.account-tree-branch {
+  color: #bfbfbf;
+  font-family: 'SF Mono', 'Consolas', monospace;
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+  margin-right: 1px;
+}
+
+[data-theme='dark'] .account-tree-branch {
+  color: #595959;
+}
+
+.family-group-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.family-cell-trigger {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-width: 100%;
+  cursor: pointer;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 6px;
+  transition: background-color 0.15s ease;
+}
+
+.family-cell-trigger:hover {
+  background-color: rgba(22, 119, 255, 0.06);
+}
+
+[data-theme='dark'] .family-cell-trigger:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.family-cell-subtext {
+  font-size: 11px;
+  line-height: 15px;
+  max-width: 100%;
+  padding-left: 12px;
+}
+
+.accounts-table-excel .ant-table-tbody > tr.account-row-child > td {
+  background-color: rgba(0, 0, 0, 0.014);
+}
+
+[data-theme='dark'] .accounts-table-excel .ant-table-tbody > tr.account-row-child > td {
+  background-color: rgba(255, 255, 255, 0.02);
+}
+
+.accounts-table-excel .ant-table-tbody > tr.account-row-group-placeholder > td {
+  background-color: rgba(250, 173, 20, 0.05);
+}
+
+[data-theme='dark'] .accounts-table-excel .ant-table-tbody > tr.account-row-group-placeholder > td {
+  background-color: rgba(250, 173, 20, 0.09);
+}
+
+.accounts-table-excel .ant-table-tbody > tr.account-row-group-placeholder .ant-table-selection-column .ant-checkbox-wrapper {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.accounts-table-excel .ant-table-tbody > tr.account-row-group-highlight > td {
+  background-color: var(--family-accent-tint-light, rgba(22, 119, 255, 0.07)) !important;
+  transition: background-color 0.12s ease;
+}
+
+[data-theme='dark'] .accounts-table-excel .ant-table-tbody > tr.account-row-group-highlight > td {
+  background-color: var(--family-accent-tint-dark, rgba(59, 130, 246, 0.16)) !important;
+}
+
+.accounts-table-excel .ant-table-tbody > tr.account-row-group-highlight > td:first-child {
+  box-shadow: inset 3px 0 0 0 var(--family-accent-dot, #1677ff);
+}

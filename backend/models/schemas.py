@@ -34,6 +34,7 @@ class AccountBase(BaseModel):
     group_id: int | None = None
     notes: str | None = ""
     tag_ids: list[int] | None = None
+    region_code: str | None = None
 
 
 class AccountCreate(AccountBase):

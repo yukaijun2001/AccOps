@@ -11,6 +11,15 @@ export interface Tag {
   updated_at?: string;
 }
 
+export interface FamilyMemberSummary {
+  id: number;
+  email: string;
+  is_owner: boolean;
+  is_pending: boolean;
+  region_code?: string;
+  region_source?: string;
+}
+
 export interface Account {
   id: number;
   email: string;
@@ -18,13 +27,24 @@ export interface Account {
   recovery_email?: string;
   totp_secret?: string;
   family_group_id?: number;
+  family_group_name?: string;
   is_family_owner?: boolean;
   is_family_pending?: boolean;
   family_member_count?: number;
+  family_owner_id?: number | null;
+  family_owner_email?: string;
+  family_members?: FamilyMemberSummary[];
   subscription_status?: string;
   subscription_expiry?: string;
+  has_cookies?: boolean;
   has_oauth_credential?: boolean;
   validation_url?: string;
+  region_code?: string;
+  region_source?: '' | 'verified' | 'manual' | string;
+  region_profile_id?: string;
+  region_verified_at?: string | null;
+  payment_status?: string;
+  payment_country?: string;
   notes?: string;
   retired_at?: string;
   status?: AccountStatus;
@@ -42,6 +62,7 @@ export interface AccountInput {
   group_id?: number | null;
   notes?: string;
   tag_ids?: number[];
+  region_code?: string;
 }
 
 export interface Group {

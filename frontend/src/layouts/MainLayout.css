@@ -67,3 +67,45 @@
   flex-direction: column;
   overflow: hidden;
 }
+
+.mobile-sider {
+  position: fixed !important;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 1001;
+}
+
+.mobile-sider-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  z-index: 1000;
+}
+
+@media (max-width: 767px) {
+  .main-header {
+    padding: 0 12px !important;
+  }
+
+  .main-header .header-left {
+    gap: 6px;
+  }
+
+  .main-header .header-right {
+    gap: 4px;
+  }
+
+  .header-action-text {
+    display: none;
+  }
+
+  .content-wrapper {
+    margin: 10px;
+  }
+
+  .site-layout-content {
+    padding: 12px;
+    border-radius: 10px;
+  }
+}

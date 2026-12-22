@@ -1,4 +1,5 @@
 """账号路由 - 账号 CRUD、标签查询、TOTP、批量导入"""
+import asyncio
 import time
 from typing import Literal
 
@@ -11,6 +12,7 @@ from deps import get_account_service, verify_token
 from models.schemas import AccountCreate, AccountImportRequest, AccountUpdate
 from services.account import AccountService
 from services.account_import_parser import parse_account_import_line
+from services.region import batch_probe_regions, batch_set_manual_region, probe_account_region
 
 router = APIRouter(prefix="/accounts", tags=["账号"], dependencies=[Depends(verify_token)])
 
@@ -24,13 +26,38 @@ def list_accounts(
     sort_by: str = "created_at",
     sort_order: str = "desc",
     tag_ids: str = "",
+    region: str = "",
+    family_role: str = "",
+    family_group_id: int | None = None,
+    view_mode: str = "flat",
     svc: AccountService = Depends(get_account_service),
 ):
-    """获取账号列表（支持搜索/筛选/分页/排序/标签）"""
+    """获取账号列表（支持搜索/筛选/分页/排序/标签/家庭组/视图模式）"""
     parsed_tag_ids = parse_int_list(tag_ids)
+    if (view_mode or "").strip().lower() == "grouped":
+        return svc.get_grouped(
+            search=search,
+            page=page,
+            page_size=page_size,
+            owner_only=owner_only,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            tag_ids=parsed_tag_ids or None,
+            region=region,
+            family_role=family_role,
+            family_group_id=family_group_id,
+        )
     accounts, total = svc.get_all(
-        search, page, page_size, owner_only, sort_by, sort_order,
+        search,
+        page,
+        page_size,
+        owner_only,
+        sort_by,
+        sort_order,
         tag_ids=parsed_tag_ids or None,
+        region=region,
+        family_role=family_role,
+        family_group_id=family_group_id,
     )
     return {"accounts": accounts, "total": total, "page": page, "page_size": page_size}
 
@@ -60,15 +87,19 @@ def create_account(
     svc: AccountService = Depends(get_account_service),
 ):
     """创建账号"""
-    account_id = svc.create(
-        email=data.email,
-        password=data.password,
-        recovery_email=data.recovery_email,
-        totp_secret=data.totp_secret,
-        family_group_id=data.group_id,
-        notes=data.notes,
-        tag_ids=data.tag_ids,
-    )
+    try:
+        account_id = svc.create(
+            email=data.email,
+            password=data.password,
+            recovery_email=data.recovery_email,
+            totp_secret=data.totp_secret,
+            family_group_id=data.group_id,
+            notes=data.notes,
+            tag_ids=data.tag_ids,
+            region_code=data.region_code,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     return {"id": account_id, "message": "账号创建成功"}
 
 
@@ -158,6 +189,58 @@ def batch_update_tags(
     return {"message": f"已{labels[data.mode]}标签，影响 {count} 个账号", "count": count}
 
 
+class BatchRegionRequest(BaseModel):
+    account_ids: list[int]
+    region_code: str = "US"
+
+
+@router.post("/batch-region")
+def batch_update_region(
+    data: BatchRegionRequest,
+    svc: AccountService = Depends(get_account_service),
+):
+    """批量手动标记账号地区（region_code 为空字符串时清除地区标记）"""
+    if not data.account_ids:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="account_ids 不能为空")
+    try:
+        count = batch_set_manual_region(svc.db, data.account_ids, data.region_code)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    code = (data.region_code or "").strip().upper()
+    msg = f"已清除 {count} 个账号的地区标记" if not code else f"已将 {count} 个账号手动标记为 {code}"
+    return {"message": msg, "count": count, "region_code": code}
+
+
+class CheckRegionRequest(BaseModel):
+    account_ids: list[int] | None = None
+    only_unknown: bool = True
+
+
+@router.post("/check-region")
+async def check_accounts_region(data: CheckRegionRequest):
+    """批量纯 HTTP 探测账号 Google Payments 地区（无需浏览器、无需填卡）"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None,
+        lambda: batch_probe_regions(
+            account_ids=data.account_ids or None,
+            only_unknown=data.only_unknown,
+        ),
+    )
+
+
+@router.post("/{account_id}/check-region")
+async def check_single_account_region(
+    account_id: int,
+    svc: AccountService = Depends(get_account_service),
+):
+    """单个账号纯 HTTP 探测 Google Payments 地区"""
+    if not svc.get_by_id(account_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, probe_account_region, account_id)
+
+
 @router.put("/{account_id}")
 def update_account(
     account_id: int,
@@ -165,16 +248,20 @@ def update_account(
     svc: AccountService = Depends(get_account_service),
 ):
     """更新账号"""
-    svc.update(
-        account_id=account_id,
-        email=data.email,
-        password=data.password,
-        recovery_email=data.recovery_email,
-        totp_secret=data.totp_secret,
-        family_group_id=data.group_id,
-        notes=data.notes,
-        tag_ids=data.tag_ids,
-    )
+    try:
+        svc.update(
+            account_id=account_id,
+            email=data.email,
+            password=data.password,
+            recovery_email=data.recovery_email,
+            totp_secret=data.totp_secret,
+            family_group_id=data.group_id,
+            notes=data.notes,
+            tag_ids=data.tag_ids,
+            region_code=data.region_code,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     return {"message": "账号更新成功"}
 
 

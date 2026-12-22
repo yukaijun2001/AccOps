@@ -29,14 +29,17 @@ from routers import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from services.automation.job_manager import automation_job_manager
+    from services.browser import browser_manager
+    from services.storage_maintenance import storage_maintenance
+
     state = app.state.environment = environment.EnvironmentState()
     state.initialize()
+    storage_maintenance.start()
     try:
         yield
     finally:
-        from services.automation.job_manager import automation_job_manager
-        from services.browser import browser_manager
-
+        await storage_maintenance.stop()
         state.code_file.unlink(missing_ok=True)
         await automation_job_manager.shutdown()
         await browser_manager.stop_all()

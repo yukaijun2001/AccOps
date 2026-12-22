@@ -6,6 +6,7 @@ export interface Settings {
   headless_mode: boolean;
   default_sms_provider_id: string;
   age_verify_enabled: boolean;
+  auto_clean_storage: boolean;
   card_number: string;
   card_expiry: string;
   card_cvv: string;

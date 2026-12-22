@@ -62,6 +62,7 @@ from services.payment_profile import (
     is_profile_configured,
     profile_to_runtime_config,
 )
+from services.region import probe_region_after_cookies_saved
 
 logger = logging.getLogger(__name__)
 
@@ -362,6 +363,7 @@ async def _execute_automation_job(job: AutomationJob, action: str, ctx: dict) ->
         if dr and dr.success:
             sync_group_from_discover(account_id, dr)
             save_subscription_status(account_id, dr.subscription_status, dr.subscription_expiry)
+            await loop.run_in_executor(None, probe_region_after_cookies_saved, account_id)
         await job.send_json({
             "type": "result",
             "success": dr.success if dr else False,

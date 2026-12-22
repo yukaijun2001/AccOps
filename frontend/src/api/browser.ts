@@ -55,21 +55,43 @@ export const focusBrowser = (id: number) =>
 export const getBrowserStatus = (id: number) =>
   client.get(`${BASE}/${id}/status`);
 
+export interface StorageLastAutoClean {
+  ran_at: string;
+  trigger: 'startup' | 'scheduled' | 'threshold' | 'browser_stop' | 'manual' | string;
+  freed_bytes: number;
+  cleaned_count: number;
+  removed_orphans: number;
+  cleaned_logs: number;
+  pruned_dead: number;
+}
+
 export interface StorageStats {
   total_bytes: number;
   profile_count: number;
   cleanable_bytes: number;
+  orphan_count: number;
+  orphan_bytes: number;
+  logs_bytes: number;
+  expired_logs_bytes: number;
+  auto_clean_enabled: boolean;
+  last_auto_clean: StorageLastAutoClean | null;
   profiles: {
     dir_name: string;
     profile_id: number | null;
     total_bytes: number;
     cache_bytes: number;
+    is_orphan?: boolean;
   }[];
 }
 
 export interface CleanResult {
   cleaned_count: number;
   freed_bytes: number;
+  cache_freed_bytes?: number;
+  orphan_freed_bytes?: number;
+  logs_freed_bytes?: number;
+  removed_orphans?: number;
+  cleaned_logs?: number;
   skipped_running: number;
   pruned_dead: number;
 }

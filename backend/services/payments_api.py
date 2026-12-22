@@ -9,9 +9,10 @@ from __future__ import annotations
 import html
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -21,6 +22,36 @@ PAYMENTS_SETTINGS_PATH = "/gp/w/home/settings"
 SAVE_INSTRUMENT_URL_PATTERN = "/instrument_manager_save_page"
 WIPEOUT_SUBMIT_URL_PATTERN = "/wipeout/submit"
 WIPEOUT_REASON = "WIPEOUT_REASON_DECLINE_TO_STATE"
+
+# 仅向 payments.google.com 注入 .google.com 顶域登录态 Cookie，
+# 避免携带其他子域（如 myaccount.google.com）的 host-only Cookie 触发 CookieMismatch。
+GOOGLE_DOMAIN_COOKIES = frozenset({
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+    "SIDCC",
+    "NID",
+    "AEC",
+    "SEARCH_SAMESITE",
+    "SOCS",
+})
+_REQUIRED_GOOGLE_AUTH_COOKIES = frozenset({"SID", "__Secure-1PSID", "__Secure-3PSID"})
+_RAW_PROFILE_ID_RE = re.compile(r"^\d{12}$|^\d{4}-\d{4}-\d{4}$")
+_ISO2_RE = re.compile(r"^[A-Z]{2}$")
+_AF_CALLBACK_RE = re.compile(
+    r"AF_initDataCallback\(\{key:\s*'([^']+)'[^}]*?data:(.*?),\s*sideChannel:",
+    re.S,
+)
 
 
 class PaymentsProtocolError(RuntimeError):
@@ -100,6 +131,18 @@ class PaymentsSettingsSnapshot:
     @property
     def has_profile(self) -> bool:
         return bool(self.country_code or self.profile_id)
+
+
+@dataclass(frozen=True)
+class PaymentsRegionProbeResult:
+    """纯 HTTP 探测 Google Payments 国家/地区的结果。"""
+
+    status: Literal["detected", "no_profile", "auth_expired", "error"]
+    country_code: str = ""
+    country_name: str = ""
+    profile_id: str = ""
+    reauth_required: bool = False
+    message: str = ""
 
 
 class _PaymentsAttrsParser(HTMLParser):
@@ -523,6 +566,237 @@ def cookie_jar_from_records(records: list[Any]) -> httpx.Cookies:
     return jar
 
 
+def build_google_domain_cookie_jar(cookies: Mapping[str, str]) -> httpx.Cookies:
+    """仅提取 .google.com 顶域登录态 Cookie，避免跨子域发送 host-only Cookie 触发 CookieMismatch。"""
+    jar = httpx.Cookies()
+    for key, value in (cookies or {}).items():
+        if key in GOOGLE_DOMAIN_COOKIES and value:
+            jar.set(str(key), str(value), domain=".google.com", path="/")
+    return jar
+
+
+def format_payments_profile_id(raw: str) -> str:
+    """把 12 位纯数字 Payments Profile ID 规范化为 XXXX-XXXX-XXXX。"""
+    text = (raw or "").strip()
+    digits = re.sub(r"[\s-]+", "", text)
+    if re.fullmatch(r"\d{12}", digits):
+        return f"{digits[:4]}-{digits[4:8]}-{digits[8:]}"
+    return text
+
+
+def _is_payments_auth_redirect_url(url: str) -> bool:
+    lower = (url or "").casefold()
+    return any(
+        marker in lower
+        for marker in (
+            "accounts.google.com",
+            "/signin",
+            "servicelogin",
+            "sessionexpired",
+            "cookiemismatch",
+        )
+    )
+
+
+def _extract_af_init_blocks(page_html: str) -> dict[str, Any]:
+    blocks: dict[str, Any] = {}
+    for match in _AF_CALLBACK_RE.finditer(page_html or ""):
+        key = match.group(1)
+        raw_data = match.group(2).strip()
+        if raw_data.startswith("function(){return ") and raw_data.endswith("}"):
+            raw_data = raw_data[len("function(){return ") : -1].strip()
+            if raw_data.endswith(";"):
+                raw_data = raw_data[:-1].strip()
+        try:
+            blocks[key] = json.loads(raw_data)
+        except Exception:
+            continue
+    return blocks
+
+
+def parse_payments_home_html(
+    page_html: str,
+    final_url: str = "",
+) -> PaymentsRegionProbeResult:
+    """解析 payments.google.com/gp/w/home/settings (含 reauthprompt 外壳) 的权威国家/地区。"""
+    if _is_payments_auth_redirect_url(final_url):
+        return PaymentsRegionProbeResult(
+            status="auth_expired",
+            message="Google 登录态已失效，请先重新登录该账号",
+        )
+
+    lower_url = (final_url or "").casefold()
+    reauth_required = "/reauthprompt" in lower_url
+    blocks = _extract_af_init_blocks(page_html)
+
+    country_code = ""
+    country_name = ""
+    active_profile_id = ""
+    profile_names: dict[str, str] = {}
+    saw_empty_profile_list = False
+
+    # 1. 解析 profile 列表块（实测在 ds:1，结构形如 [2, [[name, pid, token, null, "United States"]], null, active_pid]）
+    for data in blocks.values():
+        if not isinstance(data, list) or len(data) < 2 or not isinstance(data[1], list):
+            continue
+        entries = data[1]
+        if (
+            len(data) >= 4
+            and isinstance(data[0], int)
+            and entries == []
+            and data[3] in (None, "")
+        ):
+            saw_empty_profile_list = True
+            continue
+        matched_entry = False
+        for entry in entries:
+            if not isinstance(entry, list) or len(entry) < 5:
+                continue
+            raw_pid = str(entry[1] or "").strip()
+            if not _RAW_PROFILE_ID_RE.fullmatch(raw_pid):
+                continue
+            matched_entry = True
+            norm_pid = format_payments_profile_id(raw_pid)
+            cname = str(entry[4] or "").strip()
+            if cname:
+                profile_names[norm_pid] = cname
+        if matched_entry and len(data) >= 4 and isinstance(data[3], str):
+            cand_pid = data[3].strip()
+            if _RAW_PROFILE_ID_RE.fullmatch(cand_pid):
+                active_profile_id = format_payments_profile_id(cand_pid)
+
+    # 2. 解析当前活跃 profile 配置块（实测在 ds:0，结构形如 [pid, [...], [buyertos_url, ...], "US", ...]）
+    for data in blocks.values():
+        if not isinstance(data, list) or len(data) < 4:
+            continue
+        raw_pid = str(data[0] or "").strip()
+        if not _RAW_PROFILE_ID_RE.fullmatch(raw_pid):
+            continue
+        norm_pid = format_payments_profile_id(raw_pid)
+        cand_code = str(data[3] or "").strip().upper()
+        if _ISO2_RE.fullmatch(cand_code) and cand_code != "ZZ":
+            country_code = cand_code
+            active_profile_id = active_profile_id or norm_pid
+            break
+        # 兜底：从 buyertos 法律链接的 gl=XX 提取国家码
+        if isinstance(data[2], list):
+            for item in data[2]:
+                if not isinstance(item, str) or "buyertos" not in item:
+                    continue
+                gl_match = re.search(r"[?&]gl=([A-Z]{2})\b", item)
+                if gl_match and gl_match.group(1) != "ZZ":
+                    country_code = gl_match.group(1)
+                    active_profile_id = active_profile_id or norm_pid
+                    break
+        if country_code:
+            break
+
+    if active_profile_id and active_profile_id in profile_names:
+        country_name = profile_names[active_profile_id]
+    elif not country_name and len(profile_names) == 1:
+        sole_pid, sole_name = next(iter(profile_names.items()))
+        active_profile_id = active_profile_id or sole_pid
+        country_name = sole_name
+
+    if country_code:
+        display = f"{country_name} ({country_code})" if country_name else country_code
+        return PaymentsRegionProbeResult(
+            status="detected",
+            country_code=country_code,
+            country_name=country_name,
+            profile_id=active_profile_id,
+            reauth_required=reauth_required,
+            message=f"已实测地区：{display}",
+        )
+
+    # 3. 兜底解析直接渲染的 Settings HTML 属性
+    html_snapshot = parse_settings_html(page_html)
+    if html_snapshot.country_code:
+        pid = format_payments_profile_id(html_snapshot.profile_id)
+        display = (
+            f"{html_snapshot.country_name} ({html_snapshot.country_code})"
+            if html_snapshot.country_name
+            else html_snapshot.country_code
+        )
+        return PaymentsRegionProbeResult(
+            status="detected",
+            country_code=html_snapshot.country_code,
+            country_name=html_snapshot.country_name,
+            profile_id=pid,
+            reauth_required=reauth_required,
+            message=f"已实测地区：{display}",
+        )
+
+    # 4. 已登录 payments.google.com 但无任何付款资料
+    lower_html = (page_html or "").casefold()
+    if (
+        "/signup" in lower_url
+        or "/welcome" in lower_url
+        or saw_empty_profile_list
+        or "add a payment method" in lower_html
+        or "no payments profile" in lower_html
+    ):
+        return PaymentsRegionProbeResult(
+            status="no_profile",
+            reauth_required=reauth_required,
+            message="账号当前无 Google Payments 付款资料",
+        )
+
+    return PaymentsRegionProbeResult(
+        status="error",
+        reauth_required=reauth_required,
+        message="未能从 Payments 页面解析出地区信息",
+    )
+
+
+def fetch_payments_region_by_cookies(
+    cookies: Mapping[str, str],
+    *,
+    proxy: str | None = None,
+    user_agent: str = "",
+    timeout: float = 20.0,
+) -> PaymentsRegionProbeResult:
+    """使用已保存的 Google Cookies 纯 HTTP 探测账号权威 Payments 地区（无需浏览器）。"""
+    if not cookies or not any(cookies.get(k) for k in _REQUIRED_GOOGLE_AUTH_COOKIES):
+        return PaymentsRegionProbeResult(
+            status="auth_expired",
+            message="缺少有效的 Google 登录态 Cookies，请先登录",
+        )
+
+    jar = build_google_domain_cookie_jar(cookies)
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": user_agent
+        or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    client_kwargs: dict[str, Any] = {
+        "cookies": jar,
+        "headers": headers,
+        "follow_redirects": True,
+        "timeout": httpx.Timeout(timeout, connect=10.0),
+    }
+    if proxy:
+        client_kwargs["proxy"] = proxy
+
+    try:
+        with httpx.Client(**client_kwargs) as client:
+            response = client.get(f"{PAYMENTS_BASE_URL}{PAYMENTS_SETTINGS_PATH}?hl=en")
+    except httpx.RequestError as exc:
+        return PaymentsRegionProbeResult(
+            status="error",
+            message=f"请求 Payments 失败: {exc}",
+        )
+
+    if response.status_code >= 400:
+        return PaymentsRegionProbeResult(
+            status="error",
+            message=f"Payments 接口返回 HTTP {response.status_code}",
+        )
+    return parse_payments_home_html(response.text, str(response.url))
+
+
 class PaymentsAPI:
     """对已捕获的 Payments 协议请求执行 httpx 重放。"""
 
@@ -586,6 +860,7 @@ class PaymentsAPI:
 
 __all__ = [
     "CapturedRequest",
+    "GOOGLE_DOMAIN_COOKIES",
     "PAYMENTS_BASE_URL",
     "PAYMENTS_SETTINGS_PATH",
     "PaymentsAPI",
@@ -593,16 +868,21 @@ __all__ = [
     "PaymentsFrameState",
     "PaymentsPageStateError",
     "PaymentsProtocolError",
+    "PaymentsRegionProbeResult",
     "PaymentsSettingsSnapshot",
     "SAVE_INSTRUMENT_URL_PATTERN",
     "SaveInstrumentResult",
     "WIPEOUT_SUBMIT_URL_PATTERN",
     "build_close_payload",
+    "build_google_domain_cookie_jar",
     "build_instrument_payload",
     "build_wipeout_submit_url",
     "cookie_jar_from_records",
     "extract_authuser",
+    "fetch_payments_region_by_cookies",
+    "format_payments_profile_id",
     "parse_payments_frame_state",
+    "parse_payments_home_html",
     "parse_save_response",
     "parse_settings_html",
     "parse_settings_text",

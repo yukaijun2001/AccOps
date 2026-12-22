@@ -38,6 +38,7 @@ from services.payments_api import (
     parse_save_response,
     parse_settings_text,
 )
+from services.region import REGION_SOURCE_VERIFIED, record_account_region
 
 logger = logging.getLogger(__name__)
 
@@ -4113,6 +4114,7 @@ def _address_visible(snapshot: PaymentsSettingsSnapshot, config: dict[str, Any])
 def _record_result(account_id: int | None, result: AutomationResult, extra: dict) -> None:
     if account_id is None:
         return
+    now = datetime.now(UTC)
     try:
         record_payment_profile_result(
             account_id,
@@ -4120,10 +4122,25 @@ def _record_result(account_id: int | None, result: AutomationResult, extra: dict
             payments_profile_id=str(extra.get("payments_profile_id") or ""),
             payment_method_rejected=bool(extra.get("payment_method_rejected")),
             provider_error_code=str(extra.get("provider_error_code") or ""),
-            verified_at=datetime.now(UTC) if result.success else None,
+            verified_at=now if result.success else None,
         )
     except Exception as exc:
         logger.warning("[payments] 保存操作结果失败: %s", exc)
+
+    observed_country = str(extra.get("country") or "").strip().upper()
+    if not observed_country and result.success:
+        observed_country = str(extra.get("target_country") or "").strip().upper()
+    if observed_country:
+        try:
+            record_account_region(
+                account_id,
+                region_code=observed_country,
+                region_source=REGION_SOURCE_VERIFIED,
+                region_profile_id=str(extra.get("payments_profile_id") or ""),
+                verified_at=now,
+            )
+        except Exception as exc:
+            logger.warning("[payments] 同步账号地区失败: %s", exc)
 
 
 def change_payments_country_sync(

@@ -1,11 +1,16 @@
 """账号删除的关系清理测试。"""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
-from models.orm import Account, Base, Group
+from models.orm import Account, Base, BrowserProfile, Group
+from services import browser as browser_mod
 from services.account import AccountService
 
 
@@ -66,6 +71,55 @@ class AccountDeleteTests(unittest.TestCase):
 
     def test_delete_missing_account_returns_false(self) -> None:
         self.assertFalse(self.service.delete(9999))
+
+    def test_delete_account_cleans_stopped_profile_disk_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profiles_root = Path(tmpdir)
+            account = Account(email="diskclean@example.com")
+            self.session.add(account)
+            self.session.flush()
+            profile = BrowserProfile(name="P1", account_id=account.id)
+            self.session.add(profile)
+            self.session.commit()
+
+            pdir = profiles_root / "diskclean_abcd1234"
+            pdir.mkdir(parents=True)
+            (pdir / "dummy.bin").write_bytes(b"x" * 128)
+            (profiles_root / ".mapping.json").write_text(
+                json.dumps({str(profile.id): pdir.name})
+            )
+
+            with patch.object(browser_mod, "PROFILES_DIR", profiles_root):
+                self.assertTrue(self.service.delete(account.id))
+
+            self.assertFalse(pdir.exists())
+            mapping = json.loads((profiles_root / ".mapping.json").read_text())
+            self.assertNotIn(str(profile.id), mapping)
+
+    def test_delete_account_skips_running_profile_dir_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profiles_root = Path(tmpdir)
+            account = Account(email="running@example.com")
+            self.session.add(account)
+            self.session.flush()
+            profile = BrowserProfile(name="P2", account_id=account.id)
+            self.session.add(profile)
+            self.session.commit()
+
+            pdir = profiles_root / "running_12345678"
+            pdir.mkdir(parents=True)
+            (profiles_root / ".mapping.json").write_text(
+                json.dumps({str(profile.id): pdir.name})
+            )
+
+            with (
+                patch.object(browser_mod, "PROFILES_DIR", profiles_root),
+                patch.object(browser_mod.browser_manager, "is_running", return_value=True),
+            ):
+                self.assertTrue(self.service.delete(account.id))
+
+            # 运行中不强删磁盘目录，交由后台孤儿巡检在停止后回收
+            self.assertTrue(pdir.exists())
 
 
 if __name__ == "__main__":

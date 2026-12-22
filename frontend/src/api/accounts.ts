@@ -10,6 +10,20 @@ export interface GetAccountsParams {
   sortBy?: string;
   sortOrder?: string;
   tagIds?: number[];
+  region?: string;
+  familyRole?: string;
+  familyGroupId?: number;
+  viewMode?: 'flat' | 'grouped';
+}
+
+export interface GetAccountsResponse {
+  accounts: Account[];
+  total: number;
+  page: number;
+  page_size: number;
+  unit_total?: number;
+  grouped_count?: number;
+  ungrouped_count?: number;
 }
 
 export const getAccounts = ({
@@ -20,6 +34,10 @@ export const getAccounts = ({
   sortBy = 'created_at',
   sortOrder = 'desc',
   tagIds,
+  region,
+  familyRole,
+  familyGroupId,
+  viewMode = 'flat',
 }: GetAccountsParams = {}) => {
   const params = new URLSearchParams();
   if (search) params.append('search', search);
@@ -31,7 +49,19 @@ export const getAccounts = ({
   if (tagIds && tagIds.length > 0) {
     params.append('tag_ids', tagIds.join(','));
   }
-  return client.get<{ accounts: Account[]; total: number; page: number; page_size: number }>(`${API_PREFIX}/accounts?${params}`);
+  if (region && region !== 'all') {
+    params.append('region', region);
+  }
+  if (familyRole) {
+    params.append('family_role', familyRole);
+  }
+  if (familyGroupId !== undefined && familyGroupId !== null) {
+    params.append('family_group_id', String(familyGroupId));
+  }
+  if (viewMode === 'grouped') {
+    params.append('view_mode', 'grouped');
+  }
+  return client.get<GetAccountsResponse>(`${API_PREFIX}/accounts?${params}`);
 };
 
 export const getAccount = (id: number) =>
@@ -84,3 +114,46 @@ export const batchUpdateTags = (
     mode,
     replace_from_id: replaceFromId,
   });
+
+export interface RegionProbeItem {
+  account_id: number;
+  email: string;
+  status: 'detected' | 'no_profile' | 'no_cookies' | 'auth_expired' | 'not_found' | 'error' | string;
+  region_code: string;
+  region_source: string;
+  region_profile_id: string;
+  country_name: string;
+  message: string;
+}
+
+export interface BatchRegionProbeResponse {
+  total: number;
+  us_count: number;
+  other_count: number;
+  no_profile_count: number;
+  no_cookies_count: number;
+  auth_expired_count: number;
+  error_count: number;
+  message: string;
+  results: RegionProbeItem[];
+}
+
+export const batchUpdateRegion = (accountIds: number[], regionCode: string) =>
+  client.post<{ message: string; count: number; region_code: string }>(
+    `${API_PREFIX}/accounts/batch-region`,
+    {
+      account_ids: accountIds,
+      region_code: regionCode,
+    },
+  );
+
+export const batchCheckRegions = (
+  options: { accountIds?: number[]; onlyUnknown?: boolean } = {},
+) =>
+  client.post<BatchRegionProbeResponse>(`${API_PREFIX}/accounts/check-region`, {
+    account_ids: options.accountIds && options.accountIds.length > 0 ? options.accountIds : null,
+    only_unknown: options.onlyUnknown ?? true,
+  });
+
+export const checkAccountRegion = (accountId: number) =>
+  client.post<RegionProbeItem>(`${API_PREFIX}/accounts/${accountId}/check-region`);

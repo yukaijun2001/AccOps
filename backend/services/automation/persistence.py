@@ -10,6 +10,7 @@ from models.orm import Account, Group
 from services.account import update_account_fields
 from services.automation.core.discover import discover_family_by_cookies
 from services.browser import browser_manager
+from services.region import probe_region_after_cookies_saved
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +74,15 @@ def sync_account_state_after_login(
         )
         if not result.success:
             logger.warning(f"[login-sync] account #{account_id} 状态同步失败: {result.message}")
-            return
+        else:
+            save_subscription_status(
+                account_id,
+                result.subscription_status,
+                result.subscription_expiry,
+            )
 
-        save_subscription_status(account_id, result.subscription_status, result.subscription_expiry)
+        # 顺手纯 HTTP 探测权威 Google Payments 地区（无需浏览器、无需填卡）
+        probe_region_after_cookies_saved(account_id, cookies)
     except Exception as e:
         logger.warning(f"[login-sync] account #{account_id} 状态同步异常: {e}")
 

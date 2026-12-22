@@ -8,7 +8,9 @@ from deps import verify_token
 from models.database import get_db
 from models.orm import Account, BrowserProfile
 from models.schemas import BrowserProfileCreate, BrowserProfileUpdate
+from services import runtime_config
 from services.browser import browser_manager
+from services.storage_maintenance import storage_maintenance
 
 router = APIRouter(
     prefix="/browser-profiles",
@@ -46,15 +48,31 @@ def _to_dict(p: BrowserProfile, running_ids: list) -> dict:
 
 
 @router.get("/storage/stats")
-async def get_storage_stats():
-    """获取浏览器 profile 存储统计"""
-    return await asyncio.to_thread(browser_manager.get_storage_stats)
+async def get_storage_stats(db: Session = Depends(get_db)):
+    """获取浏览器 profile 存储统计（含孤儿目录、过期日志与自动清理状态）"""
+    active_ids = {row[0] for row in db.query(BrowserProfile.id).all()}
+    stats = await asyncio.to_thread(
+        browser_manager.get_storage_stats,
+        active_profile_ids=active_ids,
+    )
+    stats["auto_clean_enabled"] = runtime_config.get_bool("auto_clean_storage")
+    stats["last_auto_clean"] = await asyncio.to_thread(storage_maintenance.get_last_record)
+    return stats
 
 
 @router.post("/storage/clean")
-async def clean_all_caches():
-    """清理所有 profile 的 Chromium 缓存（保留 cookies/登录态）"""
-    return await asyncio.to_thread(browser_manager.clean_all_caches)
+async def clean_all_caches(db: Session = Depends(get_db)):
+    """清理所有 profile 的 Chromium 缓存、已删除账号孤儿目录与过期日志（保留登录态）"""
+    active_ids = {row[0] for row in db.query(BrowserProfile.id).all()}
+    result = await asyncio.to_thread(
+        browser_manager.clean_all_caches,
+        active_profile_ids=active_ids,
+        clean_orphans=True,
+        orphan_grace_seconds=0.0,
+        clean_logs=True,
+    )
+    await asyncio.to_thread(storage_maintenance.record_cleanup, result, trigger="manual")
+    return result
 
 
 @router.post("/storage/prune-dead")

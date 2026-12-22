@@ -9,23 +9,34 @@ import {
   Tag,
   Progress,
   Popconfirm,
+  Switch,
+  Tooltip,
   theme,
 } from 'antd';
 import {
   DeleteOutlined,
   DatabaseOutlined,
   ReloadOutlined,
-  ThunderboltOutlined,
   PoweroffOutlined,
+  CheckCircleOutlined,
+  ClockCircleOutlined,
 } from '@ant-design/icons';
 import axios from 'axios';
 import {
   getStorageStats,
   cleanAllCaches,
-  pruneDeadBrowsers,
   forceClearAllBrowsers,
+  updateSettings,
   type StorageStats,
 } from '@/api';
+import {
+  FIVE_GB,
+  ONE_GB,
+  formatBytes,
+  formatCleanupSummary,
+  getReclaimableBytes,
+  getReclaimablePercent,
+} from './storageUtils';
 
 /** 把 API 错误映射为用户能看懂的中文提示 */
 function describeApiError(err: unknown): string {
@@ -49,21 +60,6 @@ function describeApiError(err: unknown): string {
 
 const { Text, Paragraph } = Typography;
 
-const ONE_GB = 1024 * 1024 * 1024;
-const FIVE_GB = 5 * ONE_GB;
-
-/** Bytes to human-readable string */
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.min(
-    Math.floor(Math.log(bytes) / Math.log(1024)),
-    units.length - 1,
-  );
-  const value = bytes / Math.pow(1024, i);
-  return `${value.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
-}
-
 function getSizeTagColor(totalBytes: number): string | undefined {
   if (totalBytes > FIVE_GB) return 'red';
   if (totalBytes > ONE_GB) return 'orange';
@@ -76,8 +72,8 @@ function StorageStatsCard() {
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [loading, setLoading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
-  const [pruning, setPruning] = useState(false);
   const [forceClearing, setForceClearing] = useState(false);
+  const [togglingAuto, setTogglingAuto] = useState(false);
 
   const fetchStats = useCallback(async () => {
     setLoading(true);
@@ -95,43 +91,47 @@ function StorageStatsCard() {
     fetchStats();
   }, [fetchStats]);
 
+  const handleToggleAutoClean = async (checked: boolean) => {
+    setTogglingAuto(true);
+    try {
+      const { data } = await updateSettings({ auto_clean_storage: checked });
+      setStorageStats((prev) =>
+        prev ? { ...prev, auto_clean_enabled: data.auto_clean_storage } : prev,
+      );
+      message.success(
+        data.auto_clean_storage
+          ? '已开启自动存储清理（关窗后自动清缓存 + 后台定时巡检）'
+          : '已暂停自动存储清理，仍可随时手动点击「立即清理」',
+      );
+    } catch (err) {
+      message.error(`更新失败：${describeApiError(err)}`);
+    } finally {
+      setTogglingAuto(false);
+    }
+  };
+
   const handleCleanCaches = async () => {
     setCleaning(true);
     try {
       const { data } = await cleanAllCaches();
       const freedStr = formatBytes(data.freed_bytes);
-      message.success(
-        `清理完成！释放 ${freedStr}，清理了 ${data.cleaned_count} 个 profile`,
-      );
+      const parts: string[] = [];
+      if (data.cleaned_count > 0) parts.push(`清理 ${data.cleaned_count} 个 profile`);
+      if ((data.removed_orphans ?? 0) > 0) parts.push(`回收 ${data.removed_orphans} 个孤儿目录`);
+      if ((data.cleaned_logs ?? 0) > 0) parts.push(`清理 ${data.cleaned_logs} 个过期日志`);
+      const suffix = parts.length > 0 ? `，${parts.join('、')}` : '';
+      message.success(`清理完成！释放 ${freedStr}${suffix}`);
       if (data.pruned_dead > 0) {
         message.info(`已剔除 ${data.pruned_dead} 个僵尸浏览器记录`);
       }
       if (data.skipped_running > 0) {
         message.info(`跳过 ${data.skipped_running} 个运行中的浏览器`);
       }
-      fetchStats();
+      void fetchStats();
     } catch (err) {
       message.error(`清理失败：${describeApiError(err)}`);
     } finally {
       setCleaning(false);
-    }
-  };
-
-  const handlePruneDead = async () => {
-    setPruning(true);
-    try {
-      const { data } = await pruneDeadBrowsers();
-      if (data.pruned_count > 0) {
-        message.success(
-          `已剔除 ${data.pruned_count} 个僵尸浏览器记录 (profile_id=${data.pruned_profile_ids.join(', ')})`,
-        );
-      } else {
-        message.info('没有发现僵尸浏览器，记录均与实际进程一致');
-      }
-    } catch (err) {
-      message.error(`检测失败：${describeApiError(err)}`);
-    } finally {
-      setPruning(false);
     }
   };
 
@@ -157,29 +157,59 @@ function StorageStatsCard() {
     }
   };
 
+  const reclaimableBytes = getReclaimableBytes(storageStats);
+  const reclaimablePercent = getReclaimablePercent(storageStats);
+  const autoCleanEnabled = storageStats?.auto_clean_enabled ?? true;
+  const cacheAndLogsBytes =
+    (storageStats?.cleanable_bytes ?? 0) + (storageStats?.expired_logs_bytes ?? 0);
+
   return (
     <Card
       style={{ marginTop: 16 }}
       title={
-        <Flex gap={8} align="center">
+        <Flex gap={8} align="center" wrap>
           <DatabaseOutlined />
           <span>存储清理</span>
           {storageStats && storageStats.total_bytes > 0 && (
-            <Tag color={getSizeTagColor(storageStats.total_bytes)}>
+            <Tag color={getSizeTagColor(storageStats.total_bytes)} style={{ margin: 0 }}>
               {formatBytes(storageStats.total_bytes)}
+            </Tag>
+          )}
+          {storageStats && (
+            <Tag
+              color={autoCleanEnabled ? 'success' : 'default'}
+              icon={autoCleanEnabled ? <CheckCircleOutlined /> : undefined}
+              style={{ margin: 0 }}
+            >
+              {autoCleanEnabled ? '自动托管中' : '自动已关闭'}
             </Tag>
           )}
         </Flex>
       }
       extra={
-        <Button
-          size="small"
-          icon={<ReloadOutlined />}
-          onClick={fetchStats}
-          loading={loading}
-        >
-          刷新
-        </Button>
+        <Flex align="center" gap={12}>
+          <Tooltip title="开启后：关闭浏览器自动清缓存，后台每 24 小时或超 500 MB 自动清理缓存、孤儿目录与 7 天前日志（保留登录态）">
+            <Flex align="center" gap={6}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                自动清理
+              </Text>
+              <Switch
+                size="small"
+                checked={autoCleanEnabled}
+                loading={togglingAuto}
+                onChange={handleToggleAutoClean}
+              />
+            </Flex>
+          </Tooltip>
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            onClick={fetchStats}
+            loading={loading}
+          >
+            刷新
+          </Button>
+        </Flex>
       }
     >
       {loading && !storageStats ? (
@@ -198,20 +228,20 @@ function StorageStatsCard() {
           >
             <div style={{ flex: 1 }}>
               <Text strong style={{ fontSize: 15 }}>
-                浏览器 Profile 缓存
+                浏览器 Profile 缓存与残留清理
               </Text>
               <Paragraph
                 type="secondary"
                 style={{ marginBottom: 0, marginTop: 4 }}
               >
-                每个浏览器 profile
-                会自动生成 Chromium 缓存（模型、Safe Browsing、TTS
-                引擎等），这些数据不影响登录态和 cookies，可以安全清理
+                后台每 5 分钟自动清理僵尸浏览器；开启自动清理后，关闭浏览器会自动清理该
+                Profile 缓存，并每 24 小时（或可释放空间超 500 MB）自动回收已删账号孤儿目录与
+                7 天前日志，完整保留 Cookies 和登录态。
               </Paragraph>
             </div>
           </div>
 
-          <Flex gap={24} style={{ marginBottom: 16 }}>
+          <Flex gap={24} wrap="wrap" align="center" style={{ marginBottom: 16 }}>
             <div>
               <Text type="secondary" style={{ fontSize: 12 }}>
                 Profile 数量
@@ -242,33 +272,52 @@ function StorageStatsCard() {
                   style={{
                     fontSize: 20,
                     color:
-                      storageStats.cleanable_bytes > ONE_GB
+                      cacheAndLogsBytes > ONE_GB
                         ? token.colorError
                         : undefined,
                   }}
                 >
-                  {formatBytes(storageStats.cleanable_bytes)}
+                  {formatBytes(cacheAndLogsBytes)}
+                </Text>
+              </div>
+            </div>
+            <div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                孤儿目录
+              </Text>
+              <div>
+                <Text
+                  strong
+                  style={{
+                    fontSize: 20,
+                    color:
+                      storageStats.orphan_count > 0
+                        ? token.colorWarning
+                        : undefined,
+                  }}
+                >
+                  {storageStats.orphan_count > 0
+                    ? `${storageStats.orphan_count} 个 (${formatBytes(storageStats.orphan_bytes)})`
+                    : '0'}
                 </Text>
               </div>
             </div>
             {storageStats.total_bytes > 0 && (
               <div>
                 <Text type="secondary" style={{ fontSize: 12 }}>
-                  缓存占比
+                  可释放占比
                 </Text>
                 <div>
                   <Progress
                     type="circle"
                     size={48}
-                    percent={Math.round(
-                      (storageStats.cleanable_bytes /
-                        storageStats.total_bytes) *
-                        100,
-                    )}
+                    percent={reclaimablePercent}
                     strokeColor={
-                      storageStats.cleanable_bytes > ONE_GB
+                      reclaimableBytes > ONE_GB
                         ? token.colorError
-                        : token.colorPrimary
+                        : storageStats.orphan_count > 0
+                          ? token.colorWarning
+                          : token.colorPrimary
                     }
                   />
                 </div>
@@ -276,10 +325,31 @@ function StorageStatsCard() {
             )}
           </Flex>
 
+          <div
+            style={{
+              marginBottom: 16,
+              padding: '8px 12px',
+              borderRadius: 8,
+              background: token.colorFillAlter,
+              border: `1px solid ${token.colorBorderSecondary}`,
+            }}
+          >
+            <Flex align="center" gap={8} wrap>
+              <ClockCircleOutlined style={{ color: token.colorTextSecondary }} />
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {storageStats.last_auto_clean
+                  ? `上次清理：${formatCleanupSummary(storageStats.last_auto_clean)}`
+                  : autoCleanEnabled
+                    ? '后台自动巡检已就绪，将在浏览器关闭或定时巡检时自动释放无用缓存与孤儿目录'
+                    : '自动清理已关闭，可随时点击下方「立即清理」手动释放空间'}
+              </Text>
+            </Flex>
+          </div>
+
           <Flex gap={8} wrap="wrap">
             <Popconfirm
-              title="确认清理缓存？"
-              description={`将清理 ${storageStats.profile_count} 个 profile 的 Chromium 缓存数据，预计释放 ${formatBytes(storageStats.cleanable_bytes)}。真正运行中的浏览器会跳过，cookies 和登录态不受影响。`}
+              title="确认立即清理存储？"
+              description={`预计释放 ${formatBytes(reclaimableBytes)}（含 Chromium 缓存${storageStats.orphan_count > 0 ? `、${storageStats.orphan_count} 个已删账号孤儿目录` : ''}与过期日志）。运行中的浏览器会跳过，Cookies 和登录态不受影响。`}
               onConfirm={handleCleanCaches}
               okText="确认清理"
               cancelText="取消"
@@ -290,24 +360,16 @@ function StorageStatsCard() {
                 danger
                 icon={<DeleteOutlined />}
                 loading={cleaning}
-                disabled={!storageStats.cleanable_bytes}
+                disabled={reclaimableBytes <= 0}
               >
-                清理所有缓存
+                立即清理
               </Button>
             </Popconfirm>
-            <Button
-              icon={<ThunderboltOutlined />}
-              loading={pruning}
-              onClick={handlePruneDead}
-              title="桌面强制关闭浏览器后，后端可能仍记录其为运行中。点此主动检测并剔除僵尸记录。"
-            >
-              检测僵尸浏览器
-            </Button>
             <Popconfirm
-              title="确认强制清空所有浏览器？"
+              title="确认强制关闭全部浏览器？"
               description="兜底方案：对存活浏览器发 SIGTERM 强制退出，并清空后端所有运行中记录。适用于桌面已关不掉、或后端记录与实际不一致的场景。"
               onConfirm={handleForceClearAll}
-              okText="强制清空"
+              okText="强制关闭"
               cancelText="取消"
               okButtonProps={{ danger: true }}
               placement="topRight"
@@ -317,7 +379,7 @@ function StorageStatsCard() {
                 icon={<PoweroffOutlined />}
                 loading={forceClearing}
               >
-                一键清空全部
+                强制关闭全部浏览器
               </Button>
             </Popconfirm>
           </Flex>

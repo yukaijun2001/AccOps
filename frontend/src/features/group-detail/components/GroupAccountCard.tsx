@@ -29,6 +29,7 @@ import {
 } from '@/features/automation/operationMeta'
 import { getAutomationOperationIcon } from '@/features/automation/operationPresentation'
 import { browserActionHint } from '@/features/browser/runtime'
+import { getAccountRegionMeta } from '@/features/region/regionUtils'
 import { maskEmail } from '@/utils/mask'
 import type { Account } from '@/types'
 import { isAbnormalStatus } from '@/constants/accountStatus'
@@ -92,6 +93,13 @@ export function GroupAccountCard({
   const paymentsDisabled = isThisAccountRunning || !isRunning
   const isPaymentsRunning = isThisAccountRunning && runningOpKey === PAYMENTS_COUNTRY_OPERATION.key
   const paymentsIcon = getAutomationOperationIcon(PAYMENTS_COUNTRY_OPERATION.key)
+  const regionMeta = getAccountRegionMeta({
+    regionCode: account.region_code,
+    regionSource: account.region_source,
+    regionProfileId: account.region_profile_id,
+    paymentCountry: account.payment_country,
+    paymentStatus: account.payment_status,
+  })
 
   return (
     <div
@@ -190,6 +198,20 @@ export function GroupAccountCard({
           {account.subscription_status === 'ultra' ? (
             <Tag color="purple" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>Ultra</Tag>
           ) : null}
+          <Tooltip title={regionMeta.tooltip}>
+            <Tag
+              color={regionMeta.color}
+              style={{
+                margin: 0,
+                fontSize: 10,
+                lineHeight: '16px',
+                padding: '0 4px',
+                borderStyle: regionMeta.isManual ? 'dashed' : 'solid',
+              }}
+            >
+              {regionMeta.label}
+            </Tag>
+          </Tooltip>
           {isRunning ? (
             <Tooltip title="仅表示浏览器进程正在运行，不代表 Google 账号已登录。">
               <Tag color="blue" style={{ margin: '0 0 0 auto', fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>浏览器运行中</Tag>

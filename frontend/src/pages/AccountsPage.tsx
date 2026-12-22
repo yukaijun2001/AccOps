@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState, type SyntheticEvent } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Button,
+  Dropdown,
   Input,
   Select,
   Modal,
+  Segmented,
   Table,
   Pagination,
   Tooltip,
@@ -16,18 +19,24 @@ import type { TablePaginationConfig } from 'antd';
 import type { FilterValue, SorterResult } from 'antd/es/table/interface';
 import type { ResizeCallbackData } from 'react-resizable';
 import {
+  ApartmentOutlined,
   PlusOutlined,
   SearchOutlined,
-  CrownOutlined,
+  EnvironmentOutlined,
   EyeOutlined,
   EyeInvisibleOutlined,
+  GlobalOutlined,
   ImportOutlined,
   DownloadOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
   TagsOutlined,
   TagOutlined,
+  UnorderedListOutlined,
 } from '@ant-design/icons';
 import {
   getAccounts,
+  getGroupList,
   deleteAccount,
   getTags,
   importAccounts,
@@ -38,8 +47,24 @@ import {
   markAccountUnusable,
   clearAccountStatus,
   batchUpdateTags,
+  batchUpdateRegion,
+  batchCheckRegions,
+  checkAccountRegion,
 } from '@/api';
 import { createAccountTableColumns, SELECTION_COLUMN_WIDTH } from '@/features/accountsTableColumns';
+import {
+  type AccountTableRow,
+  type AccountsViewMode,
+  buildFamilyFilterOptions,
+  buildFlatAccountRows,
+  buildGroupedAccountRows,
+  collectExpandableRowKeys,
+  flattenRealAccounts,
+  formatGroupFilterValue,
+  getFamilyGroupAccent,
+  parseFamilyFilterValue,
+} from '@/features/family/familyUtils';
+import { REGION_FILTER_OPTIONS, VALID_REGION_FILTERS } from '@/features/region/regionUtils';
 import { createDefaultBrowserProfile } from '@/features/browser/browserProfileDefaults';
 import {
   RemoteDesktopModal,
@@ -50,7 +75,7 @@ import {
   updateLoadingAccountSet,
   updateRunningAccountSet,
 } from '@/features/browser/runtime';
-import type { Account, Tag } from '@/types';
+import type { Account, Group, Tag } from '@/types';
 import { getErrorMessage } from '@/utils/http';
 import AccountModal from '@/components/AccountModal';
 import TagManageModal from '@/components/TagManageModal';
@@ -61,27 +86,68 @@ import { useAutomation, useAutomationEvents } from '@/contexts/automationContext
 
 const { Text } = Typography;
 
-// v2: 重命名 key 强制清掉旧版本残留 (存过被拖宽到异常值的列宽, 视觉上会出现错位的 resize handle / 空白边界)
-const COLUMN_WIDTHS_STORAGE_KEY = 'accops:accounts-column-widths-v2';
-const LEGACY_COLUMN_WIDTHS_KEYS = ['accops:accounts-column-widths'];
+// v4: 「家庭组」列升级为双行归属显示，重置历史缓存列宽避免截断
+const COLUMN_WIDTHS_STORAGE_KEY = 'accops:accounts-column-widths-v4';
+const LEGACY_COLUMN_WIDTHS_KEYS = [
+  'accops:accounts-column-widths',
+  'accops:accounts-column-widths-v2',
+  'accops:accounts-column-widths-v3',
+];
+const VIEW_MODE_STORAGE_KEY = 'accops:accounts-view-mode';
 // localStorage 中保存的列宽超过默认值此倍数视为误拖, 回落默认值, 防止视觉异常
 const MAX_COLUMN_WIDTH_FACTOR = 3;
 
+function getInitialFamilyFilter(params: URLSearchParams): string {
+  const groupParam = params.get('family_group');
+  if (groupParam) {
+    const id = Number(groupParam);
+    if (Number.isInteger(id) && id > 0) return formatGroupFilterValue(id);
+  }
+  const roleParam = (params.get('family_role') || '').trim().toLowerCase();
+  if (roleParam === 'owner' || roleParam === 'member' || roleParam === 'pending' || roleParam === 'ungrouped') {
+    return `role:${roleParam}`;
+  }
+  if (params.get('owner_only') === 'true') {
+    return 'role:owner';
+  }
+  return '';
+}
+
 const AccountsPage: React.FC = () => {
   const { message: msg } = App.useApp();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
-  const [searchText, setSearchText] = useState('');
+  const [searchText, setSearchText] = useState(() => searchParams.get('search') || '');
+  const [regionFilter, setRegionFilter] = useState<string>(() => {
+    const initial = (searchParams.get('region') || '').trim().toLowerCase();
+    return VALID_REGION_FILTERS.has(initial) ? initial : '';
+  });
+  const [familyFilter, setFamilyFilter] = useState<string>(() => getInitialFamilyFilter(searchParams));
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [viewMode, setViewMode] = useState<AccountsViewMode>(() => {
+    try {
+      const saved = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+      return saved === 'grouped' ? 'grouped' : 'flat';
+    } catch {
+      return 'flat';
+    }
+  });
+  const [expandedRowKeys, setExpandedRowKeys] = useState<string[]>([]);
+  const [hoveredGroupId, setHoveredGroupId] = useState<number | null>(null);
   const [tags, setTags] = useState<Tag[]>([]);
   const [tagFilter, setTagFilter] = useState<number[]>([]);
   const [tagModalVisible, setTagModalVisible] = useState(false);
   const [masked, setMasked] = useState(false);
-  const [ownerOnly, setOwnerOnly] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [total, setTotal] = useState(0);
+  const [unitTotal, setUnitTotal] = useState(0);
+  const [groupedCount, setGroupedCount] = useState(0);
+  const [ungroupedCount, setUngroupedCount] = useState(0);
   const [sortField, setSortField] = useState('created_at');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
 
@@ -97,6 +163,11 @@ const AccountsPage: React.FC = () => {
   const [remoteDesktopTarget, setRemoteDesktopTarget] = useState<RemoteDesktopTarget | null>(null);
   const [loginFailHints, setLoginFailHints] = useState<Record<number, string>>({});
 
+  // 地区检测与手动标记状态
+  const [regionLoading, setRegionLoading] = useState<Set<number>>(new Set());
+  const [batchRegionProbing, setBatchRegionProbing] = useState(false);
+  const [batchRegionMarking, setBatchRegionMarking] = useState(false);
+
   // 批量导出
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   // 跨页保留选中账号的完整信息（解决后端分页导致 accounts 只含当前页的问题）
@@ -110,6 +181,58 @@ const AccountsPage: React.FC = () => {
   const [batchTagLoading, setBatchTagLoading] = useState(false);
 
   const { execute: executeAutomation } = useAutomation();
+
+  const parsedFamilyFilter = useMemo(
+    () => parseFamilyFilterValue(familyFilter),
+    [familyFilter],
+  );
+
+  const loadGroups = useCallback(async () => {
+    try {
+      const { data } = await getGroupList();
+      setGroups(data.groups ?? []);
+    } catch { /* silent */ }
+  }, []);
+
+  const loadAccounts = useCallback(async () => {
+    setLoading(true);
+    try {
+      const { data } = await getAccounts({
+        search: searchText,
+        page: currentPage,
+        pageSize,
+        sortBy: sortField,
+        sortOrder,
+        tagIds: tagFilter,
+        region: regionFilter || undefined,
+        familyRole: parsedFamilyFilter.familyRole,
+        familyGroupId: parsedFamilyFilter.familyGroupId,
+        viewMode,
+      });
+      setAccounts(data.accounts);
+      setTotal(data.total);
+      setUnitTotal(data.unit_total ?? data.total);
+      setGroupedCount(data.grouped_count ?? 0);
+      setUngroupedCount(data.ungrouped_count ?? 0);
+    } catch {
+      msg.error('加载账号失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    currentPage,
+    msg,
+    pageSize,
+    parsedFamilyFilter.familyGroupId,
+    parsedFamilyFilter.familyRole,
+    regionFilter,
+    searchText,
+    sortField,
+    sortOrder,
+    tagFilter,
+    viewMode,
+  ]);
+
   useAutomationEvents({
     onSuccess: (_opKey, _message, accountId) => {
       setLoginFailHints((prev) => {
@@ -119,6 +242,7 @@ const AccountsPage: React.FC = () => {
         return next;
       });
       void loadAccounts();
+      void loadGroups();
     },
     onFail: (opKey, message, accountId) => {
       if (opKey === 'login') {
@@ -126,27 +250,6 @@ const AccountsPage: React.FC = () => {
       }
     },
   });
-
-  const loadAccounts = useCallback(async () => {
-    setLoading(true);
-    try {
-      const { data } = await getAccounts({
-        search: searchText,
-        page: currentPage,
-        pageSize,
-        ownerOnly,
-        sortBy: sortField,
-        sortOrder,
-        tagIds: tagFilter,
-      });
-      setAccounts(data.accounts);
-      setTotal(data.total);
-    } catch {
-      msg.error('加载账号失败');
-    } finally {
-      setLoading(false);
-    }
-  }, [currentPage, msg, ownerOnly, pageSize, searchText, sortField, sortOrder, tagFilter]);
 
   const loadTags = useCallback(async () => {
     try {
@@ -166,12 +269,47 @@ const AccountsPage: React.FC = () => {
 
   useEffect(() => {
     void loadAccounts();
+  }, [loadAccounts]);
+
+  useEffect(() => {
     void loadTags();
-  }, [loadAccounts, loadTags]);
+    void loadGroups();
+  }, [loadTags, loadGroups]);
+
+  useEffect(() => {
+    const paramRegion = (searchParams.get('region') || '').trim().toLowerCase();
+    if (VALID_REGION_FILTERS.has(paramRegion)) {
+      setRegionFilter(paramRegion);
+      setCurrentPage(1);
+    }
+    const nextFamily = getInitialFamilyFilter(searchParams);
+    if (nextFamily) {
+      setFamilyFilter(nextFamily);
+      setCurrentPage(1);
+    }
+  }, [searchParams]);
 
   useEffect(() => {
     void loadBrowserStatus();
   }, [loadBrowserStatus]);
+
+  const tableRows = useMemo<AccountTableRow[]>(
+    () => (viewMode === 'grouped' ? buildGroupedAccountRows(accounts) : buildFlatAccountRows(accounts)),
+    [accounts, viewMode],
+  );
+
+  const allExpandableKeys = useMemo(
+    () => (viewMode === 'grouped' ? collectExpandableRowKeys(tableRows) : []),
+    [tableRows, viewMode],
+  );
+
+  useEffect(() => {
+    if (viewMode === 'grouped') {
+      setExpandedRowKeys(allExpandableKeys);
+    } else {
+      setExpandedRowKeys([]);
+    }
+  }, [allExpandableKeys, viewMode]);
 
   // accounts 重新加载后，用最新版本覆盖 map 中命中的条目（保证导出的是最新密码/TOTP/标签）
   useEffect(() => {
@@ -181,7 +319,7 @@ const AccountsPage: React.FC = () => {
       const keysSet = new Set(selectedRowKeys.map(Number));
       let changed = false;
       const next = new Map(prev);
-      for (const a of accounts) {
+      for (const a of flattenRealAccounts(tableRows)) {
         if (keysSet.has(a.id) && next.get(a.id) !== a) {
           next.set(a.id, a);
           changed = true;
@@ -189,7 +327,32 @@ const AccountsPage: React.FC = () => {
       }
       return changed ? next : prev;
     });
-  }, [accounts, selectedRowKeys]);
+  }, [tableRows, selectedRowKeys]);
+
+  const handleViewModeChange = (nextMode: AccountsViewMode) => {
+    setViewMode(nextMode);
+    setCurrentPage(1);
+    setHoveredGroupId(null);
+    try {
+      localStorage.setItem(VIEW_MODE_STORAGE_KEY, nextMode);
+    } catch { /* ignore */ }
+  };
+
+  const handleFilterFamilyGroup = useCallback((groupId: number | null) => {
+    setFamilyFilter(groupId ? formatGroupFilterValue(groupId) : '');
+    setCurrentPage(1);
+  }, []);
+
+  const handleNavigateFamilyGroup = useCallback((groupId: number) => {
+    navigate(`/groups/${groupId}`);
+  }, [navigate]);
+
+  const allExpanded = allExpandableKeys.length > 0 && expandedRowKeys.length >= allExpandableKeys.length;
+
+  const familyFilterOptions = useMemo(
+    () => buildFamilyFilterOptions(groups, masked),
+    [groups, masked],
+  );
 
   const handleLaunchAndLogin = async (record: Account) => {
     const accountId = record.id;
@@ -278,6 +441,7 @@ const AccountsPage: React.FC = () => {
             return next;
           });
           void loadAccounts();
+          void loadGroups();
         } catch { msg.error('删除失败'); }
       },
     });
@@ -300,6 +464,67 @@ const AccountsPage: React.FC = () => {
       void loadAccounts();
     } catch (error: unknown) {
       msg.error(getErrorMessage(error, '操作失败'));
+    }
+  };
+
+  const handleCheckSingleRegion = async (record: Account) => {
+    const id = record.id;
+    setRegionLoading((prev) => updateLoadingAccountSet(prev, id, true));
+    try {
+      const { data } = await checkAccountRegion(id);
+      if (data.status === 'detected' || data.status === 'no_profile') {
+        msg.success(`${record.email}：${data.message}`);
+        void loadAccounts();
+      } else {
+        msg.warning(`${record.email}：${data.message}`);
+      }
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '检测地区失败'));
+    } finally {
+      setRegionLoading((prev) => updateLoadingAccountSet(prev, id, false));
+    }
+  };
+
+  const handleBatchCheckRegion = async () => {
+    if (batchRegionProbing) return;
+    const ids = selectedRowKeys.map(Number);
+    setBatchRegionProbing(true);
+    try {
+      const { data } = await batchCheckRegions(
+        ids.length > 0
+          ? { accountIds: ids, onlyUnknown: false }
+          : { onlyUnknown: true },
+      );
+      if (data.total === 0) {
+        msg.info(data.message);
+      } else if (data.us_count + data.other_count + data.no_profile_count > 0) {
+        msg.success(data.message);
+        void loadAccounts();
+      } else {
+        msg.warning(data.message);
+      }
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '批量检测地区失败'));
+    } finally {
+      setBatchRegionProbing(false);
+    }
+  };
+
+  const handleBatchSetRegion = async (regionCode: string) => {
+    const ids = selectedRowKeys.map(Number);
+    if (ids.length === 0) {
+      msg.warning('请先勾选要标记地区的账号');
+      return;
+    }
+    setBatchRegionMarking(true);
+    try {
+      const { data } = await batchUpdateRegion(ids, regionCode);
+      msg.success(data.message);
+      void loadAccounts();
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '更新地区标记失败'));
+    } finally {
+      setBatchRegionMarking(false);
     }
   };
 
@@ -393,7 +618,7 @@ const AccountsPage: React.FC = () => {
   const handleTableChange = (
     _pagination: TablePaginationConfig,
     _filters: Record<string, FilterValue | null>,
-    sorter: SorterResult<Account> | SorterResult<Account>[],
+    sorter: SorterResult<AccountTableRow> | SorterResult<AccountTableRow>[],
   ) => {
     const s = Array.isArray(sorter) ? sorter[0] : sorter;
     if (s.field && s.order) {
@@ -425,17 +650,22 @@ const AccountsPage: React.FC = () => {
   };
 
   const baseColumns = createAccountTableColumns({
+    activeFamilyGroupId: parsedFamilyFilter.familyGroupId,
     browserLoading,
     browserRunning,
+    regionLoading,
     loginFailHints,
     masked,
+    onCheckRegion: handleCheckSingleRegion,
     onCopyFullAccount: copyFullAccount,
     onCopyText: copyToClipboard,
     onCopyTotpCode: copyTOTPCode,
     onDelete: handleDelete,
     onEdit: handleEdit,
     onExportAccount: handleExportSingle,
+    onFilterFamilyGroup: handleFilterFamilyGroup,
     onLaunchAndLogin: handleLaunchAndLogin,
+    onNavigateFamilyGroup: handleNavigateFamilyGroup,
     onOpenRemoteDesktop: handleOpenRemoteDesktop,
     onStopBrowser: handleStopBrowser,
     onMarkUnusable: handleMarkUnusable,
@@ -519,14 +749,15 @@ const AccountsPage: React.FC = () => {
           <Input
             placeholder="搜索邮箱或备注"
             prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
-            style={{ width: 220 }}
+            value={searchText}
+            style={{ width: 196 }}
             onChange={(e) => { setSearchText(e.target.value); setCurrentPage(1); }}
             allowClear
           />
           <Select
             mode="multiple"
             placeholder="标签"
-            style={{ minWidth: 180, maxWidth: 360 }}
+            style={{ minWidth: 130, maxWidth: 240 }}
             value={tagFilter}
             onChange={(v) => { setTagFilter(v); setCurrentPage(1); }}
             allowClear
@@ -534,8 +765,62 @@ const AccountsPage: React.FC = () => {
             options={tags.map((t) => ({ label: t.name, value: t.id }))}
             maxTagCount="responsive"
           />
+          <Select
+            placeholder="家庭组 / 身份"
+            style={{ width: 196 }}
+            value={familyFilter || undefined}
+            onChange={(v) => { setFamilyFilter(v || ''); setCurrentPage(1); }}
+            allowClear
+            showSearch
+            optionFilterProp="searchText"
+            options={familyFilterOptions}
+            popupMatchSelectWidth={260}
+          />
+          <Select
+            placeholder="地区筛选"
+            style={{ width: 152 }}
+            value={regionFilter || undefined}
+            onChange={(v) => { setRegionFilter(v || ''); setCurrentPage(1); }}
+            allowClear
+            options={[...REGION_FILTER_OPTIONS]}
+          />
         </Flex>
-        <Flex gap={8} align="center">
+        <Flex gap={8} align="center" wrap>
+          <Segmented
+            size="small"
+            aria-label="切换视图模式"
+            value={viewMode}
+            onChange={(val) => handleViewModeChange(val as AccountsViewMode)}
+            options={[
+              {
+                label: (
+                  <Tooltip title="平铺列表（按常规分页）">
+                    <span><UnorderedListOutlined style={{ marginRight: 4 }} />平铺</span>
+                  </Tooltip>
+                ),
+                value: 'flat',
+              },
+              {
+                label: (
+                  <Tooltip title="按家庭组树形展开（管理员作父行，成员缩进显示）">
+                    <span><ApartmentOutlined style={{ marginRight: 4 }} />按组</span>
+                  </Tooltip>
+                ),
+                value: 'grouped',
+              },
+            ]}
+          />
+          {viewMode === 'grouped' && allExpandableKeys.length > 0 ? (
+            <Tooltip title={allExpanded ? '全部收起' : '全部展开'}>
+              <Button
+                type="text"
+                size="small"
+                aria-label={allExpanded ? '全部收起' : '全部展开'}
+                icon={allExpanded ? <MenuFoldOutlined /> : <MenuUnfoldOutlined />}
+                onClick={() => setExpandedRowKeys(allExpanded ? [] : allExpandableKeys)}
+              />
+            </Tooltip>
+          ) : null}
           <Tooltip title="添加账号">
             <Button type="text" icon={<PlusOutlined />} onClick={handleAdd} />
           </Tooltip>
@@ -545,6 +830,55 @@ const AccountsPage: React.FC = () => {
           <Tooltip title="管理标签">
             <Button type="text" icon={<TagsOutlined />} onClick={() => setTagModalVisible(true)} />
           </Tooltip>
+          <Tooltip
+            title={
+              selectedRowKeys.length > 0
+                ? `纯 HTTP 检测已选 ${selectedRowKeys.length} 个账号的 Google 地区（无需浏览器）`
+                : '纯 HTTP 一键检测所有有 Cookies 且地区未知的账号（无需浏览器）'
+            }
+          >
+            <Button
+              type={selectedRowKeys.length > 0 ? 'primary' : 'default'}
+              ghost={selectedRowKeys.length > 0}
+              icon={<GlobalOutlined />}
+              loading={batchRegionProbing}
+              onClick={handleBatchCheckRegion}
+              aria-label="检测地区"
+            >
+              {selectedRowKeys.length > 0 ? `检测地区 ${selectedRowKeys.length}` : '检测地区'}
+            </Button>
+          </Tooltip>
+          <Dropdown
+            disabled={selectedRowKeys.length === 0 || batchRegionMarking}
+            menu={{
+              items: [
+                {
+                  key: 'mark-us',
+                  label: '手动标记为美区 (US)',
+                  onClick: () => { void handleBatchSetRegion('US'); },
+                },
+                {
+                  key: 'clear-region',
+                  label: '清除地区标记',
+                  onClick: () => { void handleBatchSetRegion(''); },
+                },
+              ],
+            }}
+            trigger={['click']}
+          >
+            <Tooltip title={selectedRowKeys.length === 0 ? '勾选账号后手动标记地区' : `批量标记已选 ${selectedRowKeys.length} 个账号地区`}>
+              <Button
+                type={selectedRowKeys.length > 0 ? 'primary' : 'text'}
+                ghost={selectedRowKeys.length > 0}
+                icon={<EnvironmentOutlined />}
+                loading={batchRegionMarking}
+                disabled={selectedRowKeys.length === 0}
+                aria-label="批量标记地区"
+              >
+                {selectedRowKeys.length > 0 ? `标地区 ${selectedRowKeys.length}` : null}
+              </Button>
+            </Tooltip>
+          </Dropdown>
           <Tooltip title={selectedRowKeys.length === 0 ? '勾选账号后导出' : `导出已选 ${selectedRowKeys.length} 个账号 (.txt)`}>
             <Button
               type={selectedRowKeys.length > 0 ? 'primary' : 'text'}
@@ -567,14 +901,6 @@ const AccountsPage: React.FC = () => {
               {selectedRowKeys.length > 0 ? `标签 ${selectedRowKeys.length}` : null}
             </Button>
           </Tooltip>
-          <Tooltip title={ownerOnly ? '显示全部账号' : '仅显示创建者'}>
-            <Button
-              type={ownerOnly ? 'primary' : 'text'}
-              icon={<CrownOutlined />}
-              onClick={() => { setOwnerOnly((v) => !v); setCurrentPage(1); }}
-              style={ownerOnly ? { boxShadow: 'none' } : {}}
-            />
-          </Tooltip>
           <Tooltip title={masked ? '显示邮箱' : '隐藏邮箱'}>
             <Button type="text" icon={masked ? <EyeInvisibleOutlined /> : <EyeOutlined />} onClick={() => setMasked((v) => !v)} />
           </Tooltip>
@@ -583,30 +909,70 @@ const AccountsPage: React.FC = () => {
 
       {/* 表格 */}
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-        <Table<Account>
+        <Table<AccountTableRow>
           className="accounts-table-excel"
           components={tableComponents}
           columns={columns}
-          dataSource={accounts}
-          rowKey="id"
+          dataSource={tableRows}
+          rowKey="rowKey"
           loading={loading}
           size="small"
           scroll={{ x: tableScrollX }}
           pagination={false}
           onChange={handleTableChange}
+          expandable={
+            viewMode === 'grouped'
+              ? {
+                  expandedRowKeys,
+                  onExpandedRowsChange: (keys) => setExpandedRowKeys(keys.map(String)),
+                  indentSize: 14,
+                }
+              : undefined
+          }
+          rowClassName={(record) => {
+            const classes: string[] = [];
+            if (record._rowKind === 'group-placeholder') {
+              classes.push('account-row-group-placeholder');
+            } else if (record._isChildRow) {
+              classes.push('account-row-child');
+            }
+            if (hoveredGroupId !== null && record.family_group_id === hoveredGroupId) {
+              classes.push('account-row-group-highlight');
+            }
+            return classes.join(' ');
+          }}
+          onRow={(record) => {
+            const accent = record.family_group_id ? getFamilyGroupAccent(record.family_group_id) : null;
+            return {
+              onMouseEnter: () => setHoveredGroupId(record.family_group_id ?? null),
+              onMouseLeave: () => setHoveredGroupId(null),
+              style: accent
+                ? ({
+                    '--family-accent-dot': accent.dot,
+                    '--family-accent-tint-light': accent.tintLight,
+                    '--family-accent-tint-dark': accent.tintDark,
+                  } as React.CSSProperties)
+                : undefined,
+            };
+          }}
           rowSelection={{
             selectedRowKeys,
             preserveSelectedRowKeys: true,
+            checkStrictly: true,
+            getCheckboxProps: (record) => ({
+              disabled: record._rowKind === 'group-placeholder',
+            }),
             onChange: (keys, rows) => {
-              setSelectedRowKeys(keys);
+              const realKeys = keys.filter((k) => !String(k).startsWith('group-placeholder-'));
+              setSelectedRowKeys(realKeys);
               setSelectedAccountsMap((prev) => {
                 const next = new Map(prev);
-                const keysSet = new Set(keys.map(Number));
+                const keysSet = new Set(realKeys.map(Number));
                 for (const k of Array.from(next.keys())) {
                   if (!keysSet.has(k)) next.delete(k);
                 }
                 for (const r of rows) {
-                  if (keysSet.has(r.id)) next.set(r.id, r);
+                  if (r._rowKind === 'account' && keysSet.has(r.id)) next.set(r.id, r);
                 }
                 return next;
               });
@@ -620,10 +986,14 @@ const AccountsPage: React.FC = () => {
         <Pagination
           current={currentPage}
           pageSize={pageSize}
-          total={total}
+          total={viewMode === 'grouped' ? unitTotal : total}
           showSizeChanger
           pageSizeOptions={['10', '20', '50', '100']}
-          showTotal={(t) => `共 ${t} 个账号`}
+          showTotal={() =>
+            viewMode === 'grouped'
+              ? `共 ${total} 个账号（${groupedCount} 个家庭组${ungroupedCount > 0 ? ` · ${ungroupedCount} 个未入组` : ''}）`
+              : `共 ${total} 个账号`
+          }
           onChange={(p, ps) => { setCurrentPage(p); setPageSize(ps); }}
           size="small"
         />
@@ -670,7 +1040,7 @@ const AccountsPage: React.FC = () => {
         account={editingAccount}
         tags={tags}
         onClose={() => setModalVisible(false)}
-        onSuccess={() => { void loadAccounts(); }}
+        onSuccess={() => { void loadAccounts(); void loadGroups(); }}
       />
 
       <TagManageModal

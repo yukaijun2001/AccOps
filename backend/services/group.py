@@ -1,7 +1,7 @@
 """分组服务 - 处理分组 CRUD 和成员管理"""
 from datetime import UTC, datetime
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from core.constants import FAMILY_MAX_MEMBERS
 from models.orm import Account, Group
@@ -29,8 +29,15 @@ class GroupService:
             "updated_at": group.updated_at.isoformat() if group.updated_at else None,
         }
 
-    def _ensure_main_account(self, accounts: list[dict], main_id: int, group_id: int,
-                             *, _group_cache: dict = None) -> list[dict]:
+    def _ensure_main_account(
+        self,
+        accounts: list[dict],
+        main_id: int,
+        group_id: int,
+        *,
+        _group_cache: dict | None = None,
+        _group_meta_cache: dict | None = None,
+    ) -> list[dict]:
         """主号的 family_group_id 意外丢失时，自动修复并补入列表"""
         if not main_id or any(a["id"] == main_id for a in accounts):
             return accounts
@@ -38,7 +45,12 @@ class GroupService:
         if main_acc:
             main_acc.family_group_id = group_id
             self.db.commit()
-            accounts.insert(0, self.account_service._to_dict(main_acc, _group_cache=_group_cache))
+            accounts.insert(
+                0,
+                self.account_service._to_dict(
+                    main_acc, _group_cache=_group_cache, _group_meta_cache=_group_meta_cache
+                ),
+            )
         return accounts
 
     def get_all(self, search: str = "") -> list[dict]:
@@ -54,28 +66,40 @@ class GroupService:
         # 一次查出所有分组的成员，按 group_id 分组（消除 N+1）
         all_members = (
             self.db.query(Account)
+            .options(selectinload(Account.tags), selectinload(Account.payment_profile))
             .filter(Account.family_group_id.in_(group_ids))
             .order_by(Account.email)
             .all()
         ) if group_ids else []
 
-        # 构建 group 缓存，供 _to_dict 内部使用（避免成员列表的 N+1）
-        group_cache = {group.id: group for group, _ in rows}
+        # 构建 group 与成员摘要缓存，供 _to_dict 内部使用（避免成员列表的 N+1）
+        group_cache, group_meta_cache = self.account_service.build_group_context(set(group_ids))
 
         members_by_group: dict[int, list[dict]] = {}
         for member in all_members:
             gid = member.family_group_id
             if gid not in members_by_group:
                 members_by_group[gid] = []
-            members_by_group[gid].append(self.account_service._to_dict(member, _group_cache=group_cache))
+            members_by_group[gid].append(
+                self.account_service._to_dict(
+                    member,
+                    _group_cache=group_cache,
+                    _group_meta_cache=group_meta_cache,
+                )
+            )
 
         result = []
         keyword = search.strip().lower()
         for group, email in rows:
             d = self._to_dict(group, email)
             accounts = members_by_group.get(group.id, [])
-            d["accounts"] = self._ensure_main_account(accounts, group.main_account_id, group.id,
-                                                       _group_cache=group_cache)
+            d["accounts"] = self._ensure_main_account(
+                accounts,
+                group.main_account_id,
+                group.id,
+                _group_cache=group_cache,
+                _group_meta_cache=group_meta_cache,
+            )
             # 搜索过滤: 匹配分组名、主号邮箱或任意子号邮箱
             if keyword:
                 match = (
@@ -110,19 +134,32 @@ class GroupService:
             )
         return group_dict
 
-    def get_accounts(self, group_id: int, *, _group_cache: dict | None = None) -> list[dict]:
+    def get_accounts(
+        self,
+        group_id: int,
+        *,
+        _group_cache: dict | None = None,
+        _group_meta_cache: dict | None = None,
+    ) -> list[dict]:
         """获取分组内所有账号"""
         rows = (
             self.db.query(Account)
+            .options(selectinload(Account.tags), selectinload(Account.payment_profile))
             .filter(Account.family_group_id == group_id)
             .order_by(Account.email)
             .all()
         )
-        # 一次性查 group 缓存供 _to_dict 使用，消除 N+1
-        if _group_cache is None:
-            group_obj = self.db.get(Group, group_id)
-            _group_cache = {group_id: group_obj} if group_obj else {}
-        return [self.account_service._to_dict(row, _group_cache=_group_cache) for row in rows]
+        # 一次性查 group 与成员摘要缓存供 _to_dict 使用，消除 N+1
+        if _group_cache is None or _group_meta_cache is None:
+            _group_cache, _group_meta_cache = self.account_service.build_group_context({group_id})
+        return [
+            self.account_service._to_dict(
+                row,
+                _group_cache=_group_cache,
+                _group_meta_cache=_group_meta_cache,
+            )
+            for row in rows
+        ]
 
     def create(self, name: str, notes: str = "") -> int:
         group = Group(name=name, notes=notes)

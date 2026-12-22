@@ -83,6 +83,10 @@ class Account(Base):
     cookies_json = Column(Text, default="")  # 登录后保存的 cookies (JSON), 用于纯 HTTP 操作
     oauth_credential_json = Column(Text, default="")  # OAuth 认证 JSON (antigravity 格式)
     retired_at = Column(TIMESTAMP(timezone=True), nullable=True)  # 从家庭组退出/移除的时间
+    region_code = Column(String(8), nullable=False, default="", server_default="")  # Google 地区: "" | "US" | "VN" | "NONE"(无付款资料)
+    region_source = Column(String(16), nullable=False, default="", server_default="")  # 地区来源: "" | "verified"(实测) | "manual"(手动)
+    region_profile_id = Column(String(64), nullable=False, default="", server_default="")  # 实测到的 Payments Profile ID
+    region_verified_at = Column(TIMESTAMP(timezone=True), nullable=True)  # 地区确认时间
     status = Column(String, default="")  # 账号状态: "" | "retired" | "unusable"
     notes = Column(Text, default="")
     created_at = Column(TIMESTAMP(timezone=True), default=lambda: datetime.now(UTC))

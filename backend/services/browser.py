@@ -6,12 +6,14 @@
   3. 导航到敏感页面 → 密码/TOTP 重验证 → 获取 rapt token
 """
 
+import asyncio
 import json
 import logging
 import os
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -43,6 +45,15 @@ logger = logging.getLogger(__name__)
 
 # 浏览器用户数据根目录
 PROFILES_DIR = Path(__file__).resolve().parent.parent / ".browser_profiles"
+# 自动化调试日志与截图目录
+AUTOMATION_LOGS_DIR = Path(__file__).resolve().parent.parent / ".automation_logs"
+
+# 孤儿目录冷静期（秒）：避免新建未落库或刚启动的 Profile 被误判
+ORPHAN_GRACE_SECONDS = 600.0
+# 自动化日志默认保留天数
+LOG_RETENTION_DAYS = 7
+# 浏览器停止后延迟清理缓存的等待时间（秒，待进程释放文件锁）
+POST_STOP_CLEAN_DELAY_SECONDS = 1.5
 
 _DOCKER_WEBGL_ARGS = (
     "--use-gl=angle",
@@ -560,40 +571,57 @@ class BrowserManager:
 
     def __init__(self):
         self._instances: dict[int, BrowserInstance] = {}
+        self._storage_lock = threading.Lock()
+        self._post_stop_tasks: set[asyncio.Task] = set()
         PROFILES_DIR.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def _get_data_dir(profile_id: int, account_email: str = "") -> Path:
-        """获取 profile 对应的 user-data-dir"""
+    def _load_mapping() -> dict[str, str]:
         mapping_file = PROFILES_DIR / ".mapping.json"
-        mapping = {}
-        if mapping_file.exists():
-            try:
-                mapping = json.loads(mapping_file.read_text())
-            except Exception:
-                mapping = {}
+        if not mapping_file.exists():
+            return {}
+        try:
+            raw = json.loads(mapping_file.read_text())
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
 
-        key = str(profile_id)
-        need_new = key not in mapping
+    @staticmethod
+    def _save_mapping(mapping: dict[str, str]) -> None:
+        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        mapping_file = PROFILES_DIR / ".mapping.json"
+        tmp_file = PROFILES_DIR / ".mapping.json.tmp"
+        tmp_file.write_text(json.dumps(mapping, indent=2))
+        tmp_file.replace(mapping_file)
 
-        # 已有 mapping 但账号不匹配时，说明 profile 被重新关联了，需要新建目录
-        if not need_new and account_email:
-            email_prefix = account_email.split("@")[0].lower()
-            existing_dir = mapping[key].lower()
-            if email_prefix not in existing_dir:
-                logger.info(f"[browser] profile {profile_id} 账号已变更, 重新分配目录 ({mapping[key]} -> {account_email})")
-                need_new = True
+    def _get_data_dir(self, profile_id: int, account_email: str = "") -> Path:
+        """获取 profile 对应的 user-data-dir"""
+        with self._storage_lock:
+            mapping = self._load_mapping()
+            key = str(profile_id)
+            need_new = key not in mapping
 
-        if need_new:
-            prefix = account_email.split("@")[0] if account_email else f"profile{profile_id}"
-            prefix = "".join(c if c.isalnum() or c in "._-" else "_" for c in prefix)
-            short_id = uuid.uuid4().hex[:8]
-            mapping[key] = f"{prefix}_{short_id}"
-            mapping_file.write_text(json.dumps(mapping, indent=2))
+            # 已有 mapping 但账号不匹配时，说明 profile 被重新关联了，需要新建目录
+            if not need_new and account_email:
+                email_prefix = account_email.split("@")[0].lower()
+                existing_dir = mapping[key].lower()
+                if email_prefix not in existing_dir:
+                    logger.info(
+                        f"[browser] profile {profile_id} 账号已变更, 重新分配目录 "
+                        f"({mapping[key]} -> {account_email})"
+                    )
+                    need_new = True
 
-        data_dir = PROFILES_DIR / mapping[key]
-        data_dir.mkdir(parents=True, exist_ok=True)
-        return data_dir
+            if need_new:
+                prefix = account_email.split("@")[0] if account_email else f"profile{profile_id}"
+                prefix = "".join(c if c.isalnum() or c in "._-" else "_" for c in prefix)
+                short_id = uuid.uuid4().hex[:8]
+                mapping[key] = f"{prefix}_{short_id}"
+                self._save_mapping(mapping)
+
+            data_dir = PROFILES_DIR / mapping[key]
+            data_dir.mkdir(parents=True, exist_ok=True)
+            return data_dir
 
     @staticmethod
     def _process_alive(pid: int | None) -> bool:
@@ -727,6 +755,11 @@ class BrowserManager:
         from services.runtime_config import get_bool
         return get_bool("headless_mode")
 
+    @staticmethod
+    def _is_auto_clean_enabled() -> bool:
+        from services.runtime_config import get_bool
+        return get_bool("auto_clean_storage")
+
     async def launch(self, profile, *, headless: bool | None = None) -> BrowserInstance:
         """启动 DrissionPage 浏览器实例
 
@@ -815,7 +848,51 @@ class BrowserManager:
 
         return focused
 
-    async def stop(self, profile_id: int) -> None:
+    def _schedule_post_stop_cleanup(self, profile_id: int, data_dir: str) -> None:
+        """浏览器停止后异步延迟清理单个 Profile 缓存（保留 Cookies / 登录态）。"""
+        if not data_dir or not self._is_auto_clean_enabled():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _runner() -> None:
+            try:
+                if POST_STOP_CLEAN_DELAY_SECONDS > 0:
+                    await asyncio.sleep(POST_STOP_CLEAN_DELAY_SECONDS)
+                freed = await asyncio.to_thread(
+                    self.clean_profile_cache,
+                    profile_id,
+                    data_dir=data_dir,
+                )
+                if freed > 0:
+                    from services.storage_maintenance import storage_maintenance
+
+                    storage_maintenance.record_cleanup(
+                        {
+                            "freed_bytes": freed,
+                            "cleaned_count": 1,
+                            "removed_orphans": 0,
+                            "cleaned_logs": 0,
+                            "pruned_dead": 0,
+                        },
+                        trigger="browser_stop",
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning(
+                    "[browser] 浏览器停止后自动清缓存失败 (profile_id=%s): %s",
+                    profile_id,
+                    exc,
+                )
+
+        task = loop.create_task(_runner(), name=f"accops-post-stop-clean-{profile_id}")
+        self._post_stop_tasks.add(task)
+        task.add_done_callback(self._post_stop_tasks.discard)
+
+    async def stop(self, profile_id: int, *, auto_clean: bool = True) -> None:
         """停止浏览器实例"""
         instance = self._instances.pop(profile_id, None)
         if not instance:
@@ -828,11 +905,16 @@ class BrowserManager:
             logger.warning(f"Error closing browser: {e}")
 
         logger.info(f"Browser stopped: profile_id={profile_id}")
+        if auto_clean:
+            self._schedule_post_stop_cleanup(profile_id, instance.data_dir)
 
     async def stop_all(self) -> None:
+        for task in list(self._post_stop_tasks):
+            task.cancel()
+        self._post_stop_tasks.clear()
         for profile_id in list(self._instances.keys()):
             try:
-                await self.stop(profile_id)
+                await self.stop(profile_id, auto_clean=False)
             except Exception as e:
                 logger.warning(f"Error stopping profile {profile_id}: {e}")
 
@@ -900,23 +982,17 @@ class BrowserManager:
         if self.is_running(profile_id):
             raise RuntimeError(f"Profile {profile_id} 正在运行, 请先停止")
 
-        mapping_file = PROFILES_DIR / ".mapping.json"
-        mapping = {}
-        if mapping_file.exists():
-            try:
-                mapping = json.loads(mapping_file.read_text())
-            except Exception:
-                mapping = {}
-
-        key = str(profile_id)
-        dir_name = mapping.get(key)
-        if dir_name:
-            data_dir = PROFILES_DIR / dir_name
-            if data_dir.exists():
-                shutil.rmtree(data_dir)
-                logger.info(f"Profile data deleted: {data_dir}")
-            del mapping[key]
-            mapping_file.write_text(json.dumps(mapping, indent=2))
+        with self._storage_lock:
+            mapping = self._load_mapping()
+            key = str(profile_id)
+            dir_name = mapping.get(key)
+            if dir_name:
+                data_dir = PROFILES_DIR / dir_name
+                if data_dir.exists():
+                    shutil.rmtree(data_dir)
+                    logger.info(f"Profile data deleted: {data_dir}")
+                del mapping[key]
+                self._save_mapping(mapping)
 
     # ── 存储分析与清理 ────────────────────────────────────
 
@@ -1076,113 +1152,366 @@ class BrowserManager:
                 if f.exists():
                     yield f
 
-    def get_storage_stats(self) -> dict:
-        """获取浏览器 profile 存储统计"""
-        if not PROFILES_DIR.exists():
-            return {"total_bytes": 0, "profile_count": 0, "cleanable_bytes": 0, "profiles": []}
+    @staticmethod
+    def _latest_mtime(path: Path) -> float:
+        """返回目录本身及浅层条目的最新修改时间戳，避免误判近期写入的目录。"""
+        latest = 0.0
+        try:
+            latest = max(latest, path.stat().st_mtime)
+            for entry in path.iterdir():
+                try:
+                    latest = max(latest, entry.stat().st_mtime)
+                except OSError:
+                    pass
+            default_dir = path / "Default"
+            if default_dir.is_dir():
+                latest = max(latest, default_dir.stat().st_mtime)
+                for entry in default_dir.iterdir():
+                    try:
+                        latest = max(latest, entry.stat().st_mtime)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return latest
 
-        mapping_file = PROFILES_DIR / ".mapping.json"
-        mapping: dict = {}
-        if mapping_file.exists():
+    @staticmethod
+    def _parse_profile_id(raw_pid: str | None) -> int | None:
+        if raw_pid is None:
+            return None
+        try:
+            return int(raw_pid)
+        except (TypeError, ValueError):
+            return None
+
+    def _iter_cleanable_entries(self, profile_dir: Path):
+        """枚举一个 profile 下所有可清理路径（按实际类型兼容文件/目录差异）。"""
+        seen: set[Path] = set()
+        for entry in (*self._iter_cleanable_dirs(profile_dir), *self._iter_cleanable_files(profile_dir)):
+            if entry not in seen:
+                seen.add(entry)
+                yield entry
+
+    def _entry_size_bytes(self, entry: Path) -> int:
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                return self._dir_size_bytes(entry)
+            return entry.stat().st_size
+        except OSError:
+            return 0
+
+    def _clean_profile_dir_caches(self, profile_dir: Path) -> int:
+        """清理单个未运行 profile 目录下的 Chromium 缓存（保留 cookies/登录态）。"""
+        freed = 0
+        for entry in self._iter_cleanable_entries(profile_dir):
+            size = self._entry_size_bytes(entry)
             try:
-                mapping = json.loads(mapping_file.read_text())
-            except Exception:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+                freed += size
+            except OSError as e:
+                logger.warning(f"清理 {entry} 失败: {e}")
+        return freed
+
+    def clean_profile_cache(
+        self,
+        profile_id: int,
+        *,
+        data_dir: str | Path | None = None,
+    ) -> int:
+        """安全清理单个未运行 profile 的缓存，返回释放字节数。"""
+        if self.is_running(profile_id):
+            return 0
+        with self._storage_lock:
+            if self.is_running(profile_id):
+                return 0
+            target = Path(data_dir) if data_dir else None
+            if target is None:
+                mapping = self._load_mapping()
+                dir_name = mapping.get(str(profile_id))
+                if dir_name:
+                    target = PROFILES_DIR / dir_name
+            if target is None or not target.is_dir():
+                return 0
+            freed = self._clean_profile_dir_caches(target)
+            if freed > 0:
+                logger.info(
+                    "[browser] 自动清理 profile=%s 缓存完成，释放 %.1f KB",
+                    profile_id,
+                    freed / 1024,
+                )
+            return freed
+
+    @staticmethod
+    def _get_automation_logs_stats(
+        *,
+        log_retention_days: int = LOG_RETENTION_DAYS,
+        now_ts: float | None = None,
+    ) -> tuple[int, int]:
+        """统计 `.automation_logs` 总大小及超过保留天数的可清理大小。"""
+        if not AUTOMATION_LOGS_DIR.exists():
+            return 0, 0
+        now = time.time() if now_ts is None else now_ts
+        cutoff = now - max(0, log_retention_days) * 86400
+        total = 0
+        expired = 0
+        try:
+            for entry in AUTOMATION_LOGS_DIR.rglob("*"):
+                if not entry.is_file():
+                    continue
+                try:
+                    st = entry.stat()
+                    total += st.st_size
+                    if st.st_mtime <= cutoff:
+                        expired += st.st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return total, expired
+
+    @staticmethod
+    def clean_expired_logs(
+        *,
+        log_retention_days: int = LOG_RETENTION_DAYS,
+        now_ts: float | None = None,
+    ) -> tuple[int, int]:
+        """清理 `.automation_logs` 中超过保留天数的文件，返回 (清理文件数, 释放字节数)。"""
+        if not AUTOMATION_LOGS_DIR.exists():
+            return 0, 0
+        now = time.time() if now_ts is None else now_ts
+        cutoff = now - max(0, log_retention_days) * 86400
+        removed_files = 0
+        freed_bytes = 0
+        try:
+            entries = list(AUTOMATION_LOGS_DIR.rglob("*"))
+        except OSError:
+            return 0, 0
+
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            try:
+                st = entry.stat()
+                if st.st_mtime <= cutoff:
+                    size = st.st_size
+                    entry.unlink()
+                    removed_files += 1
+                    freed_bytes += size
+            except OSError as e:
+                logger.warning("清理过期日志 %s 失败: %s", entry, e)
+
+        # 清理空子目录（由深到浅）
+        dirs = sorted(
+            (e for e in entries if e.is_dir()),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        )
+        for d in dirs:
+            try:
+                if d.exists() and not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
                 pass
+
+        return removed_files, freed_bytes
+
+    def _running_dir_names(self, mapping: dict[str, str]) -> set[str]:
+        running_dirs: set[str] = set()
+        for pid, inst in self._instances.items():
+            dir_name = mapping.get(str(pid))
+            if dir_name:
+                running_dirs.add(dir_name)
+            if inst.data_dir:
+                running_dirs.add(Path(inst.data_dir).name)
+        return running_dirs
+
+    def get_storage_stats(
+        self,
+        *,
+        active_profile_ids: set[int] | None = None,
+        log_retention_days: int = LOG_RETENTION_DAYS,
+    ) -> dict:
+        """获取浏览器 profile 存储统计（含孤儿目录与过期日志信息）。"""
+        logs_bytes, expired_logs_bytes = self._get_automation_logs_stats(
+            log_retention_days=log_retention_days,
+        )
+        if not PROFILES_DIR.exists():
+            return {
+                "total_bytes": logs_bytes,
+                "profile_count": 0,
+                "cleanable_bytes": 0,
+                "orphan_count": 0,
+                "orphan_bytes": 0,
+                "logs_bytes": logs_bytes,
+                "expired_logs_bytes": expired_logs_bytes,
+                "profiles": [],
+            }
+
+        mapping = self._load_mapping()
+        running_dirs = self._running_dir_names(mapping)
 
         # 反转 mapping: dir_name -> profile_id
         dir_to_pid = {v: k for k, v in mapping.items()}
 
         total_bytes = 0
         cleanable_bytes = 0
+        orphan_count = 0
+        orphan_bytes = 0
         profiles_info: list[dict] = []
 
         for child in sorted(PROFILES_DIR.iterdir()):
-            if not child.is_dir() or child.name.startswith("."):
+            if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
                 continue
             size = self._dir_size_bytes(child)
             total_bytes += size
 
-            # 计算可清理缓存大小（目录 + 文件）
-            cache_size = sum(self._dir_size_bytes(d) for d in self._iter_cleanable_dirs(child))
-            cache_size += sum(f.stat().st_size for f in self._iter_cleanable_files(child))
-            cleanable_bytes += cache_size
+            pid = self._parse_profile_id(dir_to_pid.get(child.name))
+            is_orphan = (
+                active_profile_ids is not None
+                and child.name not in running_dirs
+                and (pid is None or pid not in active_profile_ids)
+            )
 
-            pid = dir_to_pid.get(child.name)
+            if is_orphan:
+                orphan_count += 1
+                orphan_bytes += size
+                cache_size = size
+            else:
+                cache_size = sum(
+                    self._entry_size_bytes(entry)
+                    for entry in self._iter_cleanable_entries(child)
+                )
+                cleanable_bytes += cache_size
+
             profiles_info.append({
                 "dir_name": child.name,
-                "profile_id": int(pid) if pid else None,
+                "profile_id": pid,
                 "total_bytes": size,
                 "cache_bytes": cache_size,
+                "is_orphan": is_orphan,
             })
 
         # 按大小降序
         profiles_info.sort(key=lambda p: p["total_bytes"], reverse=True)
 
         return {
-            "total_bytes": total_bytes,
+            "total_bytes": total_bytes + logs_bytes,
             "profile_count": len(profiles_info),
             "cleanable_bytes": cleanable_bytes,
+            "orphan_count": orphan_count,
+            "orphan_bytes": orphan_bytes,
+            "logs_bytes": logs_bytes,
+            "expired_logs_bytes": expired_logs_bytes,
             "profiles": profiles_info,
         }
 
-    def clean_all_caches(self) -> dict:
-        """清理所有 profile 的 Chromium 缓存子目录（保留 cookies/登录态）"""
-        # 先剔除僵尸 instance, 避免桌面手动关闭的浏览器仍占着 "运行中" 名额
-        pruned_dead = self.prune_dead_instances()
-        running_ids = set(self._instances.keys())
-        mapping_file = PROFILES_DIR / ".mapping.json"
-        mapping: dict = {}
-        if mapping_file.exists():
-            try:
-                mapping = json.loads(mapping_file.read_text())
-            except Exception:
-                pass
+    def clean_all_caches(
+        self,
+        *,
+        active_profile_ids: set[int] | None = None,
+        clean_orphans: bool = True,
+        orphan_grace_seconds: float = ORPHAN_GRACE_SECONDS,
+        clean_logs: bool = True,
+        log_retention_days: int = LOG_RETENTION_DAYS,
+    ) -> dict:
+        """清理所有未运行 profile 的缓存，并按需回收孤儿目录与过期日志（保留登录态）。"""
+        with self._storage_lock:
+            # 先剔除僵尸 instance, 避免桌面手动关闭的浏览器仍占着 "运行中" 名额
+            pruned_dead = self.prune_dead_instances()
+            mapping = self._load_mapping()
+            running_dirs = self._running_dir_names(mapping)
+            dir_to_pid = {v: k for k, v in mapping.items()}
 
-        # 运行中的 profile 对应的目录名
-        running_dirs: set = set()
-        for pid in running_ids:
-            dir_name = mapping.get(str(pid))
-            if dir_name:
-                running_dirs.add(dir_name)
+            cache_freed_bytes = 0
+            orphan_freed_bytes = 0
+            cleaned_count = 0
+            removed_orphans = 0
+            skipped_running = 0
+            now = time.time()
+            removed_dir_names: set[str] = set()
 
-        freed_bytes = 0
-        cleaned_count = 0
-        skipped_running = 0
+            if PROFILES_DIR.exists():
+                for child in sorted(PROFILES_DIR.iterdir()):
+                    if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
+                        continue
 
-        for child in PROFILES_DIR.iterdir():
-            if not child.is_dir() or child.name.startswith("."):
-                continue
+                    if child.name in running_dirs:
+                        skipped_running += 1
+                        continue
 
-            if child.name in running_dirs:
-                skipped_running += 1
-                continue
+                    pid = self._parse_profile_id(dir_to_pid.get(child.name))
+                    is_orphan = (
+                        clean_orphans
+                        and active_profile_ids is not None
+                        and (pid is None or pid not in active_profile_ids)
+                    )
+                    if is_orphan:
+                        age = now - self._latest_mtime(child)
+                        if age >= max(0.0, orphan_grace_seconds):
+                            size = self._dir_size_bytes(child)
+                            try:
+                                shutil.rmtree(child)
+                                orphan_freed_bytes += size
+                                removed_orphans += 1
+                                removed_dir_names.add(child.name)
+                                continue
+                            except OSError as e:
+                                logger.warning("清理孤儿目录 %s 失败: %s", child, e)
+                        else:
+                            # 尚在冷静期内，保守跳过
+                            continue
 
-            for subdir in self._iter_cleanable_dirs(child):
-                size = self._dir_size_bytes(subdir)
-                try:
-                    shutil.rmtree(subdir)
-                    freed_bytes += size
-                except OSError as e:
-                    logger.warning(f"清理 {subdir} 失败: {e}")
+                    cache_freed_bytes += self._clean_profile_dir_caches(child)
+                    cleaned_count += 1
 
-            for f in self._iter_cleanable_files(child):
-                try:
-                    size = f.stat().st_size
-                    f.unlink()
-                    freed_bytes += size
-                except OSError as e:
-                    logger.warning(f"清理 {f} 失败: {e}")
+                # 同步清理 .mapping.json 中已失效的孤儿条目
+                if clean_orphans and active_profile_ids is not None and mapping:
+                    cleaned_mapping = {
+                        k: v
+                        for k, v in mapping.items()
+                        if v not in removed_dir_names
+                        and (
+                            self._parse_profile_id(k) in active_profile_ids
+                            or v in running_dirs
+                            or (PROFILES_DIR / v).exists()
+                        )
+                    }
+                    if cleaned_mapping != mapping:
+                        self._save_mapping(cleaned_mapping)
 
-            cleaned_count += 1
+            cleaned_logs = 0
+            logs_freed_bytes = 0
+            if clean_logs:
+                cleaned_logs, logs_freed_bytes = self.clean_expired_logs(
+                    log_retention_days=log_retention_days,
+                    now_ts=now,
+                )
 
-        logger.info(f"缓存清理完成: 清理 {cleaned_count} 个 profile, 释放 {freed_bytes / 1024 / 1024:.1f} MB")
+            freed_bytes = cache_freed_bytes + orphan_freed_bytes + logs_freed_bytes
+            logger.info(
+                "存储清理完成: 清理 %d 个 profile, 回收 %d 个孤儿目录, 清理 %d 个过期日志, "
+                "剔除 %d 个僵尸记录, 释放 %.2f MB",
+                cleaned_count,
+                removed_orphans,
+                cleaned_logs,
+                len(pruned_dead),
+                freed_bytes / 1024 / 1024,
+            )
 
-        return {
-            "cleaned_count": cleaned_count,
-            "freed_bytes": freed_bytes,
-            "skipped_running": skipped_running,
-            "pruned_dead": len(pruned_dead),
-        }
+            return {
+                "cleaned_count": cleaned_count,
+                "freed_bytes": freed_bytes,
+                "cache_freed_bytes": cache_freed_bytes,
+                "orphan_freed_bytes": orphan_freed_bytes,
+                "logs_freed_bytes": logs_freed_bytes,
+                "removed_orphans": removed_orphans,
+                "cleaned_logs": cleaned_logs,
+                "skipped_running": skipped_running,
+                "pruned_dead": len(pruned_dead),
+            }
 
 
 # 全局单例

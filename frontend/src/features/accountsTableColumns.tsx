@@ -1,13 +1,13 @@
 import { Button, Flex, Space, Tag, Tooltip, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
-  ClockCircleOutlined,
   CopyOutlined,
   CrownOutlined,
   DeleteOutlined,
   DesktopOutlined,
   DownloadOutlined,
   EditOutlined,
+  GlobalOutlined,
   KeyOutlined,
   LoadingOutlined,
   LockOutlined,
@@ -15,11 +15,17 @@ import {
   PoweroffOutlined,
   StopOutlined,
   UndoOutlined,
-  UserOutlined,
 } from '@ant-design/icons'
 
 import type { Account } from '@/types'
 import { browserActionHint } from '@/features/browser/runtime'
+import { FamilyCell } from '@/features/family/FamilyCell'
+import {
+  type AccountTableRow,
+  getEmailPrefix,
+  getFamilyGroupAccent,
+} from '@/features/family/familyUtils'
+import { getAccountRegionMeta } from '@/features/region/regionUtils'
 import { isAbnormalStatus } from '@/constants/accountStatus'
 import { maskEmail } from '@/utils/mask'
 
@@ -29,10 +35,13 @@ const { Text } = Typography
 export const SELECTION_COLUMN_WIDTH = 32
 
 interface CreateAccountTableColumnsOptions {
+  activeFamilyGroupId?: number
   browserLoading: Set<number>
   browserRunning: Set<number>
+  regionLoading: Set<number>
   loginFailHints: Record<number, string>
   masked: boolean
+  onCheckRegion: (account: Account) => void
   onClearStatus: (id: number) => void
   onCopyFullAccount: (account: Account) => void
   onCopyText: (text: string, label: string) => void
@@ -40,17 +49,22 @@ interface CreateAccountTableColumnsOptions {
   onDelete: (id: number) => void
   onEdit: (account: Account) => void
   onExportAccount: (account: Account) => void
+  onFilterFamilyGroup: (groupId: number | null) => void
   onLaunchAndLogin: (account: Account) => void
   onMarkUnusable: (id: number) => void
+  onNavigateFamilyGroup: (groupId: number) => void
   onOpenRemoteDesktop: (account: Account, hint?: string) => void
   onStopBrowser: (accountId: number) => void
 }
 
 export function createAccountTableColumns({
+  activeFamilyGroupId,
   browserLoading,
   browserRunning,
+  regionLoading,
   loginFailHints,
   masked,
+  onCheckRegion,
   onClearStatus,
   onCopyFullAccount,
   onCopyText,
@@ -58,44 +72,82 @@ export function createAccountTableColumns({
   onDelete,
   onEdit,
   onExportAccount,
+  onFilterFamilyGroup,
   onLaunchAndLogin,
   onMarkUnusable,
+  onNavigateFamilyGroup,
   onOpenRemoteDesktop,
   onStopBrowser,
-}: CreateAccountTableColumnsOptions): ColumnsType<Account> {
+}: CreateAccountTableColumnsOptions): ColumnsType<AccountTableRow> {
   return [
     {
       title: '邮箱',
       dataIndex: 'email',
       key: 'email',
-      width: 280,
+      width: 264,
       ellipsis: true,
       sorter: true,
-      render: (email: string, record) => (
-        <Flex align="center" gap={6}>
-          <Text style={{ cursor: 'pointer', fontSize: 13 }} onClick={() => onCopyText(email, '邮箱')}>
-            {masked ? maskEmail(email) : email}
-          </Text>
-          {record.subscription_status === 'ultra' ? (
-            <Tag color="purple" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', cursor: 'default' }}>
-              Ultra
-            </Tag>
-          ) : null}
-          {record.subscription_status === 'ultra' && record.subscription_expiry ? (
-            <Tag color="default" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', cursor: 'default' }}>
-              重置于 {record.subscription_expiry}
-            </Tag>
-          ) : null}
-          {record.is_family_owner ? <CrownOutlined style={{ color: '#faad14', fontSize: 12 }} /> : null}
-          {record.is_family_pending ? <ClockCircleOutlined style={{ color: '#fa8c16', fontSize: 12 }} /> : null}
-        </Flex>
-      ),
+      render: (email: string, record) => {
+        if (record._rowKind === 'group-placeholder') {
+          const accent = getFamilyGroupAccent(record.family_group_id)
+          const ownerPrefix = getEmailPrefix(record.family_owner_email, masked)
+          const ownerLabel = ownerPrefix || record.family_group_name || `家庭组 #${record.family_group_id}`
+          return (
+            <span className="account-email-cell-inline">
+              <span className="account-email-main-row">
+                <span className="family-group-dot" style={{ background: accent.dot }} />
+                <CrownOutlined style={{ color: '#faad14', fontSize: 12, flexShrink: 0 }} />
+                <Text strong style={{ fontSize: 12 }} ellipsis title={`管理 ${ownerLabel}`}>
+                  管理 {ownerLabel}
+                </Text>
+              </span>
+              <Text type="secondary" style={{ fontSize: 11, lineHeight: '15px' }}>
+                命中 {record._matchedMemberCount ?? 0} 名成员
+              </Text>
+            </span>
+          )
+        }
+
+        const displayEmail = masked ? maskEmail(email) : email
+        const hasUltra = record.subscription_status === 'ultra'
+
+        return (
+          <span className="account-email-cell-inline">
+            <span className="account-email-main-row">
+              {record._isChildRow ? (
+                <span className="account-tree-branch" aria-hidden="true">└</span>
+              ) : null}
+              <Text
+                ellipsis
+                title={displayEmail}
+                style={{ cursor: 'pointer', fontSize: 13, minWidth: 0 }}
+                onClick={() => onCopyText(email, '邮箱')}
+              >
+                {displayEmail}
+              </Text>
+            </span>
+            {hasUltra ? (
+              <span className={`account-email-meta-row${record._isChildRow ? ' is-child' : ''}`}>
+                <Tag color="purple" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', cursor: 'default', flexShrink: 0 }}>
+                  Ultra
+                </Tag>
+                {record.subscription_expiry ? (
+                  <Tag color="default" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px', cursor: 'default', flexShrink: 0 }}>
+                    重置于 {record.subscription_expiry}
+                  </Tag>
+                ) : null}
+              </span>
+            ) : null}
+          </span>
+        )
+      },
     },
     {
       title: '标签',
       key: 'tags',
-      width: 180,
+      width: 96,
       render: (_, record) => {
+        if (record._rowKind === 'group-placeholder') return null
         const list = record.tags ?? []
         if (list.length === 0) {
           return <Text type="secondary" style={{ fontSize: 12 }}>-</Text>
@@ -112,37 +164,66 @@ export function createAccountTableColumns({
     {
       title: '家庭组',
       key: 'role',
-      width: 110,
+      width: 162,
+      render: (_, record) => (
+        <FamilyCell
+          record={record}
+          isPlaceholder={record._rowKind === 'group-placeholder'}
+          masked={masked}
+          activeFamilyGroupId={activeFamilyGroupId}
+          onFilterGroup={onFilterFamilyGroup}
+          onNavigateGroup={onNavigateFamilyGroup}
+          onCopyEmail={(email) => onCopyText(email, '邮箱')}
+        />
+      ),
+    },
+    {
+      title: '地区',
+      key: 'region',
+      width: 88,
       render: (_, record) => {
-        if (!record.family_group_id) {
-          return <Text type="secondary" style={{ fontSize: 12 }}>-</Text>
-        }
-        if (record.is_family_pending) {
-          return <Tag color="orange" style={{ margin: 0, fontSize: 11 }}><ClockCircleOutlined style={{ marginRight: 2 }} />待接受</Tag>
-        }
-        const memberCount = record.family_member_count ?? 0
-        const memberLabel = memberCount > 0 ? ` ${Math.max(memberCount - 1, 0)}/5` : ''
-        if (record.is_family_owner) {
-          return <Tag color="gold" style={{ margin: 0, fontSize: 11 }}><CrownOutlined style={{ marginRight: 2 }} />管理{memberLabel}</Tag>
-        }
-        return <Tag color="blue" style={{ margin: 0, fontSize: 11 }}><UserOutlined style={{ marginRight: 2 }} />成员</Tag>
+        if (record._rowKind === 'group-placeholder') return null
+        const meta = getAccountRegionMeta({
+          regionCode: record.region_code,
+          regionSource: record.region_source,
+          regionProfileId: record.region_profile_id,
+          paymentCountry: record.payment_country,
+          paymentStatus: record.payment_status,
+        })
+        return (
+          <Tooltip title={meta.tooltip}>
+            <Tag
+              color={meta.color}
+              style={{
+                margin: 0,
+                fontSize: 11,
+                borderStyle: meta.isManual ? 'dashed' : 'solid',
+              }}
+            >
+              {meta.label}
+            </Tag>
+          </Tooltip>
+        )
       },
     },
     {
       title: '备注',
       dataIndex: 'notes',
       key: 'notes',
-      width: 160,
+      width: 86,
       ellipsis: true,
-      render: (notes: string | null) =>
-        notes ? <Text type="secondary" style={{ fontSize: 12 }}>{notes}</Text> : null,
+      render: (notes: string | null, record) => {
+        if (record._rowKind === 'group-placeholder') return null
+        return notes ? <Text type="secondary" style={{ fontSize: 12 }}>{notes}</Text> : null
+      },
     },
     {
       title: '状态',
       dataIndex: 'retired_at',
       key: 'use_status',
-      width: 100,
-      render: (_: unknown, record: Account) => {
+      width: 70,
+      render: (_: unknown, record: AccountTableRow) => {
+        if (record._rowKind === 'group-placeholder') return null
         const status = record.status || ''
         if (status === 'unusable') {
           return <Tag color="red" style={{ margin: 0, fontSize: 11 }}>无法使用</Tag>
@@ -157,10 +238,10 @@ export function createAccountTableColumns({
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 100,
+      width: 94,
       sorter: true,
-      render: (value: string | null) => {
-        if (!value) {
+      render: (value: string | null, record) => {
+        if (record._rowKind === 'group-placeholder' || !value) {
           return null
         }
         const date = new Date(value)
@@ -175,12 +256,19 @@ export function createAccountTableColumns({
     {
       title: '操作',
       key: 'actions',
-      width: 296,
+      width: 260,
       render: (_, record) => {
+        if (record._rowKind === 'group-placeholder') return null
         const isRunning = browserRunning.has(record.id)
         const isBrowserLoading = browserLoading.has(record.id)
+        const isRegionLoading = regionLoading.has(record.id)
         const browserHint = browserActionHint(isRunning, isBrowserLoading)
         const failHint = loginFailHints[record.id]
+        const regionHint = isRegionLoading
+          ? '正在纯 HTTP 检测地区...'
+          : record.has_cookies
+            ? '纯 HTTP 检测 Google 地区（无需开浏览器）'
+            : '未保存 Cookies，请先登录后再检测地区'
 
         return (
           <Space size={0}>
@@ -213,6 +301,22 @@ export function createAccountTableColumns({
                 />
               </Tooltip>
             ) : null}
+            <Tooltip title={regionHint}>
+              <Button
+                aria-label="检测地区"
+                type="text"
+                size="small"
+                disabled={isRegionLoading || !record.has_cookies}
+                icon={
+                  isRegionLoading ? (
+                    <LoadingOutlined style={{ color: '#1677ff' }} />
+                  ) : (
+                    <GlobalOutlined style={{ color: record.has_cookies ? '#13c2c2' : '#d9d9d9' }} />
+                  )
+                }
+                onClick={() => onCheckRegion(record)}
+              />
+            </Tooltip>
             {record.password ? (
               <Tooltip title="复制密码">
                 <Button type="text" size="small" icon={<LockOutlined style={{ color: '#faad14' }} />} onClick={() => onCopyText(record.password, '密码')} />

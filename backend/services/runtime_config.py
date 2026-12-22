@@ -27,6 +27,7 @@ KEYS: dict[str, ConfigKey] = {
     "debug_mode": ConfigKey("debug_mode", "false", bool),
     "headless_mode": ConfigKey("headless_mode", "false", bool),
     "age_verify_enabled": ConfigKey("age_verify_enabled", "false", bool),
+    "auto_clean_storage": ConfigKey("auto_clean_storage", "true", bool),
     "default_sms_provider_id": ConfigKey("default_sms_provider_id", "", str),
     "card_number": ConfigKey("card_number", "", str),
     "card_expiry": ConfigKey("card_expiry", "", str),
