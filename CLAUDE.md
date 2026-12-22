@@ -412,7 +412,7 @@ cookies 过期时的自动恢复机制 (4 级回退):
 ### 启动项目
 
 ```bash
-# macOS（start.sh / stop.sh 仅用于 macOS，缺失依赖优先通过 brew 自动补齐）
+# macOS（仅用于 macOS，纯命令行 Docker：优先 brew 补齐 docker + docker-compose + colima，不装桌面端）
 ./start.sh                 # 自动自检补齐 macOS 依赖 + Docker Compose 构建并启动/无损重启服务
 ./start.sh --check-only    # 仅检测 macOS 宿主机依赖是否就绪
 ./stop.sh                  # 彻底删除本机本项目容器、镜像、网络、数据库卷及本地运行数据
@@ -420,7 +420,7 @@ docker compose logs -f --tail=100
 ```
 
 ```bat
-rem Windows（缺失依赖优先通过 scoop 自动补齐，支持双击运行）
+rem Windows（纯命令行 Docker：优先 scoop 补齐 CLI + 无头 WSL2 dockerd，不装桌面端，支持双击）
 start.bat                  # 自动自检补齐 Windows 依赖 + Docker Compose 构建并启动/无损重启服务
 start.bat --check-only     # 仅检测 Windows 宿主机依赖是否就绪
 stop.bat                   # 彻底删除本机本项目容器、镜像、网络、数据库卷及本地运行数据

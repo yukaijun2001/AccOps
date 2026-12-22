@@ -10,10 +10,7 @@ if [[ "$(uname -s 2>/dev/null || echo unknown)" != "Darwin" ]]; then
   exit 1
 fi
 
-for _dir in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin \
-  /Applications/Docker.app/Contents/Resources/bin \
-  /Applications/OrbStack.app/Contents/MacOS/xbin \
-  "${HOME}/.rd/bin"; do
+for _dir in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin "${HOME}/.docker/cli-plugins" "${HOME}/.local/bin"; do
   [[ -d "$_dir" ]] || continue
   case ":${PATH}:" in *":${_dir}:"*) ;; *) PATH="${PATH}:${_dir}" ;; esac
 done

@@ -132,28 +132,49 @@ def _run_ensure_env(
 
 
 def _check_ps1_delimiters_balanced(text: str) -> None:
-    """词法级检查 PowerShell 脚本中的 () / {} / [] 括号配对平衡（忽略注释与字符串）。"""
+    """词法级检查 PowerShell 脚本括号配对平衡，并校验代码区不含 PowerShell 7 专有链式操作符。"""
     stack: list[tuple[str, int]] = []
     pairs = {"(": ")", "{": "}", "[": "]"}
     closing = {")": "(", "}": "{", "]": "["}
+    code_chars: list[str] = []
     i = 0
     n = len(text)
     line = 1
     in_single = False
     in_double = False
+    in_here_single = False
+    in_here_double = False
     in_line_comment = False
 
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
+        at_line_start = i == 0 or text[i - 1] == "\n"
 
         if ch == "\n":
             line += 1
             in_line_comment = False
+            code_chars.append("\n")
             i += 1
             continue
 
         if in_line_comment:
+            i += 1
+            continue
+
+        if in_here_single:
+            if at_line_start and ch == "'" and nxt == "@":
+                in_here_single = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if in_here_double:
+            if at_line_start and ch == '"' and nxt == "@":
+                in_here_double = False
+                i += 2
+                continue
             i += 1
             continue
 
@@ -179,6 +200,14 @@ def _check_ps1_delimiters_balanced(text: str) -> None:
             in_line_comment = True
             i += 1
             continue
+        if ch == "@" and nxt == "'":
+            in_here_single = True
+            i += 2
+            continue
+        if ch == "@" and nxt == '"':
+            in_here_double = True
+            i += 2
+            continue
         if ch == "'":
             in_single = True
             i += 1
@@ -188,6 +217,7 @@ def _check_ps1_delimiters_balanced(text: str) -> None:
             i += 1
             continue
 
+        code_chars.append(ch)
         if ch in pairs:
             stack.append((ch, line))
         elif ch in closing:
@@ -200,7 +230,14 @@ def _check_ps1_delimiters_balanced(text: str) -> None:
 
     assert not in_single, "存在未闭合的单引号字符串"
     assert not in_double, "存在未闭合的双引号字符串"
+    assert not in_here_single, "存在未闭合的单引号 here-string (@'...')"
+    assert not in_here_double, "存在未闭合的双引号 here-string (@\"...\")"
     assert not stack, f"存在未闭合的括号：{stack}"
+
+    code_only = "".join(code_chars)
+    assert " ?? " not in code_only, "不应在 PowerShell 代码区使用 PS7 专有 ?? 运算符"
+    assert " && " not in code_only, "不应在 PowerShell 代码区使用 PS7 专有 && 运算符"
+    assert " || " not in code_only, "不应在 PowerShell 代码区使用 PS7 专有 || 运算符"
 
 
 @pytest.mark.parametrize("script_path", [START_SH, STOP_SH, ENSURE_ENV_SCRIPT])
@@ -319,6 +356,10 @@ if [[ "$1" == "--version" ]]; then
   echo "Homebrew 4.4.0"
   exit 0
 fi
+if [[ "$1" == "--prefix" ]]; then
+  echo "{tmp_path}/homebrew"
+  exit 0
+fi
 if [[ "$1" == "install" && "$2" == "git" ]]; then
   cat > "{stub_bin}/git" <<'GITBIN'
 #!/usr/bin/env bash
@@ -327,12 +368,29 @@ GITBIN
   chmod +x "{stub_bin}/git"
   exit 0
 fi
-if [[ "$1" == "install" && "$2" == "--cask" && "$3" == "docker" ]]; then
+if [[ "$1" == "install" && "$2" == "docker" && "$3" == "docker-compose" && "$4" == "colima" ]]; then
+  cat > "{stub_bin}/colima" <<'COLIMABIN'
+#!/usr/bin/env bash
+echo "colima $*" >> "{state_dir}/calls.log"
+touch "{state_dir}/colima_started"
+exit 0
+COLIMABIN
+  chmod +x "{stub_bin}/colima"
   cat > "{stub_bin}/docker" <<'DOCKERBIN'
 #!/usr/bin/env bash
+if [[ "${{1:-}}" == "--context" ]]; then
+  shift 2
+fi
 case "${{1:-}}" in
   --version) echo "Docker version 27.4.0" ;;
-  info) echo "Server Version: 27.4.0" ;;
+  context) echo "colima" ;;
+  info)
+    if [[ -f "{state_dir}/colima_started" ]]; then
+      echo "Server Version: 27.4.0"
+      exit 0
+    fi
+    exit 1
+    ;;
   compose) echo "2.32.4" ;;
 esac
 DOCKERBIN
@@ -352,7 +410,9 @@ fi
     calls = (state_dir / "calls.log").read_text(encoding="utf-8")
     assert "Homebrew/install/HEAD/install.sh" in calls
     assert "brew install git" in calls
-    assert "brew install --cask docker" in calls
+    assert "brew install docker docker-compose colima" in calls
+    assert "colima start" in calls
+    assert "--cask docker" not in calls
     assert "宿主机依赖自检全部通过" in res.stdout
 
 
@@ -396,6 +456,9 @@ exit 0
     _write_exec(
         stub_bin / "docker",
         f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "--context" ]]; then
+  shift 2
+fi
 case "${{1:-}}" in
   --version)
     echo "Docker version 27.3.1, build stub"
@@ -478,10 +541,23 @@ def test_windows_ps1_scripts_encoding_and_syntax_balance(ps1_path: Path) -> None
 
     text = raw.decode("utf-8-sig")
     _check_ps1_delimiters_balanced(text)
-    # 确保不使用 PowerShell 7 专有链式操作符（保证 Windows 内置 5.1 可执行）
-    assert " ?? " not in text
-    assert " && " not in text
-    assert " || " not in text
+
+
+def test_no_desktop_docker_in_macos_or_windows_scripts() -> None:
+    macos_text = ENSURE_ENV_SCRIPT.read_text(encoding="utf-8")
+    for forbidden in ("--cask docker", "Docker.dmg", "Docker.app", "OrbStack.app", "Rancher Desktop"):
+        assert forbidden not in macos_text, f"macOS 脚本不应包含桌面端依赖：{forbidden}"
+
+    win_text = ENSURE_ENV_PS1.read_text(encoding="utf-8-sig")
+    for forbidden in (
+        "Docker Desktop",
+        "Rancher Desktop",
+        "'install', 'rancher-desktop'",
+        "Docker.DockerDesktop",
+        "Docker Desktop.exe",
+        "Rancher Desktop.exe",
+    ):
+        assert forbidden not in win_text, f"Windows 脚本不应包含桌面端依赖：{forbidden}"
 
 
 def test_windows_scripts_cover_scoop_env_check_start_and_full_cleanup() -> None:
@@ -492,7 +568,10 @@ def test_windows_scripts_cover_scoop_env_check_start_and_full_cleanup() -> None:
     assert "'install', 'curl'" in ensure_text
     assert "'install', 'git'" in ensure_text
     assert "'install', 'docker', 'docker-compose'" in ensure_text
-    assert "'install', 'rancher-desktop'" in ensure_text
+    assert "wsl.exe" in ensure_text
+    assert "tcp://127.0.0.1:2375" in ensure_text
+    assert "accops-wsl" in ensure_text
+    assert "dockerd -H unix:///var/run/docker.sock -H __WSL_DOCKER_HOST__" in ensure_text
     assert "docker-compose-windows-" in ensure_text
     assert "--check-only" in ensure_text
 

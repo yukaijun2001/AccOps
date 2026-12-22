@@ -92,7 +92,7 @@
 
 宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。启动脚本会自动检测当前设备的 **curl、Git、Docker、Docker Compose v2 (≥ 2.20) 与 Docker 服务运行状态**，缺少什么就自动下载并补齐，随后构建镜像并启动服务：
 
-**macOS**（仅适用于 macOS，优先使用 Homebrew，无则自动安装 `brew`）：
+**macOS**（仅适用于 macOS，纯命令行 Docker，不安装桌面端：优先使用 Homebrew，无则自动安装 `brew`，自动补齐 `docker` + `docker-compose` + `colima`）：
 
 ```bash
 ./start.sh                # 自动检测并补齐 macOS 依赖 → 构建镜像 → 启动或无损重启服务
@@ -100,7 +100,7 @@
 ./stop.sh                 # 停止并彻底删除本机的本项目容器、镜像、网络、数据库及本地运行数据
 ```
 
-**Windows**（原生批处理 + PowerShell，双击即可运行，优先使用 Scoop，无则自动安装 `scoop`）：
+**Windows**（原生批处理 + PowerShell，纯命令行 Docker，不安装桌面端：优先使用 Scoop，无则自动安装 `scoop`，自动补齐 `docker` / `docker-compose` CLI 并通过无头 WSL2 运行原生 `dockerd`）：
 
 ```bat
 start.bat                 # 自动检测并补齐 Windows 依赖 → 构建镜像 → 启动或无损重启服务
@@ -253,8 +253,8 @@ docker compose logs -f --tail=100 backend frontend postgres
 ```
 start.sh / stop.sh              # macOS 专属 Docker Compose 启动与彻底清理脚本
 start.bat / stop.bat            # Windows 专属 Docker Compose 启动与彻底清理脚本（支持双击）
-scripts/ensure-env.sh           # macOS 环境自检与依赖自动补齐（优先 brew，无则自动装 brew）
-scripts/ensure-env.ps1          # Windows 环境自检与依赖自动补齐（优先 scoop，无则自动装 scoop）
+scripts/ensure-env.sh           # macOS 环境自检与纯命令行依赖补齐（brew + docker + colima）
+scripts/ensure-env.ps1          # Windows 环境自检与纯命令行依赖补齐（scoop + docker CLI + WSL2 无头 dockerd）
 scripts/start-windows.ps1       # Windows 启动执行脚本（由 start.bat 调用）
 scripts/stop-windows.ps1        # Windows 停止清理脚本（由 stop.bat 调用）
 docker-compose.yml              # 容器、网络、健康检查和持久卷

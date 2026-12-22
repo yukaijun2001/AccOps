@@ -1,6 +1,6 @@
 ﻿# AccOps Windows 启动脚本（由项目根目录下的 start.bat 调用）
-# 只在 Docker 中构建和运行 AccOps，不要求宿主机安装 Python 或 Node。
-# 启动前会自动执行 Windows 宿主机环境自检（scoop / curl / git / docker / docker compose v2），缺失项优先通过 Scoop 自动补齐。
+# 只在纯命令行 Docker（Scoop CLI + WSL2 无头 dockerd）中构建和运行 AccOps，不安装桌面端 Docker，也不要求宿主机安装 Python 或 Node。
+# 启动前会自动执行 Windows 宿主机环境自检（scoop / curl / git / docker / docker compose v2 / WSL2 dockerd），缺失项自动补齐。
 
 [CmdletBinding()]
 param(

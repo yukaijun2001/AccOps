@@ -10,8 +10,8 @@
 
 ## 1. Docker 部署与验证
 
-- **macOS**：在仓库根目录执行 `./start.sh`（仅适用于 macOS）。脚本会先执行 `scripts/ensure-env.sh` 自检依赖并优先通过 Homebrew 自动补齐缺失项（无 `brew` 时先自动安装 `brew`）。
-- **Windows**：在仓库根目录运行 `start.bat`（支持双击，内部调用 `scripts/start-windows.ps1` 与 `scripts/ensure-env.ps1`）。脚本会先自检依赖并优先通过 Scoop 自动补齐缺失项（无 `scoop` 时先自动安装 `scoop`）。
+- **macOS**：在仓库根目录执行 `./start.sh`（仅适用于 macOS）。脚本会先执行 `scripts/ensure-env.sh` 自检依赖，全部采用纯命令行方案（不安装桌面端 Docker）：无 `brew` 时先自动安装 `brew`，再通过 `brew` 补齐 `curl`/`git`/`docker`/`docker-compose`/`colima` 并启动 Colima。
+- **Windows**：在仓库根目录运行 `start.bat`（支持双击，内部调用 `scripts/start-windows.ps1` 与 `scripts/ensure-env.ps1`）。脚本采用纯命令行方案（不安装桌面端 Docker）：无 `scoop` 时先自动安装 `scoop`，通过 `scoop` 补齐 `curl`/`git`/`docker`/`docker-compose` CLI，并在无头 WSL2 中自动安装/启动原生 `dockerd`（仅监听 `127.0.0.1:2375`）通过 `docker context` 直连。
 
 首次启动自动创建 PostgreSQL 数据库并建表，打开终端显示的页面设置主密码。前端和后端镜像在容器内构建，宿主机不需要 Python、Node.js 或 PostgreSQL。
 

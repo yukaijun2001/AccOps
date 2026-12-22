@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # macOS 专属启动脚本（Windows 电脑请使用 start.bat）
-# 只在 Docker 中构建和运行 AccOps，不要求宿主机安装 Python 或 Node。
-# 启动前会自动执行 macOS 宿主机环境自检（brew / curl / git / docker / docker compose v2），缺失项优先通过 brew 自动下载补齐。
+# 只在纯命令行 Docker（Colima + docker CLI）中构建和运行 AccOps，不安装桌面端 Docker，也不要求宿主机安装 Python 或 Node。
+# 启动前会自动执行 macOS 宿主机环境自检（brew / curl / git / docker / colima / docker compose v2），缺失项优先通过 brew 自动下载补齐。
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 

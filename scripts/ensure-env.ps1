@@ -1,5 +1,7 @@
-﻿# AccOps Windows 宿主机运行环境自检与依赖自动补齐脚本（兼容 Windows PowerShell 5.1 与 PowerShell 7）
-# 策略：优先使用 Scoop 管理与安装依赖；若本机未安装 Scoop，则先自动下载安装 Scoop。
+﻿# AccOps Windows 宿主机运行环境自检与依赖自动补齐脚本（纯命令行方案，不安装桌面端 Docker；兼容 PowerShell 5.1 与 7）
+# 策略：
+#   1. 宿主机 CLI（curl / git / docker / docker-compose）优先通过 Scoop 安装，无 Scoop 则先自动安装 Scoop；
+#   2. 容器引擎使用 WSL2 无头 Linux 发行版内的原生 dockerd（仅监听 127.0.0.1:2375），通过 docker context 直连。
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ensure-env.ps1
@@ -35,6 +37,8 @@ if ($env:ACCOPS_DOCKER_WAIT_SECONDS) {
     }
 }
 $script:AutoInstall = ($env:ACCOPS_AUTO_INSTALL -ne '0')
+$script:WslDockerHost = if ($env:ACCOPS_WSL_DOCKER_HOST) { $env:ACCOPS_WSL_DOCKER_HOST } else { 'tcp://127.0.0.1:2375' }
+$script:WslContextName = 'accops-wsl'
 $script:MissingDeps = New-Object System.Collections.Generic.List[string]
 
 function Write-AccInfo {
@@ -158,11 +162,8 @@ function Refresh-HostPath {
     $extraDirs = @(
         (Join-SafePath $env:USERPROFILE 'scoop\shims'),
         (Join-SafePath $env:ProgramData 'scoop\shims'),
-        (Join-SafePath $env:ProgramFiles 'Docker\Docker\resources\bin'),
         (Join-SafePath $env:ProgramFiles 'Git\cmd'),
         (Join-SafePath $env:ProgramFiles 'Git\mingw64\bin'),
-        (Join-SafePath $env:ProgramFiles 'Rancher Desktop\resources\resources\win32\bin'),
-        (Join-SafePath $env:LOCALAPPDATA 'Programs\Rancher Desktop\resources\resources\win32\bin'),
         (Join-SafePath $env:USERPROFILE '.docker\cli-plugins')
     )
     foreach ($dir in $extraDirs) {
@@ -396,54 +397,6 @@ function Ensure-Git {
     return $false
 }
 
-function Find-DockerDesktopApp {
-    $candidates = @(
-        (Join-SafePath $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'),
-        (Join-SafePath $env:LOCALAPPDATA 'Programs\Rancher Desktop\Rancher Desktop.exe'),
-        (Join-SafePath $env:ProgramFiles 'Rancher Desktop\Rancher Desktop.exe'),
-        (Join-SafePath $env:USERPROFILE 'scoop\apps\rancher-desktop\current\Rancher Desktop.exe')
-    )
-    foreach ($path in $candidates) {
-        if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-            return $path
-        }
-    }
-    $rancherCli = Find-Executable -Name 'rancher-desktop.exe'
-    if ($rancherCli) { return $rancherCli }
-    return $null
-}
-
-function Install-DockerDesktopEngine {
-    if (Find-DockerDesktopApp) {
-        return $true
-    }
-
-    if (Ensure-Scoop) {
-        Write-AccInfo '尝试优先通过 Scoop 安装 Rancher Desktop 提供 Docker Engine...'
-        [void](Invoke-Scoop -Arguments @('bucket', 'add', 'extras'))
-        $rdCode = Invoke-Scoop -Arguments @('install', 'rancher-desktop')
-        Refresh-HostPath
-        if ($rdCode -eq 0 -and (Find-DockerDesktopApp)) {
-            return $true
-        }
-    }
-
-    $wingetBin = Find-Executable -Name 'winget.exe'
-    if ($wingetBin) {
-        Write-AccInfo '回退通过 winget 安装 Docker Desktop...'
-        [void](Invoke-NativeStream -FilePath $wingetBin -Arguments @(
-            'install', '--id', 'Docker.DockerDesktop', '-e',
-            '--accept-source-agreements', '--accept-package-agreements'
-        ))
-        Refresh-HostPath
-        if (Find-DockerDesktopApp) {
-            return $true
-        }
-    }
-
-    return $false
-}
-
 function Sync-ScoopComposePlugin {
     $composeExe = Find-Executable -Name 'docker-compose.exe'
     if (-not $composeExe) {
@@ -486,26 +439,11 @@ function Ensure-Docker {
         return $false
     }
 
-    Write-AccWarn '未检测到 Docker，正在优先通过 Scoop 自动下载并安装...'
+    Write-AccWarn '未检测到 Docker CLI，正在优先通过 Scoop 自动安装纯命令行版本（不安装桌面端）...'
     if (Ensure-Scoop) {
         [void](Invoke-Scoop -Arguments @('install', 'docker', 'docker-compose'))
         Refresh-HostPath
         Sync-ScoopComposePlugin
-        if (-not (Find-DockerDesktopApp)) {
-            [void](Install-DockerDesktopEngine)
-        }
-    }
-
-    Refresh-HostPath
-    if (-not (Find-Executable -Name 'docker.exe')) {
-        $wingetBin = Find-Executable -Name 'winget.exe'
-        if ($wingetBin) {
-            Write-AccInfo 'Scoop 未能装出 docker.exe，回退通过 winget 安装 Docker Desktop...'
-            [void](Invoke-NativeStream -FilePath $wingetBin -Arguments @(
-                'install', '--id', 'Docker.DockerDesktop', '-e',
-                '--accept-source-agreements', '--accept-package-agreements'
-            ))
-        }
     }
 
     Refresh-HostPath
@@ -517,8 +455,161 @@ function Ensure-Docker {
         return $true
     }
 
-    Write-AccErr 'Docker 自动安装未完成。请手动通过 Scoop（scoop install docker docker-compose rancher-desktop）或访问 https://www.docker.com/products/docker-desktop/ 安装后重试。'
+    Write-AccErr 'Docker CLI 自动安装未完成，请手动执行 scoop install docker docker-compose 后重试。'
     return $false
+}
+
+function Invoke-WslCapture {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WslBin,
+        [string[]]$Arguments = @()
+    )
+    $oldUtf8 = $env:WSL_UTF8
+    $env:WSL_UTF8 = '1'
+    try {
+        $res = Invoke-NativeCapture -FilePath $WslBin -Arguments $Arguments
+        $cleanLines = @($res.Lines | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ -ne '' })
+        return [pscustomobject]@{
+            ExitCode = $res.ExitCode
+            Output   = ($cleanLines -join "`n").Trim()
+            Lines    = $cleanLines
+        }
+    } finally {
+        if ($null -eq $oldUtf8) {
+            Remove-Item Env:WSL_UTF8 -ErrorAction SilentlyContinue
+        } else {
+            $env:WSL_UTF8 = $oldUtf8
+        }
+    }
+}
+
+function Get-WslLinuxDistro {
+    param([string]$WslBin)
+    $listRes = Invoke-WslCapture -WslBin $WslBin -Arguments @('--list', '--quiet')
+    if ($listRes.ExitCode -ne 0 -or $listRes.Lines.Count -eq 0) {
+        return $null
+    }
+    $validDistros = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $listRes.Lines) {
+        $lower = $name.ToLowerInvariant()
+        if ($lower.StartsWith('docker-desktop') -or $lower.StartsWith('rancher-desktop') -or $lower.StartsWith('podman-machine')) {
+            continue
+        }
+        $validDistros.Add($name)
+    }
+    if ($validDistros.Count -eq 0) { return $null }
+    foreach ($name in $validDistros) {
+        if ($name -match '^Ubuntu') {
+            return $name
+        }
+    }
+    return $validDistros[0]
+}
+
+function Ensure-WslLinuxDistro {
+    param([string]$WslBin)
+    $distro = Get-WslLinuxDistro -WslBin $WslBin
+    if ($distro) { return $distro }
+
+    Write-AccWarn '未检测到可用的 WSL2 Linux 发行版，正在自动安装无头 Ubuntu（不安装任何桌面端软件）...'
+    [void](Invoke-NativeStream -FilePath $WslBin -Arguments @('--install', '-d', 'Ubuntu', '--no-launch'))
+    $distro = Get-WslLinuxDistro -WslBin $WslBin
+    if ($distro) { return $distro }
+
+    Write-AccWarn 'WSL2 首次启用虚拟化组件通常需要重启一次 Windows。请重启电脑后再次运行 start.bat，脚本将自动继续完成部署。'
+    return $null
+}
+
+function Use-WslDockerContext {
+    param([string]$DockerBin)
+    $inspectRes = Invoke-NativeCapture -FilePath $DockerBin -Arguments @('context', 'inspect', $script:WslContextName)
+    if ($inspectRes.ExitCode -eq 0) {
+        [void](Invoke-NativeCapture -FilePath $DockerBin -Arguments @(
+            'context', 'update', $script:WslContextName,
+            '--docker', ("host=" + $script:WslDockerHost)
+        ))
+    } else {
+        [void](Invoke-NativeCapture -FilePath $DockerBin -Arguments @(
+            'context', 'create', $script:WslContextName,
+            '--description', 'AccOps headless WSL2 dockerd',
+            '--docker', ("host=" + $script:WslDockerHost)
+        ))
+    }
+    [void](Invoke-NativeCapture -FilePath $DockerBin -Arguments @('context', 'use', $script:WslContextName))
+}
+
+function Start-HeadlessWslDockerEngine {
+    param([string]$DockerBin)
+    $wslBin = Find-Executable -Name 'wsl.exe'
+    if (-not $wslBin) {
+        $sysWsl = Join-SafePath $env:SystemRoot 'System32\wsl.exe'
+        if ($sysWsl -and (Test-Path -LiteralPath $sysWsl -PathType Leaf)) {
+            $wslBin = $sysWsl
+        }
+    }
+    if (-not $wslBin) {
+        Write-AccErr '当前系统未检测到 wsl.exe，无法运行纯命令行 Linux 容器引擎。请在管理员终端执行 wsl --install 并重启电脑后重试。'
+        return $false
+    }
+
+    $distro = Ensure-WslLinuxDistro -WslBin $wslBin
+    if (-not $distro) { return $false }
+
+    Write-AccInfo ("使用无头 WSL2 发行版 [" + $distro + "] 运行原生 dockerd...")
+
+    # 1. 在 WSL 内检查并按需自动安装原生 dockerd（纯命令行）
+    $checkDaemon = Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', 'command -v dockerd')
+    if ($checkDaemon.ExitCode -ne 0) {
+        Write-AccWarn ("WSL [" + $distro + "] 内未安装 dockerd，正在通过纯命令行自动安装 Docker Engine...")
+        $installCmd = 'set -e; if ! command -v curl >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates; fi; (curl -fsSL https://get.docker.com | sh) || (curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun) || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io)'
+        $instCode = Invoke-NativeStream -FilePath $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', $installCmd)
+        if ($instCode -ne 0) {
+            Write-AccErr ("在 WSL [" + $distro + "] 内自动安装 dockerd 失败，请检查网络后重试。")
+            return $false
+        }
+    }
+
+    # 2. 在 WSL 内写入无空格路径的启动脚本，规避 Start-Process 引号转义问题并保持 WSL2 后台活跃
+    $setupScript = @'
+cat <<'EOF' > /usr/local/bin/accops-dockerd.sh
+#!/bin/sh
+set -e
+mkdir -p /var/log /var/run
+rm -f /var/run/docker.pid
+exec dockerd -H unix:///var/run/docker.sock -H __WSL_DOCKER_HOST__ >> /var/log/accops-dockerd.log 2>&1
+EOF
+chmod +x /usr/local/bin/accops-dockerd.sh
+'@
+    $setupScriptLf = $setupScript.Replace("`r`n", "`n").Replace('__WSL_DOCKER_HOST__', $script:WslDockerHost)
+    $setupRes = Invoke-WslCapture -WslBin $wslBin -Arguments @('-d', $distro, '-u', 'root', '--', 'sh', '-c', $setupScriptLf)
+    if ($setupRes.ExitCode -ne 0) {
+        Write-AccErr ("写入 WSL dockerd 启动脚本失败：" + $setupRes.Output)
+        return $false
+    }
+
+    # 3. 绑定宿主机 Docker Context 指向 127.0.0.1:2375
+    Use-WslDockerContext -DockerBin $DockerBin
+
+    # 4. 如果 127.0.0.1:2375 尚未就绪，则停掉旧的未开放本地端口的 dockerd 并后台无窗拉起
+    $preProbe = Invoke-NativeCapture -FilePath $DockerBin -Arguments @('-H', $script:WslDockerHost, 'info')
+    if ($preProbe.ExitCode -ne 0) {
+        [void](Invoke-WslCapture -WslBin $wslBin -Arguments @(
+            '-d', $distro, '-u', 'root', '--', 'sh', '-c',
+            'systemctl stop docker docker.socket 2>/dev/null || service docker stop 2>/dev/null || pkill -x dockerd 2>/dev/null || true'
+        ))
+        Write-AccInfo ("正在后台启动纯命令行 dockerd（监听 " + $script:WslDockerHost + "，无弹窗无桌面端）...")
+        try {
+            Start-Process -FilePath $wslBin -WindowStyle Hidden -ArgumentList @(
+                '-d', $distro, '-u', 'root', '--', '/usr/local/bin/accops-dockerd.sh'
+            )
+        } catch {
+            Write-AccWarn ("启动 WSL dockerd 失败：" + $_.Exception.Message)
+            return $false
+        }
+    }
+
+    return $true
 }
 
 function Ensure-DockerRunning {
@@ -532,29 +623,23 @@ function Ensure-DockerRunning {
         return $true
     }
 
+    # 若无头 WSL dockerd 已在 127.0.0.1:2375 运行，直接切换上下文即可
+    $wslProbe = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('-H', $script:WslDockerHost, 'info')
+    if ($wslProbe.ExitCode -eq 0) {
+        Use-WslDockerContext -DockerBin $dockerBin
+        Write-AccOk ("Docker Engine: 运行正常（已连接纯命令行 WSL2 dockerd: " + $script:WslDockerHost + "）")
+        return $true
+    }
+
     if ($CheckOnly -or -not $script:AutoInstall) {
         Write-AccErr 'Docker Engine: 未启动或无法连接'
         $script:MissingDeps.Add('docker-engine')
         return $false
     }
 
-    Write-AccWarn 'Docker Engine 未运行，正在尝试自动启动容器引擎...'
-    $desktopApp = Find-DockerDesktopApp
-    if (-not $desktopApp) {
-        Write-AccInfo '未发现已安装的桌面容器引擎，正在尝试自动补齐...'
-        [void](Install-DockerDesktopEngine)
-        $desktopApp = Find-DockerDesktopApp
-    }
-
-    if ($desktopApp) {
-        Write-AccInfo ("正在启动容器引擎：" + $desktopApp + '（首次打开若弹出许可协议，请点击 Accept）')
-        try {
-            Start-Process -FilePath $desktopApp
-        } catch {
-            Write-AccWarn ("启动容器引擎失败：" + $_.Exception.Message)
-        }
-    } else {
-        Write-AccWarn '未找到 Docker Desktop 或 Rancher Desktop 可执行文件。'
+    Write-AccWarn 'Docker Engine 未运行，正在通过无头 WSL2 自动启动纯命令行 dockerd...'
+    if (-not (Start-HeadlessWslDockerEngine -DockerBin $dockerBin)) {
+        return $false
     }
 
     $waited = 0
@@ -562,7 +647,7 @@ function Ensure-DockerRunning {
     while ($waited -lt $script:DockerWaitSeconds) {
         $probe = Invoke-NativeCapture -FilePath $dockerBin -Arguments @('info')
         if ($probe.ExitCode -eq 0) {
-            Write-AccOk 'Docker Engine: 已启动并就绪'
+            Write-AccOk ("Docker Engine: 纯命令行 WSL2 dockerd 已启动并就绪（" + $script:WslDockerHost + "）")
             return $true
         }
         if ($waited -eq 0 -or ($waited % 15) -eq 0) {
@@ -573,7 +658,7 @@ function Ensure-DockerRunning {
     }
 
     Write-AccErr ("等待 " + $script:DockerWaitSeconds + " 秒后仍无法连接 Docker Engine。")
-    Write-AccErr '请确认 Docker Desktop / Rancher Desktop 已完成启动（如首次启用 WSL2 可能需要先执行 wsl --install 并重启电脑），再重新运行 start.bat。'
+    Write-AccErr '请检查 WSL2 内的 /var/log/accops-dockerd.log（可执行 wsl -u root -- tail -n 50 /var/log/accops-dockerd.log）后重新运行 start.bat。'
     return $false
 }
 
