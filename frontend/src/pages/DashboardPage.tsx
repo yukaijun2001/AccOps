@@ -33,7 +33,10 @@ import {
   RecentAccountsPanel,
   RuntimeJobsPanel,
 } from '@/features/dashboard/DashboardPanels';
-import { formatClockTime } from '@/features/dashboard/dashboardUtils';
+import {
+  DEFAULT_DASHBOARD_AUTO_REFRESH,
+  formatClockTime,
+} from '@/features/dashboard/dashboardUtils';
 import { OnboardingBannerCard } from '@/features/onboarding/OnboardingBannerCard';
 import '@/features/dashboard/dashboard.css';
 
@@ -50,11 +53,10 @@ const DashboardPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null);
-  const [autoRefresh, setAutoRefresh] = useState(false);
+  const [autoRefresh, setAutoRefresh] = useState(DEFAULT_DASHBOARD_AUTO_REFRESH);
   const [remoteDesktopTarget, setRemoteDesktopTarget] = useState<RemoteDesktopTarget | null>(null);
   const [remoteDesktopOpen, setRemoteDesktopOpen] = useState(false);
 
-  const userToggledAutoRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -74,14 +76,6 @@ const DashboardPage: React.FC = () => {
       if (!mountedRef.current) return;
       setStats(data);
       setLastRefreshedAt(new Date());
-
-      // 存在运行中任务/浏览器且用户未手动关闭时，自动启用轮询
-      const hasActiveRuntime =
-        (data.runtime_summary?.running_jobs ?? 0) > 0 ||
-        (data.runtime_summary?.running_browsers ?? 0) > 0;
-      if (hasActiveRuntime && !userToggledAutoRef.current) {
-        setAutoRefresh(true);
-      }
     } catch {
       if (!silent && mountedRef.current) {
         message.error('加载统计数据失败');
@@ -116,7 +110,6 @@ const DashboardPage: React.FC = () => {
   });
 
   const handleToggleAutoRefresh = (checked: boolean) => {
-    userToggledAutoRef.current = true;
     setAutoRefresh(checked);
   };
 

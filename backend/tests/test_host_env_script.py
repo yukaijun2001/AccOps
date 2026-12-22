@@ -1,0 +1,510 @@
+"""macOS (start.sh/stop.sh) 与 Windows (start.bat/stop.bat) 启动及环境自检脚本测试。"""
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+START_SH = REPO_ROOT / "start.sh"
+STOP_SH = REPO_ROOT / "stop.sh"
+ENSURE_ENV_SCRIPT = REPO_ROOT / "scripts" / "ensure-env.sh"
+
+START_BAT = REPO_ROOT / "start.bat"
+STOP_BAT = REPO_ROOT / "stop.bat"
+ENSURE_ENV_PS1 = REPO_ROOT / "scripts" / "ensure-env.ps1"
+START_WIN_PS1 = REPO_ROOT / "scripts" / "start-windows.ps1"
+STOP_WIN_PS1 = REPO_ROOT / "scripts" / "stop-windows.ps1"
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _prepare_stub_bin(tmp_path: Path, *, uname_s: str = "Darwin", uname_m: str = "arm64") -> tuple[Path, Path]:
+    """创建一个隔离外部 git/docker/brew 的 stub PATH 目录。"""
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+
+    # 链接基础 POSIX 工具，避免依赖真实宿主机 /usr/bin/git 或 /usr/local/bin/docker
+    for tool in (
+        "awk",
+        "basename",
+        "bash",
+        "cat",
+        "chmod",
+        "cp",
+        "df",
+        "dirname",
+        "env",
+        "grep",
+        "head",
+        "ln",
+        "mkdir",
+        "mktemp",
+        "mv",
+        "rm",
+        "sed",
+        "sh",
+        "sleep",
+        "touch",
+        "tr",
+    ):
+        for prefix in ("/usr/bin", "/bin"):
+            src = Path(prefix) / tool
+            if src.exists():
+                (stub_bin / tool).symlink_to(src)
+                break
+
+    _write_exec(
+        stub_bin / "uname",
+        f"""#!/usr/bin/env bash
+case "${{1:-}}" in
+  -s) echo "{uname_s}" ;;
+  -m) echo "{uname_m}" ;;
+  *) echo "{uname_s}" ;;
+esac
+""",
+    )
+    _write_exec(
+        stub_bin / "id",
+        """#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then echo "501"; else echo "uid=501(macuser)"; fi
+""",
+    )
+    _write_exec(
+        stub_bin / "curl",
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "curl 8.7.1 (stub)"
+  exit 0
+fi
+echo "curl $*" >> "{state_dir}/calls.log"
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+if [[ -n "$out" ]]; then
+  printf '#!/usr/bin/env bash\\necho "v2.32.4"\\n' > "$out"
+fi
+""",
+    )
+    return stub_bin, state_dir
+
+
+def _run_ensure_env(
+    tmp_path: Path,
+    stub_bin: Path,
+    args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(exist_ok=True)
+    env = {
+        "PATH": str(stub_bin),
+        "HOME": str(fake_home),
+        "USER": "macuser",
+        "ACCOPS_DOCKER_WAIT_SECONDS": "6",
+    }
+    if extra_env:
+        env.update(extra_env)
+    # 覆盖 refresh_host_path 以避免把真实宿主机的 /usr/local/bin 拼回 PATH 干扰隔离测试
+    cmd = [
+        "/bin/bash",
+        "-c",
+        'source "$1"; refresh_host_path() { :; }; ensure_host_env "${@:2}"',
+        "--",
+        str(ENSURE_ENV_SCRIPT),
+        *(args or []),
+    ]
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+
+
+def _check_ps1_delimiters_balanced(text: str) -> None:
+    """词法级检查 PowerShell 脚本中的 () / {} / [] 括号配对平衡（忽略注释与字符串）。"""
+    stack: list[tuple[str, int]] = []
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    closing = {")": "(", "}": "{", "]": "["}
+    i = 0
+    n = len(text)
+    line = 1
+    in_single = False
+    in_double = False
+    in_line_comment = False
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if ch == "\n":
+            line += 1
+            in_line_comment = False
+            i += 1
+            continue
+
+        if in_line_comment:
+            i += 1
+            continue
+
+        if in_single:
+            if ch == "'":
+                if nxt == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "`" and nxt:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "#":
+            in_line_comment = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+
+        if ch in pairs:
+            stack.append((ch, line))
+        elif ch in closing:
+            assert stack, f"第 {line} 行出现多余闭合符号 {ch!r}"
+            top_ch, top_line = stack.pop()
+            assert top_ch == closing[ch], (
+                f"第 {line} 行闭合符号 {ch!r} 与第 {top_line} 行 {top_ch!r} 不匹配"
+            )
+        i += 1
+
+    assert not in_single, "存在未闭合的单引号字符串"
+    assert not in_double, "存在未闭合的双引号字符串"
+    assert not stack, f"存在未闭合的括号：{stack}"
+
+
+@pytest.mark.parametrize("script_path", [START_SH, STOP_SH, ENSURE_ENV_SCRIPT])
+def test_macos_bash_scripts_syntax_and_lf(script_path: Path) -> None:
+    raw = script_path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), f"{script_path.name} 不应带 UTF-8 BOM"
+    assert b"\r\n" not in raw, f"{script_path.name} 应使用 LF 行尾"
+    res = subprocess.run(["/bin/bash", "-n", str(script_path)], capture_output=True, text=True, timeout=10)
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize(
+    ("actual", "required", "expected"),
+    [
+        ("2.20.0", "2.20.0", True),
+        ("v2.32.4-desktop.1", "2.20.0", True),
+        ("2.29", "2.20.0", True),
+        ("3.0.0", "2.20.0", True),
+        ("2.19.9", "2.20.0", False),
+        ("1.29.2", "2.20.0", False),
+        ("invalid", "2.20.0", False),
+    ],
+)
+def test_version_gte(actual: str, required: str, expected: bool) -> None:
+    res = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            'source "$1"; version_gte "$2" "$3"',
+            "--",
+            str(ENSURE_ENV_SCRIPT),
+            actual,
+            required,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert (res.returncode == 0) is expected
+
+
+@pytest.mark.parametrize("non_macos_os", ["Linux", "MINGW64_NT-10.0"])
+def test_macos_scripts_reject_non_macos_platforms(tmp_path: Path, non_macos_os: str) -> None:
+    stub_bin, _ = _prepare_stub_bin(tmp_path, uname_s=non_macos_os, uname_m="x86_64")
+    env = {"PATH": str(stub_bin), "HOME": str(tmp_path)}
+
+    res_env = _run_ensure_env(tmp_path, stub_bin)
+    assert res_env.returncode != 0
+    assert "仅适用于 macOS" in (res_env.stdout + res_env.stderr)
+    assert "start.bat" in (res_env.stdout + res_env.stderr)
+
+    res_start = subprocess.run(
+        ["/bin/bash", str(START_SH), "--check-only"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_start.returncode != 0
+    assert "仅适用于 macOS" in res_start.stderr
+    assert "start.bat" in res_start.stderr
+
+    res_stop = subprocess.run(
+        ["/bin/bash", str(STOP_SH)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_stop.returncode != 0
+    assert "仅适用于 macOS" in res_stop.stderr
+    assert "stop.bat" in res_stop.stderr
+
+
+def test_macos_check_only_reports_missing_deps_without_installing(tmp_path: Path) -> None:
+    stub_bin, state_dir = _prepare_stub_bin(tmp_path, uname_s="Darwin", uname_m="arm64")
+    # 只给 curl，不给 git 和 docker
+    res = _run_ensure_env(tmp_path, stub_bin, args=["--check-only"])
+    assert res.returncode != 0
+    combined = res.stdout + res.stderr
+    assert "git" in combined
+    assert "docker" in combined
+    assert not (state_dir / "calls.log").exists()
+
+
+def test_macos_installs_homebrew_first_then_installs_git_and_docker(tmp_path: Path) -> None:
+    stub_bin, state_dir = _prepare_stub_bin(tmp_path, uname_s="Darwin", uname_m="arm64")
+
+    # 模拟 curl 下载 Homebrew 官方安装脚本，执行后会把 brew 装入 stub_bin
+    _write_exec(
+        stub_bin / "curl",
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "curl 8.7.1 (stub)"
+  exit 0
+fi
+echo "curl $*" >> "{state_dir}/calls.log"
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+if [[ -n "$out" ]]; then
+  cat > "$out" <<'BREWEF'
+#!/usr/bin/env bash
+cat > "{stub_bin}/brew" <<'BREWBIN'
+#!/usr/bin/env bash
+echo "brew $*" >> "{state_dir}/calls.log"
+if [[ "$1" == "--version" ]]; then
+  echo "Homebrew 4.4.0"
+  exit 0
+fi
+if [[ "$1" == "install" && "$2" == "git" ]]; then
+  cat > "{stub_bin}/git" <<'GITBIN'
+#!/usr/bin/env bash
+echo "git version 2.47.0"
+GITBIN
+  chmod +x "{stub_bin}/git"
+  exit 0
+fi
+if [[ "$1" == "install" && "$2" == "--cask" && "$3" == "docker" ]]; then
+  cat > "{stub_bin}/docker" <<'DOCKERBIN'
+#!/usr/bin/env bash
+case "${{1:-}}" in
+  --version) echo "Docker version 27.4.0" ;;
+  info) echo "Server Version: 27.4.0" ;;
+  compose) echo "2.32.4" ;;
+esac
+DOCKERBIN
+  chmod +x "{stub_bin}/docker"
+  exit 0
+fi
+exit 0
+BREWBIN
+chmod +x "{stub_bin}/brew"
+BREWEF
+fi
+""",
+    )
+
+    res = _run_ensure_env(tmp_path, stub_bin)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    calls = (state_dir / "calls.log").read_text(encoding="utf-8")
+    assert "Homebrew/install/HEAD/install.sh" in calls
+    assert "brew install git" in calls
+    assert "brew install --cask docker" in calls
+    assert "宿主机依赖自检全部通过" in res.stdout
+
+
+def test_macos_upgrades_old_compose_and_starts_colima_daemon(
+    tmp_path: Path,
+) -> None:
+    stub_bin, state_dir = _prepare_stub_bin(tmp_path, uname_s="Darwin", uname_m="arm64")
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(exist_ok=True)
+
+    _write_exec(
+        stub_bin / "git",
+        """#!/usr/bin/env bash
+echo "git version 2.47.0"
+""",
+    )
+    _write_exec(
+        stub_bin / "brew",
+        f"""#!/usr/bin/env bash
+echo "brew $*" >> "{state_dir}/calls.log"
+if [[ "$1" == "--version" ]]; then
+  echo "Homebrew 4.4.0"
+  exit 0
+fi
+if [[ "$1" == "--prefix" ]]; then
+  echo "{tmp_path}/homebrew"
+  exit 0
+fi
+# 模拟 brew 升级 docker-compose 失败以验证 GitHub 二进制回退路径
+exit 1
+""",
+    )
+    _write_exec(
+        stub_bin / "colima",
+        f"""#!/usr/bin/env bash
+echo "colima $*" >> "{state_dir}/calls.log"
+touch "{state_dir}/docker_started"
+exit 0
+""",
+    )
+    _write_exec(
+        stub_bin / "docker",
+        f"""#!/usr/bin/env bash
+case "${{1:-}}" in
+  --version)
+    echo "Docker version 27.3.1, build stub"
+    exit 0
+    ;;
+  context)
+    echo "colima"
+    exit 0
+    ;;
+  info)
+    if [[ -f "{state_dir}/docker_started" ]]; then
+      echo "Server Version: 27.3.1"
+      exit 0
+    fi
+    echo "Cannot connect to the Docker daemon" >&2
+    exit 1
+    ;;
+  compose)
+    if [[ -x "{fake_home}/.docker/cli-plugins/docker-compose" ]]; then
+      "{fake_home}/.docker/cli-plugins/docker-compose"
+      exit 0
+    fi
+    echo "2.15.0"
+    exit 0
+    ;;
+esac
+""",
+    )
+
+    res = _run_ensure_env(tmp_path, stub_bin)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    calls = (state_dir / "calls.log").read_text(encoding="utf-8")
+    assert "colima start" in calls
+    assert "docker-compose-darwin-aarch64" in calls
+    assert (fake_home / ".docker" / "cli-plugins" / "docker-compose").is_file()
+    assert "宿主机依赖自检全部通过" in res.stdout
+
+
+def test_real_host_check_only_succeeds() -> None:
+    """在当前 macOS 开发机上执行只读 ./start.sh --check-only 应直接通过。"""
+    res = subprocess.run(
+        ["/bin/bash", str(START_SH), "--check-only"],
+        cwd=str(REPO_ROOT),
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert "宿主机依赖自检全部通过" in res.stdout
+
+
+@pytest.mark.parametrize(
+    ("bat_path", "expected_target"),
+    [
+        (START_BAT, r"scripts\start-windows.ps1"),
+        (STOP_BAT, r"scripts\stop-windows.ps1"),
+    ],
+)
+def test_windows_bat_scripts_encoding_and_structure(bat_path: Path, expected_target: str) -> None:
+    raw = bat_path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), f"{bat_path.name} 不能带 UTF-8 BOM，否则 cmd.exe 首行会报错"
+    assert b"\r\n" in raw, f"{bat_path.name} 必须使用 CRLF 行尾"
+    assert b"\n" not in raw.replace(b"\r\n", b""), f"{bat_path.name} 不应混有裸 LF 行尾"
+
+    text = raw.decode("utf-8")
+    assert "@echo off" in text
+    assert "chcp 65001 >nul" in text
+    assert expected_target in text
+    assert "-NoProfile -ExecutionPolicy Bypass -File" in text
+    assert "pause" in text
+
+
+@pytest.mark.parametrize("ps1_path", [ENSURE_ENV_PS1, START_WIN_PS1, STOP_WIN_PS1])
+def test_windows_ps1_scripts_encoding_and_syntax_balance(ps1_path: Path) -> None:
+    raw = ps1_path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), f"{ps1_path.name} 必须带 UTF-8 BOM 以兼容 Windows PowerShell 5.1 中文解析"
+    assert b"\r\n" in raw, f"{ps1_path.name} 必须使用 CRLF 行尾"
+    assert b"\n" not in raw.replace(b"\r\n", b""), f"{ps1_path.name} 不应混有裸 LF 行尾"
+
+    text = raw.decode("utf-8-sig")
+    _check_ps1_delimiters_balanced(text)
+    # 确保不使用 PowerShell 7 专有链式操作符（保证 Windows 内置 5.1 可执行）
+    assert " ?? " not in text
+    assert " && " not in text
+    assert " || " not in text
+
+
+def test_windows_scripts_cover_scoop_env_check_start_and_full_cleanup() -> None:
+    ensure_text = ENSURE_ENV_PS1.read_text(encoding="utf-8-sig")
+    assert "Tls12" in ensure_text
+    assert "https://get.scoop.sh" in ensure_text
+    assert "-RunAsAdmin" in ensure_text
+    assert "'install', 'curl'" in ensure_text
+    assert "'install', 'git'" in ensure_text
+    assert "'install', 'docker', 'docker-compose'" in ensure_text
+    assert "'install', 'rancher-desktop'" in ensure_text
+    assert "docker-compose-windows-" in ensure_text
+    assert "--check-only" in ensure_text
+
+    start_text = START_WIN_PS1.read_text(encoding="utf-8-sig")
+    assert "Ensure-HostEnv -CheckOnly" in start_text
+    assert "from config import ACTIVE; print(ACTIVE.frontend_port)" in start_text
+    assert "17893" in start_text
+    assert "--force-recreate" in start_text
+    assert "/app/.accops/recovery-code" in start_text
+
+    stop_text = STOP_WIN_PS1.read_text(encoding="utf-8-sig")
+    assert "down', '--volumes', '--rmi', 'all', '--remove-orphans" in stop_text
+    assert "label=com.accops.project=accops" in stop_text
+    assert "'postgres-data', 'app-config', 'db-secret', 'browser-profiles', 'automation-logs'" in stop_text
+    assert "backend\\.browser_profiles" in stop_text

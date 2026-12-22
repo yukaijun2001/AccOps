@@ -10,9 +10,14 @@
 
 ## 1. Docker 部署与验证
 
-在仓库根目录执行 `./start.sh`。首次启动自动创建 PostgreSQL 数据库并建表，打开终端显示的页面设置主密码。前端和后端镜像在容器内构建，宿主机不需要 Python、Node.js 或 PostgreSQL。
+- **macOS**：在仓库根目录执行 `./start.sh`（仅适用于 macOS）。脚本会先执行 `scripts/ensure-env.sh` 自检依赖并优先通过 Homebrew 自动补齐缺失项（无 `brew` 时先自动安装 `brew`）。
+- **Windows**：在仓库根目录运行 `start.bat`（支持双击，内部调用 `scripts/start-windows.ps1` 与 `scripts/ensure-env.ps1`）。脚本会先自检依赖并优先通过 Scoop 自动补齐缺失项（无 `scoop` 时先自动安装 `scoop`）。
+
+首次启动自动创建 PostgreSQL 数据库并建表，打开终端显示的页面设置主密码。前端和后端镜像在容器内构建，宿主机不需要 Python、Node.js 或 PostgreSQL。
 
 ```bash
+# macOS
+./start.sh --check-only
 docker compose config --quiet
 docker compose ps
 docker compose logs --tail=100 backend frontend postgres
@@ -20,7 +25,14 @@ docker compose logs --tail=100 backend frontend postgres
 ./stop.sh    # 停止并彻底删除本机本项目容器、镜像与数据库所有数据
 ```
 
-Nginx 代理同源 API / WebSocket 到 `backend:17893`，PostgreSQL 仅在内网提供服务。宿主机前端端口由 `./start.sh` 在创建容器前读取配置卷确定；只执行 `docker compose restart` 不会更新端口映射。容器内后端端口和数据库地址为只读配置。
+```bat
+rem Windows
+start.bat --check-only
+start.bat    # 无损重建并应用配置
+stop.bat     # 停止并彻底删除本机本项目容器、镜像与数据库所有数据
+```
+
+Nginx 代理同源 API / WebSocket 到 `backend:17893`，PostgreSQL 仅在内网提供服务。宿主机前端端口由 `./start.sh` / `start.bat` 在创建容器前读取配置卷确定；只执行 `docker compose restart` 不会更新端口映射。容器内后端端口和数据库地址为只读配置。
 
 前后端单元测试和静态检查可在开发工具链中单独执行，不需要启动本地服务：
 

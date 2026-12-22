@@ -1,8 +1,23 @@
 #!/usr/bin/env bash
+# macOS 专属停止与彻底清理脚本（Windows 电脑请使用 stop.bat）
 # 停止 AccOps 并彻底删除本机的本项目容器、网络、镜像、PostgreSQL 数据库卷及本地运行数据。
 # 注意：不会触碰宿主机上其他 Docker 项目的容器、镜像或数据卷。
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
+
+if [[ "$(uname -s 2>/dev/null || echo unknown)" != "Darwin" ]]; then
+  echo '错误：stop.sh 仅适用于 macOS。Windows 电脑请使用项目根目录下的 stop.bat。' >&2
+  exit 1
+fi
+
+for _dir in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin \
+  /Applications/Docker.app/Contents/Resources/bin \
+  /Applications/OrbStack.app/Contents/MacOS/xbin \
+  "${HOME}/.rd/bin"; do
+  [[ -d "$_dir" ]] || continue
+  case ":${PATH}:" in *":${_dir}:"*) ;; *) PATH="${PATH}:${_dir}" ;; esac
+done
+export PATH
 
 if ! docker compose version >/dev/null 2>&1; then
   echo '请安装 Docker 和 Docker Compose 插件。' >&2

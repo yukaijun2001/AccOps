@@ -412,9 +412,18 @@ cookies 过期时的自动恢复机制 (4 级回退):
 ### 启动项目
 
 ```bash
-./start.sh                 # Docker Compose 构建并启动/无损重启三个服务（应用已保存设置）
+# macOS（start.sh / stop.sh 仅用于 macOS，缺失依赖优先通过 brew 自动补齐）
+./start.sh                 # 自动自检补齐 macOS 依赖 + Docker Compose 构建并启动/无损重启服务
+./start.sh --check-only    # 仅检测 macOS 宿主机依赖是否就绪
 ./stop.sh                  # 彻底删除本机本项目容器、镜像、网络、数据库卷及本地运行数据
 docker compose logs -f --tail=100
+```
+
+```bat
+rem Windows（缺失依赖优先通过 scoop 自动补齐，支持双击运行）
+start.bat                  # 自动自检补齐 Windows 依赖 + Docker Compose 构建并启动/无损重启服务
+start.bat --check-only     # 仅检测 Windows 宿主机依赖是否就绪
+stop.bat                   # 彻底删除本机本项目容器、镜像、网络、数据库卷及本地运行数据
 ```
 
 - 只使用仓库根目录的 Docker Compose 脚本启停，不要在宿主机拉起 uvicorn、Vite 或 PostgreSQL。

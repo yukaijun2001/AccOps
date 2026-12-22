@@ -90,11 +90,22 @@
 
 ### Docker Compose 一键启停
 
-只需 Bash、已启动的 Docker Engine 和支持 `up --wait` 的 Docker Compose v2.20+。宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。在仓库根目录执行：
+宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。启动脚本会自动检测当前设备的 **curl、Git、Docker、Docker Compose v2 (≥ 2.20) 与 Docker 服务运行状态**，缺少什么就自动下载并补齐，随后构建镜像并启动服务：
+
+**macOS**（仅适用于 macOS，优先使用 Homebrew，无则自动安装 `brew`）：
 
 ```bash
-./start.sh                # 构建镜像，启动或无损重启服务（应用页面保存的配置）
+./start.sh                # 自动检测并补齐 macOS 依赖 → 构建镜像 → 启动或无损重启服务
+./start.sh --check-only   # 仅检测当前设备依赖是否齐全（不自动下载、不启动容器）
 ./stop.sh                 # 停止并彻底删除本机的本项目容器、镜像、网络、数据库及本地运行数据
+```
+
+**Windows**（原生批处理 + PowerShell，双击即可运行，优先使用 Scoop，无则自动安装 `scoop`）：
+
+```bat
+start.bat                 # 自动检测并补齐 Windows 依赖 → 构建镜像 → 启动或无损重启服务
+start.bat --check-only    # 仅检测当前设备依赖是否齐全（不自动下载、不启动容器）
+stop.bat                  # 停止并彻底删除本机的本项目容器、镜像、网络、数据库及本地运行数据
 ```
 
 打开 [http://127.0.0.1:17894](http://127.0.0.1:17894)（改过端口时以启动输出为准）。首次启动会自动创建数据库、生成随机密码、建表并配置 JWT 密钥。**首次访问只需要设置主密码**，后续使用主密码登录。
@@ -156,17 +167,17 @@ docker compose logs -f --tail=100 backend frontend postgres
 
 | 配置项 | 生效方式 |
 |---|---|
-| 前端宿主机端口、CORS 来源 | 保存后直接执行 `./start.sh`，脚本会从配置卷读取端口并无损重建前后端容器，API 和 WebSocket 自动跟随。 |
+| 前端宿主机端口、CORS 来源 | 保存后直接执行 `./start.sh`（macOS）或 `start.bat`（Windows），脚本会从配置卷读取端口并无损重建前后端容器，API 和 WebSocket 自动跟随。 |
 | JWT 签名密钥 | 默认随机生成；可手动设置至少 32 个字符，重启后需重新登录。 |
 | 登录有效期 | 默认 480 分钟；保存后对新签发的令牌生效。 |
 | OAuth Client ID、Client Secret | 按需填写，重启后生效。 |
 
-端口被占用时可以用 `FRONTEND_PORT=18001 ./start.sh` 临时改端口，登录后在页面修正持久配置。该变量只覆盖本次启动，不会写回配置卷。
+端口被占用时可临时覆盖端口（macOS：`FRONTEND_PORT=18001 ./start.sh`；Windows CMD：`set FRONTEND_PORT=18001 && start.bat`），登录后在页面修正持久配置。该变量只覆盖本次启动，不会写回配置卷。
 
 ### 数据与恢复
 
-- **彻底清理**：`./stop.sh` 会删除本机的本项目容器、镜像、网络、PostgreSQL 数据库卷（`postgres-data`、`db-secret`、`app-config`、`browser-profiles`、`automation-logs`）以及宿主机本地运行目录，本机不保留任何与本项目相关的数据（不影响宿主机上其他 Docker 项目）。
-- **保留数据重启**：如果只是想应用新配置或新代码而不清空数据，请直接运行 `./start.sh`（或仅停止容器 `docker compose stop`）。
+- **彻底清理**：`./stop.sh`（macOS）或 `stop.bat`（Windows）会删除本机的本项目容器、镜像、网络、PostgreSQL 数据库卷（`postgres-data`、`db-secret`、`app-config`、`browser-profiles`、`automation-logs`）以及宿主机本地运行目录，本机不保留任何与本项目相关的数据（不影响宿主机上其他 Docker 项目）。
+- **保留数据重启**：如果只是想应用新配置或新代码而不清空数据，请直接运行 `./start.sh`（macOS）或 `start.bat`（Windows）（或仅停止容器 `docker compose stop`）。
 - 宿主机的 `backend/.env` 和 `.accops/` 不会挂入容器。旧部署的数据不会自动迁移。已有数据库需另行备份和迁移；不要把空容器库当作旧库。
 - 如果后端已启动但数据库初始化失败，先检查 `docker compose logs backend postgres`。排除故障后在前端「修复数据库连接」输入本次启动脚本显示的恢复码重试。不要单独删除数据库密码卷。
 
@@ -240,7 +251,12 @@ docker compose logs -f --tail=100 backend frontend postgres
 ## Project Structure
 
 ```
-start.sh / stop.sh              # Docker Compose 启动、停止
+start.sh / stop.sh              # macOS 专属 Docker Compose 启动与彻底清理脚本
+start.bat / stop.bat            # Windows 专属 Docker Compose 启动与彻底清理脚本（支持双击）
+scripts/ensure-env.sh           # macOS 环境自检与依赖自动补齐（优先 brew，无则自动装 brew）
+scripts/ensure-env.ps1          # Windows 环境自检与依赖自动补齐（优先 scoop，无则自动装 scoop）
+scripts/start-windows.ps1       # Windows 启动执行脚本（由 start.bat 调用）
+scripts/stop-windows.ps1        # Windows 停止清理脚本（由 stop.bat 调用）
 docker-compose.yml              # 容器、网络、健康检查和持久卷
 docker/                         # 三个 Dockerfile、容器入口和 Nginx 配置
 backend/

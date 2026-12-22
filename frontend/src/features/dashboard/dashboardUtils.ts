@@ -2,6 +2,9 @@
 
 import { getAccountRegionMeta } from '@/features/region/regionUtils';
 
+/** 部署后仪表盘默认开启自动刷新 */
+export const DEFAULT_DASHBOARD_AUTO_REFRESH = true;
+
 const TIMEZONE_SUFFIX_RE = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
 const BARE_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
 

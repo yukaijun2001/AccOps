@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  DEFAULT_DASHBOARD_AUTO_REFRESH,
   buildAccountSearchRoute,
   formatClockTime,
   formatDashboardTime,
@@ -15,6 +16,10 @@ import {
 } from './dashboardUtils';
 
 describe('dashboardUtils - time parsing & formatting', () => {
+  it('enables dashboard auto-refresh by default', () => {
+    expect(DEFAULT_DASHBOARD_AUTO_REFRESH).toBe(true);
+  });
+
   it('parses ISO strings with +00:00 or Z offset without Invalid Date', () => {
     const fromOffset = formatDashboardTime('2026-12-22T03:15:00+00:00');
     const fromZulu = formatDashboardTime('2026-12-22T03:15:00Z');

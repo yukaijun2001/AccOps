@@ -1,18 +1,28 @@
 #!/usr/bin/env bash
+# macOS 专属启动脚本（Windows 电脑请使用 start.bat）
 # 只在 Docker 中构建和运行 AccOps，不要求宿主机安装 Python 或 Node。
+# 启动前会自动执行 macOS 宿主机环境自检（brew / curl / git / docker / docker compose v2），缺失项优先通过 brew 自动下载补齐。
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 
-compose() { docker compose -f docker-compose.yml "$@"; }
+if [[ "$(uname -s 2>/dev/null || echo unknown)" != "Darwin" ]]; then
+  echo '错误：start.sh 仅适用于 macOS。Windows 电脑请使用项目根目录下的 start.bat。' >&2
+  exit 1
+fi
 
-if ! docker compose version >/dev/null 2>&1; then
-  echo '请安装 Docker 和支持 up --wait 的 Docker Compose 插件。' >&2
-  exit 1
+# shellcheck source=scripts/ensure-env.sh
+source ./scripts/ensure-env.sh
+
+if [[ "${1:-}" == "--check-only" ]]; then
+  ensure_host_env --check-only
+  exit $?
 fi
-if ! docker info >/dev/null 2>&1; then
-  echo '无法访问 Docker Engine，请先启动 Docker 或检查当前 Docker 上下文。' >&2
-  exit 1
+
+if [[ "${ACCOPS_SKIP_ENV_CHECK:-0}" != "1" ]]; then
+  ensure_host_env
 fi
+
+compose() { "${DOCKER_CMD[@]}" compose -f docker-compose.yml "$@"; }
 
 compose build
 # 宿主端口在创建容器时确定。先从后端配置卷读取页面保存的值；临时覆盖不会写回。
