@@ -1,20 +1,46 @@
 """账号路由 - 账号 CRUD、标签查询、TOTP、批量导入"""
 import asyncio
+import re
 import time
+from datetime import UTC, datetime
 from typing import Literal
 
 import pyotp
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from core.parsing import parse_int_list
 from deps import get_account_service, verify_token
 from models.schemas import AccountCreate, AccountImportRequest, AccountUpdate
-from services.account import AccountService
+from services.account import (
+    IMPORT_CHUNK_SIZE,
+    AccountService,
+    format_account_export_line,
+)
 from services.account_import_parser import parse_account_import_line
 from services.region import batch_probe_regions, batch_set_manual_region, probe_account_region
 
 router = APIRouter(prefix="/accounts", tags=["账号"], dependencies=[Depends(verify_token)])
+
+_FILENAME_UNSAFE_RE = re.compile(r'[\\/:*?"<>|\r\n]+')
+MAX_IMPORT_LINES = 5000
+MAX_IMPORT_DETAILS = 200
+EXPORT_STREAM_BATCH_LINES = 200
+
+
+def _build_export_filename(
+    total: int,
+    *,
+    has_subset: bool,
+    single_email: str | None = None,
+) -> str:
+    ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    if has_subset and total == 1:
+        safe_email = _FILENAME_UNSAFE_RE.sub("_", single_email or "account")[:60]
+        return f"account-{safe_email}-{ts}.txt"
+    prefix = "accounts" if has_subset else "accounts-all"
+    return f"{prefix}-{total}-{ts}.txt"
 
 
 @router.get("")
@@ -72,6 +98,98 @@ def list_available_accounts(
     return {"accounts": accounts}
 
 
+@router.get("/export")
+def export_accounts(
+    format: Literal["txt", "json"] = "txt",
+    account_ids: str = "",
+    search: str = "",
+    owner_only: bool = False,
+    sort_by: str = "created_at",
+    sort_order: str = "desc",
+    tag_ids: str = "",
+    region: str = "",
+    family_role: str = "",
+    family_group_id: int | None = None,
+    svc: AccountService = Depends(get_account_service),
+):
+    """导出全量或指定范围账号（实时读取数据库最新密码，一行一个：邮箱----密码----2FA密钥）。"""
+    parsed_account_ids = parse_int_list(account_ids)
+    parsed_tag_ids = parse_int_list(tag_ids)
+
+    if format == "json":
+        rows = svc.list_for_export(
+            account_ids=parsed_account_ids or None,
+            search=search,
+            owner_only=owner_only,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            tag_ids=parsed_tag_ids or None,
+            region=region,
+            family_role=family_role,
+            family_group_id=family_group_id,
+        )
+        return JSONResponse(
+            content={"accounts": rows, "total": len(rows)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    total, first_email, row_iter = svc.count_and_iter_for_export(
+        account_ids=parsed_account_ids or None,
+        search=search,
+        owner_only=owner_only,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        tag_ids=parsed_tag_ids or None,
+        region=region,
+        family_role=family_role,
+        family_group_id=family_group_id,
+    )
+    has_subset = bool(
+        parsed_account_ids
+        or search
+        or owner_only
+        or parsed_tag_ids
+        or (region and region != "all")
+        or family_role
+        or family_group_id is not None
+    )
+    filename = _build_export_filename(
+        total,
+        has_subset=has_subset,
+        single_email=first_email,
+    )
+
+    def _stream_txt():
+        buf: list[str] = []
+        emitted_any = False
+        for row in row_iter:
+            buf.append(
+                format_account_export_line(
+                    row["email"],
+                    row["password"],
+                    row["totp_secret"],
+                )
+            )
+            if len(buf) >= EXPORT_STREAM_BATCH_LINES:
+                chunk = "\n".join(buf)
+                yield chunk if not emitted_any else "\n" + chunk
+                emitted_any = True
+                buf.clear()
+        if buf:
+            chunk = "\n".join(buf)
+            yield chunk if not emitted_any else "\n" + chunk
+
+    return StreamingResponse(
+        _stream_txt(),
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Count": str(total),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @router.get("/{account_id}")
 def get_account(account_id: int, svc: AccountService = Depends(get_account_service)):
     """获取单个账号"""
@@ -124,8 +242,18 @@ def import_accounts(
     lines = [line.strip() for line in data.text.strip().splitlines() if line.strip()]
     if not lines:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="导入内容为空")
+    if len(lines) > MAX_IMPORT_LINES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"单次最多导入 {MAX_IMPORT_LINES} 条账号，当前 {len(lines)} 条，请分批导入",
+        )
 
-    results = {"success": 0, "skipped": 0, "failed": 0, "details": []}
+    parse_failed_count = 0
+    batch_dup_count = 0
+    parse_failed_details: list[dict] = []
+    batch_dup_details: list[dict] = []
+    parsed_rows: list[dict] = []
+    seen_emails: set[str] = set()
 
     for line in lines:
         try:
@@ -134,34 +262,63 @@ def import_accounts(
                 default_notes=data.notes or "",
             )
         except ValueError as exc:
-            results["failed"] += 1
-            results["details"].append({"line": line, "status": "failed", "reason": str(exc)})
+            parse_failed_count += 1
+            if len(parse_failed_details) < MAX_IMPORT_DETAILS:
+                parse_failed_details.append({"line": line, "status": "failed", "reason": str(exc)})
             continue
 
-        # 检查邮箱是否已存在
-        existing = svc.find_by_email(parsed.email)
-        if existing:
-            results["skipped"] += 1
-            results["details"].append({"email": parsed.email, "status": "skipped", "reason": "邮箱已存在"})
+        email_key = parsed.email.lower()
+        if email_key in seen_emails:
+            batch_dup_count += 1
+            if len(batch_dup_details) < MAX_IMPORT_DETAILS:
+                batch_dup_details.append(
+                    {"email": parsed.email, "status": "skipped", "reason": "导入内容中邮箱重复"}
+                )
             continue
 
-        try:
-            account_id = svc.create(
-                email=parsed.email,
-                password=parsed.password,
-                recovery_email=parsed.recovery_email,
-                totp_secret=parsed.totp_secret,
-                notes=parsed.notes,
-            )
-            results["success"] += 1
-            results["details"].append({"email": parsed.email, "status": "success", "id": account_id})
-        except Exception as e:
-            results["failed"] += 1
-            results["details"].append({"email": parsed.email, "status": "failed", "reason": str(e)})
+        seen_emails.add(email_key)
+        parsed_rows.append(
+            {
+                "email": parsed.email,
+                "password": parsed.password,
+                "recovery_email": parsed.recovery_email,
+                "totp_secret": parsed.totp_secret,
+                "notes": parsed.notes,
+            }
+        )
+
+    bulk_result = svc.bulk_import(
+        parsed_rows,
+        chunk_size=IMPORT_CHUNK_SIZE,
+        max_details=MAX_IMPORT_DETAILS,
+    )
+
+    total_success = bulk_result["success"]
+    total_skipped = batch_dup_count + bulk_result["skipped"]
+    total_failed = parse_failed_count + bulk_result["failed"]
+
+    db_failed = [d for d in bulk_result["details"] if d.get("status") == "failed"]
+    db_skipped = [d for d in bulk_result["details"] if d.get("status") == "skipped"]
+    db_success = [d for d in bulk_result["details"] if d.get("status") == "success"]
+
+    details: list[dict] = []
+    for bucket in (parse_failed_details, db_failed, batch_dup_details, db_skipped, db_success):
+        remaining = MAX_IMPORT_DETAILS - len(details)
+        if remaining <= 0:
+            break
+        details.extend(bucket[:remaining])
+
+    total_lines = len(lines)
+    details_truncated = total_lines > MAX_IMPORT_DETAILS
 
     return {
-        "message": f"导入完成: 成功 {results['success']}, 跳过 {results['skipped']}, 失败 {results['failed']}",
-        **results,
+        "message": f"导入完成: 成功 {total_success}, 跳过 {total_skipped}, 失败 {total_failed}",
+        "success": total_success,
+        "skipped": total_skipped,
+        "failed": total_failed,
+        "total_lines": total_lines,
+        "details_truncated": details_truncated,
+        "details": details,
     }
 
 

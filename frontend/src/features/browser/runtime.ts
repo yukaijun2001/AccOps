@@ -44,6 +44,28 @@ export function updateLoadingAccountSet(
   return next
 }
 
+export function areNumberSetsEqual(a: Set<number>, b: Set<number>): boolean {
+  if (a.size !== b.size) return false
+  for (const item of a) {
+    if (!b.has(item)) return false
+  }
+  return true
+}
+
+export function areNumberRecordsEqual(
+  a: Record<number, number>,
+  b: Record<number, number>,
+): boolean {
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    const numericKey = Number(key)
+    if (a[numericKey] !== b[numericKey]) return false
+  }
+  return true
+}
+
 export function updateRunningAccountSet(
   previous: Set<number>,
   accountId: number,

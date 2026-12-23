@@ -1,5 +1,5 @@
 /** 自动化操作相关 API */
-import type { AutomationJobSnapshot } from '@/types/automation';
+import type { AutomationJobSnapshot, StepMsg } from '@/types/automation';
 import client, { API_PREFIX } from './client';
 
 const BASE = `${API_PREFIX}/automation`;
@@ -55,6 +55,10 @@ export interface DiscoverResult {
 export const discoverFamily = (accountId: number) =>
   client.post<DiscoverResult>(`${BASE}/family/discover`, { account_id: accountId });
 
+/** 为管理号开启 Share Google One with family (纯 HTTP 优先, 运行中浏览器自动兜底) */
+export const enableFamilyGoogleOneSharing = (accountId: number) =>
+  client.post<AutomationResult>(`${BASE}/family/share-google-one`, { account_id: accountId });
+
 /** 获取 OAuth 凭证 JSON */
 export type OAuthCredential = Record<string, unknown>;
 
@@ -79,3 +83,84 @@ export const getAutomationJobs = () =>
 /** 显式取消指定账号的后台自动化任务 */
 export const cancelAutomationJob = (accountId: number) =>
   client.post<{ cancelled: boolean; account_id: number }>(`${BASE}/jobs/${accountId}/cancel`);
+
+/** 修改密码模式 */
+export type PasswordChangeMode = 'random_each' | 'random_shared' | 'custom';
+
+export type PasswordBatchStatus = 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+export type PasswordBatchItemStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled';
+
+export interface PasswordBatchItem {
+  account_id: number;
+  email: string;
+  status: PasswordBatchItemStatus;
+  new_password: string;
+  password_length: number;
+  message: string;
+  error_code: string | null;
+  needs_manual: boolean;
+  current_url: string;
+  profile_id: number | null;
+  browser_running: boolean;
+  steps: StepMsg[];
+  started_at: number | null;
+  finished_at: number | null;
+  duration_ms: number;
+}
+
+export interface PasswordBatchSnapshot {
+  batch_id: string;
+  mode: PasswordChangeMode;
+  password_length: number;
+  auto_close_browser: boolean;
+  status: PasswordBatchStatus;
+  total: number;
+  completed_count: number;
+  success_count: number;
+  failed_count: number;
+  cancelled_count: number;
+  running_count: number;
+  pending_count: number;
+  active_account_id: number | null;
+  started_at: number;
+  finished_at: number | null;
+  items: PasswordBatchItem[];
+}
+
+export interface StartPasswordBatchRequest {
+  account_ids: number[];
+  mode: PasswordChangeMode;
+  length: number;
+  new_password?: string;
+  auto_close_browser?: boolean;
+}
+
+/** 后端生成随机大小写字母+数字密码 */
+export const generateRandomPasswords = (length: number, count: number = 1) =>
+  client.post<{ password: string; passwords: string[]; length: number }>(
+    `${BASE}/password/generate`,
+    { length, count },
+  );
+
+/** 启动单次或批量修改 Google 密码后台任务 */
+export const startPasswordBatch = (payload: StartPasswordBatchRequest) =>
+  client.post<PasswordBatchSnapshot>(`${BASE}/password/batch`, payload);
+
+/** 获取运行中及近期的改密任务列表（页面刷新后可恢复进度） */
+export const listPasswordBatches = () =>
+  client.get<{ batches: PasswordBatchSnapshot[] }>(`${BASE}/password/batch`);
+
+/** 获取指定改密任务的实时快照 */
+export const getPasswordBatch = (batchId: string) =>
+  client.get<PasswordBatchSnapshot>(`${BASE}/password/batch/${batchId}`);
+
+/** 取消正在运行的改密任务 */
+export const cancelPasswordBatch = (batchId: string) =>
+  client.post<{ cancelled: boolean; batch_id: string }>(`${BASE}/password/batch/${batchId}/cancel`);
+
+/** 沿用原改密批次模式与密码配置，续跑指定或全部失败/已取消账号 */
+export const retryPasswordBatch = (batchId: string, accountIds?: number[]) =>
+  client.post<PasswordBatchSnapshot>(
+    `${BASE}/password/batch/${batchId}/retry`,
+    accountIds && accountIds.length > 0 ? { account_ids: accountIds } : {},
+  );

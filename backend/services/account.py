@@ -1,9 +1,11 @@
 """账号服务 - 处理账号 CRUD"""
 import json
 import logging
+from collections.abc import Iterator
 from datetime import UTC, datetime
 
-from sqlalchemy import func
+from sqlalchemy import case, distinct, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from models.database import get_db_session
@@ -12,6 +14,20 @@ from services.group_sync import clear_account_family_state
 from services.region import REGION_NONE, REGION_SOURCE_MANUAL, normalize_region_code
 
 logger = logging.getLogger(__name__)
+
+EXPORT_SEPARATOR = "----"
+IMPORT_CHUNK_SIZE = 500
+EXPORT_ID_CHUNK_SIZE = 500
+EXPORT_YIELD_SIZE = 1000
+
+
+def format_account_export_line(email: str, password: str, totp_secret: str) -> str:
+    """格式化单条账号导出行：邮箱----密码----2FA密钥"""
+    return EXPORT_SEPARATOR.join([
+        (email or "").strip(),
+        password or "",
+        totp_secret or "",
+    ])
 
 
 def update_account_fields(account_id: int, **fields) -> None:
@@ -148,6 +164,10 @@ class AccountService:
             "id": account.id,
             "email": account.email,
             "password": account.password or "",
+            "new_password": (account.password or "") if account.password_changed_at else "",
+            "password_changed_at": (
+                account.password_changed_at.isoformat() if account.password_changed_at else None
+            ),
             "recovery_email": account.recovery_email or "",
             "totp_secret": account.totp_secret or "",
             "family_group_id": account.family_group_id,
@@ -272,12 +292,17 @@ class AccountService:
 
         return query
 
-    def _apply_ordering(self, query, sort_by: str = "created_at", sort_order: str = "desc"):
-        # 动态排序（白名单校验防注入）
+    def _normalize_sort(self, sort_by: str = "created_at", sort_order: str = "desc") -> tuple[str, str]:
+        """排序字段与方向白名单校验。"""
         if sort_by not in self.SORTABLE_FIELDS:
             sort_by = "created_at"
         if sort_order not in ("asc", "desc"):
             sort_order = "desc"
+        return sort_by, sort_order
+
+    def _apply_ordering(self, query, sort_by: str = "created_at", sort_order: str = "desc"):
+        # 动态排序（白名单校验防注入）
+        sort_by, sort_order = self._normalize_sort(sort_by, sort_order)
         column = getattr(Account, sort_by)
         order_clause = column.desc() if sort_order == "desc" else column.asc()
         return query.order_by(order_clause, Account.id.desc())
@@ -322,6 +347,21 @@ class AccountService:
             for row in rows
         ], total
 
+    def _load_accounts_with_relations(self, account_ids: list[int]) -> list[Account]:
+        """按主键分批水合 Account ORM 对象（含 tags 与 payment_profile）。"""
+        if not account_ids:
+            return []
+        rows: list[Account] = []
+        for offset in range(0, len(account_ids), IMPORT_CHUNK_SIZE):
+            chunk = account_ids[offset : offset + IMPORT_CHUNK_SIZE]
+            rows.extend(
+                self.db.query(Account)
+                .options(selectinload(Account.tags), selectinload(Account.payment_profile))
+                .filter(Account.id.in_(chunk))
+                .all()
+            )
+        return rows
+
     def get_grouped(
         self,
         search: str = "",
@@ -340,7 +380,10 @@ class AccountService:
         顶层分页单元 = 每个命中的家庭组（算 1 个单元） + 每个未入组账号（各算 1 个单元）。
         家庭组单元排在前面，未入组账号排在后面，各自内部保持当前排序顺序。
         """
-        query = self._build_filtered_query(
+        sort_by, sort_order = self._normalize_sort(sort_by, sort_order)
+        sort_col = getattr(Account, sort_by)
+
+        base_query = self._build_filtered_query(
             search=search,
             owner_only=owner_only,
             tag_ids=tag_ids,
@@ -348,44 +391,134 @@ class AccountService:
             family_role=family_role,
             family_group_id=family_group_id,
         )
-        query = self._apply_ordering(query, sort_by=sort_by, sort_order=sort_order)
-        matched_rows = (
-            query.options(selectinload(Account.tags), selectinload(Account.payment_profile))
-            .all()
+        filtered_subq = base_query.with_entities(
+            Account.id.label("id"),
+            Account.family_group_id.label("family_group_id"),
+            sort_col.label("sort_val"),
+        ).subquery()
+
+        stats_row = (
+            self.db.query(
+                func.count(filtered_subq.c.id),
+                func.count(distinct(filtered_subq.c.family_group_id)),
+                func.coalesce(
+                    func.sum(case((filtered_subq.c.family_group_id.is_(None), 1), else_=0)),
+                    0,
+                ),
+            )
+            .one()
         )
+        total = int(stats_row[0] or 0)
+        grouped_count = int(stats_row[1] or 0)
+        ungrouped_count = int(stats_row[2] or 0)
+        unit_total = grouped_count + ungrouped_count
 
-        group_buckets: dict[int, list[Account]] = {}
-        group_order: list[int] = []
-        ungrouped_rows: list[Account] = []
+        start = max(page - 1, 0) * page_size
+        end = start + page_size
 
-        for row in matched_rows:
-            if row.family_group_id:
-                if row.family_group_id not in group_buckets:
-                    group_buckets[row.family_group_id] = []
-                    group_order.append(row.family_group_id)
+        if total == 0 or page_size <= 0 or start >= unit_total:
+            return {
+                "accounts": [],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "unit_total": unit_total,
+                "grouped_count": grouped_count,
+                "ungrouped_count": ungrouped_count,
+            }
+
+        page_group_ids: list[int] = []
+        if start < grouped_count:
+            group_offset = start
+            group_limit = min(end, grouped_count) - start
+            order_expr = (
+                filtered_subq.c.sort_val.desc()
+                if sort_order == "desc"
+                else filtered_subq.c.sort_val.asc()
+            )
+            ranked_subq = (
+                self.db.query(
+                    filtered_subq.c.family_group_id.label("family_group_id"),
+                    filtered_subq.c.sort_val.label("sort_val"),
+                    filtered_subq.c.id.label("id"),
+                    func.row_number()
+                    .over(
+                        partition_by=filtered_subq.c.family_group_id,
+                        order_by=(order_expr, filtered_subq.c.id.desc()),
+                    )
+                    .label("rn"),
+                )
+                .filter(filtered_subq.c.family_group_id.isnot(None))
+                .subquery()
+            )
+            ranked_order_expr = (
+                ranked_subq.c.sort_val.desc()
+                if sort_order == "desc"
+                else ranked_subq.c.sort_val.asc()
+            )
+            page_group_ids = [
+                row[0]
+                for row in (
+                    self.db.query(ranked_subq.c.family_group_id)
+                    .filter(ranked_subq.c.rn == 1)
+                    .order_by(ranked_order_expr, ranked_subq.c.id.desc())
+                    .offset(group_offset)
+                    .limit(group_limit)
+                    .all()
+                )
+            ]
+
+        page_ungrouped_ids: list[int] = []
+        if end > grouped_count and ungrouped_count > 0:
+            ungrouped_offset = max(start - grouped_count, 0)
+            ungrouped_limit = end - max(start, grouped_count)
+            ungrouped_order_expr = (
+                filtered_subq.c.sort_val.desc()
+                if sort_order == "desc"
+                else filtered_subq.c.sort_val.asc()
+            )
+            page_ungrouped_ids = [
+                row[0]
+                for row in (
+                    self.db.query(filtered_subq.c.id)
+                    .filter(filtered_subq.c.family_group_id.is_(None))
+                    .order_by(ungrouped_order_expr, filtered_subq.c.id.desc())
+                    .offset(ungrouped_offset)
+                    .limit(ungrouped_limit)
+                    .all()
+                )
+            ]
+
+        group_member_ids: list[int] = []
+        if page_group_ids:
+            for offset in range(0, len(page_group_ids), IMPORT_CHUNK_SIZE):
+                gid_chunk = page_group_ids[offset : offset + IMPORT_CHUNK_SIZE]
+                group_member_ids.extend(
+                    row[0]
+                    for row in (
+                        base_query.with_entities(Account.id)
+                        .filter(Account.family_group_id.in_(gid_chunk))
+                        .all()
+                    )
+                )
+
+        hydrated_rows = self._load_accounts_with_relations(group_member_ids + page_ungrouped_ids)
+
+        group_buckets: dict[int, list[Account]] = {gid: [] for gid in page_group_ids}
+        ungrouped_by_id: dict[int, Account] = {}
+        for row in hydrated_rows:
+            if row.family_group_id in group_buckets:
                 group_buckets[row.family_group_id].append(row)
             else:
-                ungrouped_rows.append(row)
+                ungrouped_by_id[row.id] = row
 
-        units: list[list[Account]] = [group_buckets[gid] for gid in group_order] + [
-            [row] for row in ungrouped_rows
-        ]
-        unit_total = len(units)
-        start = max(page - 1, 0) * page_size
-        page_units = units[start : start + page_size]
-
-        page_group_ids = {
-            row.family_group_id
-            for unit in page_units
-            for row in unit
-            if row.family_group_id
-        }
-        group_cache, group_meta_cache = self.build_group_context(page_group_ids)
+        group_cache, group_meta_cache = self.build_group_context(set(page_group_ids))
 
         serialized: list[dict] = []
-        for unit in page_units:
-            if len(unit) > 1 and unit[0].family_group_id:
-                group = group_cache.get(unit[0].family_group_id)
+        for gid in page_group_ids:
+            unit = group_buckets.get(gid, [])
+            if len(unit) > 1:
+                group = group_cache.get(gid)
                 owner_id = group.main_account_id if group else None
                 unit = sorted(
                     unit,
@@ -403,15 +536,220 @@ class AccountService:
                     )
                 )
 
+        for aid in page_ungrouped_ids:
+            ungrouped_row = ungrouped_by_id.get(aid)
+            if ungrouped_row is not None:
+                serialized.append(
+                    self._to_dict(
+                        ungrouped_row,
+                        _group_cache=group_cache,
+                        _group_meta_cache=group_meta_cache,
+                    )
+                )
+
         return {
             "accounts": serialized,
-            "total": len(matched_rows),
+            "total": total,
             "page": page,
             "page_size": page_size,
             "unit_total": unit_total,
-            "grouped_count": len(group_order),
-            "ungrouped_count": len(ungrouped_rows),
+            "grouped_count": grouped_count,
+            "ungrouped_count": ungrouped_count,
         }
+
+    @staticmethod
+    def _dedup_account_ids(account_ids: list[int]) -> list[int]:
+        dedup_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in account_ids:
+            aid = int(raw_id)
+            if aid not in seen:
+                seen.add(aid)
+                dedup_ids.append(aid)
+        return dedup_ids
+
+    @staticmethod
+    def _format_export_row(row) -> dict:
+        return {
+            "id": row.id,
+            "email": (row.email or "").strip(),
+            "password": row.password or "",
+            "totp_secret": row.totp_secret or "",
+        }
+
+    def _iter_export_by_ids(self, ordered_ids: list[int]) -> Iterator[dict]:
+        for offset in range(0, len(ordered_ids), EXPORT_ID_CHUNK_SIZE):
+            chunk = ordered_ids[offset : offset + EXPORT_ID_CHUNK_SIZE]
+            rows = (
+                self.db.query(
+                    Account.id,
+                    Account.email,
+                    Account.password,
+                    Account.totp_secret,
+                )
+                .filter(Account.id.in_(chunk))
+                .all()
+            )
+            by_id = {row.id: row for row in rows}
+            for aid in chunk:
+                row = by_id.get(aid)
+                if row is not None:
+                    yield self._format_export_row(row)
+
+    def _build_export_ordered_query(
+        self,
+        *,
+        search: str = "",
+        owner_only: bool = False,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
+        tag_ids: list[int] | None = None,
+        region: str = "",
+        family_role: str = "",
+        family_group_id: int | None = None,
+    ):
+        base_query = self._build_filtered_query(
+            search=search,
+            owner_only=owner_only,
+            tag_ids=tag_ids,
+            region=region,
+            family_role=family_role,
+            family_group_id=family_group_id,
+        )
+        ordered_query = self._apply_ordering(
+            base_query,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        ).with_entities(
+            Account.id,
+            Account.email,
+            Account.password,
+            Account.totp_secret,
+            Account.created_at,
+            Account.updated_at,
+        )
+        return base_query, ordered_query
+
+    def iter_for_export(
+        self,
+        *,
+        account_ids: list[int] | None = None,
+        search: str = "",
+        owner_only: bool = False,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
+        tag_ids: list[int] | None = None,
+        region: str = "",
+        family_role: str = "",
+        family_group_id: int | None = None,
+    ) -> Iterator[dict]:
+        """流式遍历待导出账号（过滤查询使用 yield_per，勾选 ID 使用分片 IN 查询）。"""
+        if account_ids:
+            dedup_ids = self._dedup_account_ids(account_ids)
+            yield from self._iter_export_by_ids(dedup_ids)
+            return
+
+        _base_query, ordered_query = self._build_export_ordered_query(
+            search=search,
+            owner_only=owner_only,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            tag_ids=tag_ids,
+            region=region,
+            family_role=family_role,
+            family_group_id=family_group_id,
+        )
+        for row in ordered_query.yield_per(EXPORT_YIELD_SIZE):
+            yield self._format_export_row(row)
+
+    def count_and_iter_for_export(
+        self,
+        *,
+        account_ids: list[int] | None = None,
+        search: str = "",
+        owner_only: bool = False,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
+        tag_ids: list[int] | None = None,
+        region: str = "",
+        family_role: str = "",
+        family_group_id: int | None = None,
+    ) -> tuple[int, str | None, Iterator[dict]]:
+        """返回 (总数, 单条时的邮箱或 None, 流式行迭代器)，供 StreamingResponse 使用。"""
+        if account_ids:
+            dedup_ids = self._dedup_account_ids(account_ids)
+            existing_ids: set[int] = set()
+            for offset in range(0, len(dedup_ids), EXPORT_ID_CHUNK_SIZE):
+                chunk = dedup_ids[offset : offset + EXPORT_ID_CHUNK_SIZE]
+                existing_ids.update(
+                    row[0]
+                    for row in self.db.query(Account.id).filter(Account.id.in_(chunk)).all()
+                )
+            valid_ids = [aid for aid in dedup_ids if aid in existing_ids]
+            total = len(valid_ids)
+            if total == 0:
+                return 0, None, iter(())
+            if total == 1:
+                single_rows = list(self._iter_export_by_ids(valid_ids))
+                if not single_rows:
+                    return 0, None, iter(())
+                return 1, single_rows[0]["email"], iter(single_rows)
+            return total, None, self._iter_export_by_ids(valid_ids)
+
+        base_query, ordered_query = self._build_export_ordered_query(
+            search=search,
+            owner_only=owner_only,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            tag_ids=tag_ids,
+            region=region,
+            family_role=family_role,
+            family_group_id=family_group_id,
+        )
+        id_subq = base_query.with_entities(Account.id.label("id")).subquery()
+        total = int(self.db.query(func.count(id_subq.c.id)).scalar() or 0)
+        if total == 0:
+            return 0, None, iter(())
+        if total == 1:
+            row = ordered_query.first()
+            if row is None:
+                return 0, None, iter(())
+            item = self._format_export_row(row)
+            return 1, item["email"], iter([item])
+
+        def _iter_filtered() -> Iterator[dict]:
+            for row in ordered_query.yield_per(EXPORT_YIELD_SIZE):
+                yield self._format_export_row(row)
+
+        return total, None, _iter_filtered()
+
+    def list_for_export(
+        self,
+        *,
+        account_ids: list[int] | None = None,
+        search: str = "",
+        owner_only: bool = False,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
+        tag_ids: list[int] | None = None,
+        region: str = "",
+        family_role: str = "",
+        family_group_id: int | None = None,
+    ) -> list[dict]:
+        """从数据库实时查询待导出的全量账号（不分页，确保密码始终为最新值）。"""
+        return list(
+            self.iter_for_export(
+                account_ids=account_ids,
+                search=search,
+                owner_only=owner_only,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                tag_ids=tag_ids,
+                region=region,
+                family_role=family_role,
+                family_group_id=family_group_id,
+            )
+        )
 
     def get_available(self, search: str = "", limit: int = 200) -> list[dict]:
         """获取可邀请的账号：未在家庭组 + 未废弃/不可用"""
@@ -435,6 +773,190 @@ class AccountService:
         """通过邮箱查找账号（不区分大小写，走 lower(email) 函数唯一索引）"""
         row = self.db.query(Account).filter(func.lower(Account.email) == email.lower()).first()
         return self._to_dict(row) if row else None
+
+    def find_existing_emails(
+        self,
+        emails: list[str],
+        *,
+        chunk_size: int = IMPORT_CHUNK_SIZE,
+    ) -> set[str]:
+        """批量检查已存在邮箱（不区分大小写，分片走 lower(email) 函数唯一索引）。"""
+        normalized = list(
+            dict.fromkeys(
+                e.strip().lower() for e in emails if e and e.strip()
+            )
+        )
+        if not normalized:
+            return set()
+        step = max(int(chunk_size), 1)
+        existing: set[str] = set()
+        for offset in range(0, len(normalized), step):
+            chunk = normalized[offset : offset + step]
+            rows = (
+                self.db.query(func.lower(Account.email))
+                .filter(func.lower(Account.email).in_(chunk))
+                .all()
+            )
+            existing.update(row[0] for row in rows if row[0])
+        return existing
+
+    def bulk_import(
+        self,
+        parsed_rows: list[dict],
+        *,
+        chunk_size: int = IMPORT_CHUNK_SIZE,
+        max_details: int | None = None,
+    ) -> dict:
+        """分片批量导入已解析的账号记录。
+
+        - 批内不区分大小写去重
+        - 分片查询库内已有邮箱（走 lower(email) 唯一索引）
+        - 分片 add_all + commit；遇到并发 IntegrityError 回滚当前分片并逐条降级插入
+        """
+        step = max(int(chunk_size), 1)
+        success_count = 0
+        skipped_count = 0
+        failed_count = 0
+        failed_details: list[dict] = []
+        skipped_details: list[dict] = []
+        success_details: list[dict] = []
+
+        def _append_detail(bucket: list[dict], item: dict) -> None:
+            if max_details is None or len(bucket) < max_details:
+                bucket.append(item)
+
+        if not parsed_rows:
+            return {
+                "success": 0,
+                "skipped": 0,
+                "failed": 0,
+                "details": [],
+            }
+
+        unique_rows: list[dict] = []
+        seen_emails: set[str] = set()
+        for item in parsed_rows:
+            email = (item.get("email") or "").strip()
+            if not email:
+                failed_count += 1
+                _append_detail(
+                    failed_details,
+                    {"email": "", "status": "failed", "reason": "邮箱为空"},
+                )
+                continue
+            email_key = email.lower()
+            if email_key in seen_emails:
+                skipped_count += 1
+                _append_detail(
+                    skipped_details,
+                    {"email": email, "status": "skipped", "reason": "导入内容中邮箱重复"},
+                )
+                continue
+            seen_emails.add(email_key)
+            unique_rows.append(
+                {
+                    "email": email,
+                    "password": item.get("password", "") or "",
+                    "recovery_email": item.get("recovery_email", "") or "",
+                    "totp_secret": item.get("totp_secret", "") or "",
+                    "notes": item.get("notes", "") or "",
+                }
+            )
+
+        existing_emails = self.find_existing_emails(
+            [row["email"] for row in unique_rows],
+            chunk_size=step,
+        )
+
+        to_insert: list[dict] = []
+        for row in unique_rows:
+            if row["email"].lower() in existing_emails:
+                skipped_count += 1
+                _append_detail(
+                    skipped_details,
+                    {"email": row["email"], "status": "skipped", "reason": "邮箱已存在"},
+                )
+            else:
+                to_insert.append(row)
+
+        def _insert_row_by_row(chunk_items: list[dict]) -> None:
+            nonlocal success_count, skipped_count, failed_count
+            for row in chunk_items:
+                single = Account(
+                    email=row["email"],
+                    password=row["password"],
+                    recovery_email=row["recovery_email"],
+                    totp_secret=row["totp_secret"],
+                    notes=row["notes"],
+                )
+                try:
+                    self.db.add(single)
+                    self.db.flush()
+                    single_id = single.id
+                    self.db.commit()
+                    success_count += 1
+                    _append_detail(
+                        success_details,
+                        {"email": row["email"], "status": "success", "id": single_id},
+                    )
+                except IntegrityError:
+                    self.db.rollback()
+                    skipped_count += 1
+                    _append_detail(
+                        skipped_details,
+                        {"email": row["email"], "status": "skipped", "reason": "邮箱已存在"},
+                    )
+                except Exception as exc:
+                    self.db.rollback()
+                    failed_count += 1
+                    _append_detail(
+                        failed_details,
+                        {"email": row["email"], "status": "failed", "reason": str(exc)},
+                    )
+
+        for offset in range(0, len(to_insert), step):
+            chunk = to_insert[offset : offset + step]
+            models = [
+                Account(
+                    email=row["email"],
+                    password=row["password"],
+                    recovery_email=row["recovery_email"],
+                    totp_secret=row["totp_secret"],
+                    notes=row["notes"],
+                )
+                for row in chunk
+            ]
+            try:
+                self.db.add_all(models)
+                self.db.flush()
+                inserted = [
+                    (model.id, row["email"])
+                    for model, row in zip(models, chunk, strict=True)
+                ]
+                self.db.commit()
+                success_count += len(inserted)
+                for account_id, email in inserted:
+                    _append_detail(
+                        success_details,
+                        {"email": email, "status": "success", "id": account_id},
+                    )
+            except IntegrityError:
+                self.db.rollback()
+                _insert_row_by_row(chunk)
+            except Exception:
+                self.db.rollback()
+                _insert_row_by_row(chunk)
+
+        combined_details = failed_details + skipped_details + success_details
+        if max_details is not None:
+            combined_details = combined_details[:max_details]
+
+        return {
+            "success": success_count,
+            "skipped": skipped_count,
+            "failed": failed_count,
+            "details": combined_details,
+        }
 
     def batch_update_tags(
         self,
@@ -541,6 +1063,8 @@ class AccountService:
 
         account.email = email
         account.password = password
+        if not password:
+            account.password_changed_at = None
         account.recovery_email = recovery_email
         account.totp_secret = totp_secret
         # 仅在显式传入时更新，避免编辑账号时意外清空家庭组关联

@@ -66,6 +66,7 @@ def test_ws_disconnect_does_not_cancel_running_job_and_resubscribe_recovers(
         totp_secret="",
         *,
         target_country="US",
+        email="",
         on_step=None,
         cancel_token=None,
     ):
@@ -171,6 +172,7 @@ def test_explicit_rest_cancel_aborts_running_job(ws_test_app, monkeypatch):
         totp_secret="",
         *,
         target_country="US",
+        email="",
         on_step=None,
         cancel_token=None,
     ):
@@ -228,6 +230,7 @@ def test_resubscribed_ws_can_still_cancel_running_job(ws_test_app, monkeypatch):
         totp_secret="",
         *,
         target_country="US",
+        email="",
         on_step=None,
         cancel_token=None,
     ):
@@ -277,6 +280,7 @@ def test_same_action_reattaches_and_different_action_returns_error(ws_test_app, 
         totp_secret="",
         *,
         target_country="US",
+        email="",
         on_step=None,
         cancel_token=None,
     ):
@@ -340,5 +344,272 @@ def test_merge_step_event_and_retention_pruning():
         assert len(manager.list_jobs()) == 1
         await asyncio.sleep(0.03)
         assert manager.list_jobs() == []
+
+    asyncio.run(_run())
+
+
+def test_clear_account_removes_finished_and_browser_jobs_but_preserves_running_http():
+    manager = AutomationJobManager(retention_seconds=60.0)
+
+    async def _run():
+        # 1. 已结束的改美区失败快照在关闭浏览器后立即清除，避免刷新/重连复活
+        async def failed_payments(job):
+            await job.send_json({
+                "type": "result",
+                "success": False,
+                "message": "Google 重验证触发人机验证",
+                "error_code": "captcha_required",
+                "duration_ms": 100,
+            })
+
+        j1 = manager.start_job(
+            account_id=18,
+            action="payments-country",
+            op_key="payments-country",
+            runner=failed_payments,
+            slot_type="browser",
+        )
+        await j1._task
+        assert len(manager.list_jobs()) == 1
+        assert manager.clear_account(18) is True
+        assert manager.list_jobs() == []
+        assert manager.get_job(18) is None
+
+        # 2. 运行中的浏览器任务被取消并移除快照，且槽位正常释放
+        started = asyncio.Event()
+
+        async def long_browser_job(job):
+            started.set()
+            while not job.cancel_token.is_cancelled:
+                await asyncio.sleep(0.02)
+
+        j2 = manager.start_job(
+            account_id=19,
+            action="payments-country",
+            op_key="payments-country",
+            runner=long_browser_job,
+            slot_type="browser",
+        )
+        await started.wait()
+        assert manager.clear_account(19) is True
+        assert j2.cancel_token.is_cancelled is True
+        assert manager.get_job(19) is None
+        await j2._task
+        assert manager._active_slots["browser"] == 0
+
+        # 3. 运行中的纯 HTTP 任务默认保留，不被关闭浏览器误清
+        http_started = asyncio.Event()
+        http_done = asyncio.Event()
+
+        async def running_http_job(job):
+            http_started.set()
+            await http_done.wait()
+            await job.send_json({"type": "result", "success": True, "message": "ok", "duration_ms": 1})
+
+        j3 = manager.start_job(
+            account_id=20,
+            action="family-discover",
+            op_key="family-discover",
+            runner=running_http_job,
+            slot_type="http",
+        )
+        await http_started.wait()
+        assert manager.clear_account(20) is False
+        assert manager.get_job(20) is j3
+        http_done.set()
+        await j3._task
+        assert manager.clear_account(20) is True
+        assert manager.get_job(20) is None
+
+    asyncio.run(_run())
+
+
+def test_browser_stop_clears_account_automation_job_snapshot(monkeypatch):
+    """停止浏览器后，后端自动清理该账号的托管任务快照，刷新页面不再残留旧日志。"""
+    from services.browser import BrowserInstance, BrowserManager
+
+    manager = AutomationJobManager(retention_seconds=60.0)
+    monkeypatch.setattr(
+        "services.automation.job_manager.automation_job_manager",
+        manager,
+    )
+
+    class _FakePage:
+        def quit(self):
+            return None
+
+    async def _run():
+        async def quick_fail(job):
+            await job.send_json({
+                "type": "result",
+                "success": False,
+                "message": "需要人机验证",
+                "error_code": "captcha_required",
+                "duration_ms": 50,
+            })
+
+        job = manager.start_job(
+            account_id=18,
+            action="payments-country",
+            op_key="payments-country",
+            runner=quick_fail,
+            slot_type="browser",
+        )
+        await job._task
+        assert manager.get_job(18) is not None
+
+        bm = BrowserManager()
+        bm._instances[18] = BrowserInstance(
+            profile_id=18,
+            page=_FakePage(),
+            data_dir="",
+            account_id=18,
+            pid=None,
+            port=None,
+        )
+        await bm.stop(18, auto_clean=False)
+        assert manager.get_job(18) is None
+        assert manager.list_jobs() == []
+
+    asyncio.run(_run())
+
+
+def test_browser_stop_preserve_job_when_clear_disabled(monkeypatch):
+    """内部流程自动关闭临时浏览器（clear_account_job=False）时不得取消或清空当前任务。"""
+    from services.browser import BrowserInstance, BrowserManager
+
+    manager = AutomationJobManager(retention_seconds=60.0)
+    monkeypatch.setattr(
+        "services.automation.job_manager.automation_job_manager",
+        manager,
+    )
+
+    class _FakePage:
+        def quit(self):
+            return None
+
+    async def _run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def swap_job(job):
+            started.set()
+            await release.wait()
+            await job.send_json({
+                "type": "result",
+                "success": True,
+                "message": "换号完成",
+                "duration_ms": 10,
+            })
+
+        job = manager.start_job(
+            account_id=41,
+            action="family-swap",
+            op_key="family-swap",
+            runner=swap_job,
+            slot_type="browser",
+        )
+        await started.wait()
+
+        bm = BrowserManager()
+        bm._instances[41] = BrowserInstance(
+            profile_id=41,
+            page=_FakePage(),
+            data_dir="",
+            account_id=41,
+        )
+        await bm.stop(41, auto_clean=False, clear_account_job=False)
+
+        assert job.cancel_token.is_cancelled is False
+        assert manager.get_job(41) is job
+        release.set()
+        await job._task
+        assert job.status == "completed"
+
+    asyncio.run(_run())
+
+
+def test_browser_prune_is_running_and_force_clear_clean_job_snapshots(monkeypatch):
+    """僵尸浏览器被 prune / is_running 探测清理或 force_clear_all 强清时，同步清空对应账号任务快照。"""
+    import os
+
+    from services.browser import BrowserInstance, BrowserManager
+
+    manager = AutomationJobManager(retention_seconds=60.0)
+    monkeypatch.setattr(
+        "services.automation.job_manager.automation_job_manager",
+        manager,
+    )
+    monkeypatch.setattr(BrowserManager, "_terminate_pid", staticmethod(lambda pid: True))
+
+    class _AlivePage:
+        process_id = os.getpid()
+
+    class _DeadPage:
+        process_id = 999_999_999
+
+    async def _run():
+        async def quick_fail(job):
+            await job.send_json({
+                "type": "result",
+                "success": False,
+                "message": "需要人机验证",
+                "error_code": "captcha_required",
+                "duration_ms": 20,
+            })
+
+        for aid in (101, 102, 103, 104):
+            j = manager.start_job(
+                account_id=aid,
+                action="payments-country",
+                op_key="payments-country",
+                runner=quick_fail,
+                slot_type="browser",
+            )
+            await j._task
+
+        # 1. prune_dead_instances（从工作线程调用）仅清除死亡实例对应账号的任务，保留存活实例
+        bm = BrowserManager()
+        bm._instances[1] = BrowserInstance(profile_id=1, page=_AlivePage(), data_dir="", account_id=101)
+        bm._instances[2] = BrowserInstance(profile_id=2, page=_DeadPage(), data_dir="", account_id=102)
+
+        pruned = await asyncio.to_thread(bm.prune_dead_instances)
+        assert pruned == [2]
+        assert manager.get_job(102) is None
+        assert manager.get_job(101) is not None
+
+        # 2. is_running 探测到僵尸实例时自动清理该账号任务快照
+        bm._instances[3] = BrowserInstance(profile_id=3, page=_DeadPage(), data_dir="", account_id=103)
+        assert bm.is_running(3) is False
+        assert manager.get_job(103) is None
+
+        # 3. force_clear_all（从工作线程调用）清理存活与死亡实例对应账号任务快照，并安全唤醒订阅者
+        started = asyncio.Event()
+
+        async def long_job(job):
+            started.set()
+            while not job.cancel_token.is_cancelled:
+                await asyncio.sleep(0.02)
+
+        j_live = manager.start_job(
+            account_id=105,
+            action="login",
+            op_key="login",
+            runner=long_job,
+            slot_type="browser",
+        )
+        await started.wait()
+        _snap, _seq, sub_queue = j_live.subscribe()
+        bm._instances[4] = BrowserInstance(profile_id=4, page=_DeadPage(), data_dir="", account_id=104)
+        bm._instances[5] = BrowserInstance(profile_id=5, page=_AlivePage(), data_dir="", account_id=105)
+
+        result = await asyncio.to_thread(bm.force_clear_all)
+        assert result["total"] == 3
+        assert manager.get_job(101) is None
+        assert manager.get_job(104) is None
+        assert manager.get_job(105) is None
+        eof = await asyncio.wait_for(sub_queue.get(), timeout=2.0)
+        assert eof is None
+        await j_live._task
 
     asyncio.run(_run())

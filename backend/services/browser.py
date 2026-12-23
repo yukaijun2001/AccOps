@@ -12,13 +12,16 @@ import logging
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
+import urllib.request
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from DrissionPage import ChromiumOptions, WebPage
@@ -31,14 +34,45 @@ from core.constants import (
     SEL_PASSWORD_INPUT,
 )
 from core.parsing import with_google_hl
-from services.auth_steps import enter_password, enter_totp
+from services.auth_steps import (
+    click_try_another_way,
+    enter_password,
+    enter_totp,
+    is_selection_challenge_url,
+    is_switchable_challenge_url,
+    is_totp_input_page,
+    select_authenticator_option,
+    switch_challenge_to_totp,
+)
+from services.cancellation import (
+    CancelledError,
+    check_active_cancel,
+    sleep_active_cancel,
+)
+from services.page_inspector import (
+    fetch_cdp_tabs,
+    inspect_browser_instance,
+    select_primary_tab,
+)
 from services.page_wait import (
+    is_disconnected_error,
+    is_page_tab_dead,
     safe_click,
     safe_ele,
     safe_input,
     safe_navigate,
     safe_url,
     wait_page_stable,
+)
+from services.system_resources import (
+    CHROMIUM_OOM_SCORE_ADJ,
+    get_memory_snapshot,
+    get_process_tree_rss_bytes,
+    is_pid_alive,
+    list_process_tree_pids,
+    reap_child_pid,
+    set_process_tree_oom_score_adj,
+    terminate_process_tree,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,6 +88,8 @@ ORPHAN_GRACE_SECONDS = 600.0
 LOG_RETENTION_DAYS = 7
 # 浏览器停止后延迟清理缓存的等待时间（秒，待进程释放文件锁）
 POST_STOP_CLEAN_DELAY_SECONDS = 1.5
+# 浏览器优雅退出 page.quit() 超时时间（秒），超时后兜底强杀进程树
+PAGE_QUIT_TIMEOUT_SECONDS = 5.0
 
 _DOCKER_WEBGL_ARGS = (
     "--use-gl=angle",
@@ -61,6 +97,50 @@ _DOCKER_WEBGL_ARGS = (
     "--enable-unsafe-swiftshader",
     "--enable-webgl",
     "--ignore-gpu-blocklist",
+)
+
+# 不影响反爬指纹的后台降载参数（减少组件自动更新与无关后台网络消耗）
+_LOW_OVERHEAD_ARGS = (
+    "--disable-component-update",
+    "--disable-background-networking",
+    "--no-first-run",
+    "--metrics-recording-only",
+)
+
+BrowserInstanceState = Literal["idle", "busy", "waiting_manual"]
+
+# 空闲实例老化回收阈值（仅在空闲时触发，不打断运行中的任务）
+BROWSER_AGED_MAX_TASKS = 20
+BROWSER_AGED_MAX_LIFETIME_SECONDS = 3600.0
+# 正常内存水位下，RSS/老化回收前至少等待的空闲冷静期（秒），避免刚结束登录就被立即回收打断后续操作
+BROWSER_RECLAIM_MIN_IDLE_SECONDS = 60.0
+
+
+class BrowserPoolFullError(RuntimeError):
+    """浏览器并发池已满或容器内存达到临界水位时抛出。"""
+
+    def __init__(self, message: str, *, error_code: str = "browser_pool_full") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+# Google 已知非人机验证 challenge 路径（HTML 中常携带 recaptcha enterprise 脚本，不能仅凭 script URL 误判为人机验证）
+_KNOWN_NON_CAPTCHA_CHALLENGES = (
+    "challenge/dp",
+    "challenge/az",
+    "challenge/totp",
+    "challenge/ootp",
+    "challenge/selection",
+    "challenge/choose",
+    "challenge/pk",
+    "challenge/sk",
+    "challenge/iap",
+    "challenge/ipp",
+    "challenge/sms",
+    "challenge/bc",
+    "challenge/kpe",
+    "challenge/kpp",
+    "challenge/ipe",
+    "challenge/pwd",
 )
 
 
@@ -102,6 +182,47 @@ def _sanitize_url_for_display(url: str) -> str:
     except Exception:
         pass
     return raw.split("?", 1)[0]
+
+
+def _url_host_path(url: str) -> tuple[str, str]:
+    """返回规范化后的真实 host/path，避免 query 参数里的 URL 污染域名判断。"""
+    try:
+        parts = urlsplit((url or "").strip())
+    except Exception:
+        return "", ""
+    host = (parts.hostname or "").casefold().rstrip(".")
+    path = (parts.path or "").casefold()
+    return host, path
+
+
+def _is_google_host(host: str) -> bool:
+    return host == "google.com" or host.endswith(".google.com")
+
+
+def _is_accounts_google_url(url: str) -> bool:
+    host, _ = _url_host_path(url)
+    return host == "accounts.google.com"
+
+
+def _is_myaccount_google_url(url: str) -> bool:
+    host, _ = _url_host_path(url)
+    return host == "myaccount.google.com" or host.endswith(".myaccount.google.com")
+
+
+def _is_account_chooser_url(url: str) -> bool:
+    host, path = _url_host_path(url)
+    return host == "accounts.google.com" and "/accountchooser" in path
+
+
+def _is_google_identifier_url(url: str) -> bool:
+    host, path = _url_host_path(url)
+    if host != "accounts.google.com":
+        return False
+    return (
+        "/identifier" in path
+        or path.rstrip("/").endswith("/signin")
+        or "/servicelogin" in path
+    )
 
 
 def _parse_xvfb_resolution(spec: str | None) -> tuple[int, int]:
@@ -156,6 +277,8 @@ def build_chromium_options(
     co.set_argument("--disable-blink-features=AutomationControlled")
     co.set_argument(f"--window-size={win_width},{win_height}")
     co.set_argument("--window-position=0,0")
+    for arg in _LOW_OVERHEAD_ARGS:
+        co.set_argument(arg)
 
     if user_agent:
         co.set_argument(f"--user-agent={user_agent}")
@@ -187,17 +310,24 @@ def build_chromium_options(
 
 def _page_text_snapshot(page) -> tuple[str, str, str]:
     """安全读取当前页面 (url, html, inner_text)。"""
+    check_active_cancel()
     try:
         url = safe_url(page)
+    except CancelledError:
+        raise
     except Exception:
         url = ""
     try:
         html = page.html or ""
+    except CancelledError:
+        raise
     except Exception:
         html = ""
     text = ""
     try:
         text = str(page.run_js("return document.body ? document.body.innerText : ''") or "")
+    except CancelledError:
+        raise
     except Exception:
         pass
     return url, html, text
@@ -223,6 +353,7 @@ def diagnose_google_login_state(
     clean_url = _sanitize_url_for_display(url)
 
     # 1. reCAPTCHA / 人机验证
+    is_known_non_captcha = any(m in url_lower for m in _KNOWN_NON_CAPTCHA_CHALLENGES)
     if (
         "challenge/recaptcha" in url_lower
         or "challenge/captcha" in url_lower
@@ -233,6 +364,7 @@ def diagnose_google_login_state(
         or (
             "accounts.google.com" in url_lower
             and "challenge" in url_lower
+            and not is_known_non_captcha
             and "google.com/recaptcha/" in html_lower
         )
     ):
@@ -311,38 +443,15 @@ def diagnose_google_login_state(
             needs_manual=True,
         )
 
-    # 6. 手机短信/语音验证
-    if (
-        "challenge/iap" in url_lower
-        or "challenge/ipp" in url_lower
-        or "challenge/sms" in url_lower
-        or "confirm your phone number" in haystack
-        or "get a verification code" in haystack
-        or "获取验证码" in haystack
-    ):
-        return LoginOutcome(
-            success=False,
-            reason="Google 要求手机/短信验证，请打开远程桌面 (noVNC) 手动完成验证后点击“继续登录”",
-            error_code="manual_verification_required",
-            step="challenge",
-            url=clean_url,
-            needs_manual=True,
-        )
-
-    # 7. 设备推送确认
-    if "challenge/dp" in url_lower or "challenge/az" in url_lower:
-        return LoginOutcome(
-            success=False,
-            reason="Google 要求在已登录设备/手机上确认本次登录，请打开远程桌面 (noVNC) 切换其他验证方式或在设备上确认",
-            error_code="manual_verification_required",
-            step="challenge",
-            url=clean_url,
-            needs_manual=True,
-        )
-
-    # 8. 2FA / TOTP 验证页
-    if "challenge/totp" in url_lower or "challenge/ootp" in url_lower:
-        if "wrong code" in haystack or "验证码有误" in haystack or "代码不正确" in haystack:
+    # 6. 2FA / TOTP 验证页（须在短信验证之前判断，避免被 "Get a verification code from the Google Authenticator app" 误命中）
+    if "challenge/totp" in url_lower:
+        if (
+            "wrong code" in haystack
+            or "invalid code" in haystack
+            or "验证码有误" in haystack
+            or "代码不正确" in haystack
+            or "驗證碼有誤" in haystack
+        ):
             return LoginOutcome(
                 success=False,
                 reason="2FA (TOTP) 验证码校验失败，请检查 TOTP 密钥或容器系统时间，也可在远程桌面 (noVNC) 手动输入",
@@ -360,19 +469,74 @@ def diagnose_google_login_state(
                 url=clean_url,
                 needs_manual=True,
             )
+        return None
 
-    # 9. 其他需要人工选择或确认的 challenge 页（如备用邮箱/安全密钥/选择页）
+    # 7. 设备推送确认
+    if "challenge/dp" in url_lower or "challenge/az" in url_lower:
+        return LoginOutcome(
+            success=False,
+            reason="Google 要求在已登录设备/手机上确认本次登录，请打开远程桌面 (noVNC) 切换其他验证方式或在设备上确认",
+            error_code="manual_verification_required",
+            step="challenge",
+            url=clean_url,
+            needs_manual=True,
+        )
+
+    # 8. 验证方式选择页（须在短信验证之前判断，避免页面内 Authenticator 选项文本误命中短信关键词）
+    if is_selection_challenge_url(url_lower):
+        return LoginOutcome(
+            success=False,
+            reason="Google 需要选择二次验证方式（未能自动切换至 2FA 验证器），请打开远程桌面 (noVNC) 手动选择验证方式",
+            error_code="manual_verification_required",
+            step="challenge",
+            url=clean_url,
+            needs_manual=True,
+        )
+
+    # 9. 手机短信/语音验证（排除 Google Authenticator 文案误命中）
+    is_authenticator_hint = any(
+        kw in haystack
+        for kw in (
+            "google authenticator",
+            "authenticator app",
+            "身份验证器",
+            "身份驗證器",
+            "验证器应用",
+            "驗證器應用程式",
+        )
+    )
+    if (
+        "challenge/iap" in url_lower
+        or "challenge/ipp" in url_lower
+        or "challenge/sms" in url_lower
+        or "confirm your phone number" in haystack
+        or (
+            not is_authenticator_hint
+            and ("get a verification code" in haystack or "获取验证码" in haystack)
+        )
+    ):
+        return LoginOutcome(
+            success=False,
+            reason="Google 要求手机/短信验证，请打开远程桌面 (noVNC) 手动完成验证后点击“继续登录”",
+            error_code="manual_verification_required",
+            step="challenge",
+            url=clean_url,
+            needs_manual=True,
+        )
+
+    # 10. 其他需要人工选择或确认的 challenge 页（如通行密钥/离线安全码/备用邮箱/安全密钥）
     if any(marker in url_lower for marker in (
-        "challenge/selection",
         "challenge/kpe",
         "challenge/kpp",
         "challenge/sk",
+        "challenge/pk",
         "challenge/bc",
         "challenge/ipe",
+        "challenge/ootp",
     )):
         return LoginOutcome(
             success=False,
-            reason="Google 需要额外的二次验证（如备用邮箱/验证方式选择），请打开远程桌面 (noVNC) 手动完成验证",
+            reason="Google 需要额外的二次验证（如通行密钥/安全码/备用邮箱），请打开远程桌面 (noVNC) 手动完成验证",
             error_code="manual_verification_required",
             step="challenge",
             url=clean_url,
@@ -380,6 +544,27 @@ def diagnose_google_login_state(
         )
 
     return None
+
+
+_MYACCOUNT_INTERSTITIAL_PATH_MARKERS = (
+    "/verification/",
+    "/interstitials/",
+    "/signin/v2/",
+)
+
+
+def _is_myaccount_interstitial_url(url: str) -> bool:
+    """判断是否为 myaccount.google.com 下的登录拦截/引导页（尚未真正完成登录）。"""
+    host, path = _url_host_path(url)
+    if host != "myaccount.google.com" and not host.endswith(".myaccount.google.com"):
+        return False
+    if any(marker in path for marker in _MYACCOUNT_INTERSTITIAL_PATH_MARKERS):
+        return True
+    if path == "/intro" or path.startswith("/intro/"):
+        return True
+    # 仅查看真实 path；Selfie/Verification 页面常把 accounts.google.com/ServiceLogin
+    # 放在 next 查询参数里，绝不能因此把 accounts.google.com 的账号选择页误判成引导页。
+    return "/servicelogin" in path
 
 
 def _wait_for_login_success(page, email: str, timeout: float = 20.0,
@@ -396,45 +581,77 @@ def _wait_for_login_success(page, email: str, timeout: float = 20.0,
     deadline = time.monotonic() + max(0.0, timeout)
 
     def _snapshot() -> tuple[str, str]:
+        check_active_cancel()
         try:
             url = safe_url(page)
+        except CancelledError:
+            raise
         except Exception:
             url = ""
         try:
             html = (page.html or "").casefold()
+        except CancelledError:
+            raise
         except Exception:
             html = ""
         return url.casefold(), html
 
     def _is_success(url: str, html: str) -> bool:
+        if _is_myaccount_interstitial_url(url):
+            return False
         # 页面明确带目标账号身份时，myaccount 主页/子页均可视为成功。
         has_identity = any(candidate in html for candidate in identity_candidates)
+        host, path = _url_host_path(url)
+        is_signinoptions = (
+            host == "myaccount.google.com" and "/signinoptions/" in path
+        )
         is_account_page = (
-            "myaccount.google.com" in url
-            and "account/about" not in url
-            and "signin" not in url
-            and "sessionexpired" not in url
+            host == "myaccount.google.com"
+            and "account/about" not in path
+            and (is_signinoptions or "signin" not in path)
+            and "sessionexpired" not in path
         )
         if is_account_page and (has_identity or not raw_target):
             return True
 
         # 登录完成后的 Google 页面有时不是 myaccount（例如首页/服务页），
         # 但页面 HTML 会包含目标账号身份。排除登录和验证中的 URL。
+        if _is_google_identifier_url(url) or _is_account_chooser_url(url):
+            return False
         return (
-            "google.com" in url
+            _is_google_host(host)
             and has_identity
-            and not any(marker in url for marker in
-                        ("/signin", "challenge", "sessionexpired",
-                         "rotatecookiespage"))
+            and not any(
+                marker in path
+                for marker in (
+                    "/signin",
+                    "servicelogin",
+                    "challenge",
+                    "sessionexpired",
+                    "rotatecookiespage",
+                    "speedbump/",
+                )
+            )
         )
 
     while True:
+        check_active_cancel()
         url, html = _snapshot()
         if _is_success(url, html):
             return True
         if time.monotonic() >= deadline:
             break
-        time.sleep(min(max(0.05, poll_interval), max(0.0, deadline - time.monotonic())))
+        sleep_active_cancel(min(max(0.05, poll_interval), max(0.0, deadline - time.monotonic())))
+
+    # 若当前明确停留在登录后引导/拦截页或 speedbump 页，不得用头像元素误判已登录。
+    last_url, _ = _snapshot()
+    if (
+        _is_myaccount_interstitial_url(last_url)
+        or _is_account_chooser_url(last_url)
+        or _is_google_identifier_url(last_url)
+        or "speedbump/" in _url_host_path(last_url)[1]
+    ):
+        return False
 
     # 最后的可见账号菜单检查，兼容页面 HTML 暂未包含邮箱但已完成登录的情况。
     try:
@@ -443,6 +660,8 @@ def _wait_for_login_success(page, email: str, timeout: float = 20.0,
             or safe_ele(page, "img.gb_q", timeout=1)
             or safe_ele(page, 'css:a[href*="SignOutOptions"]', timeout=1)
         )
+    except CancelledError:
+        raise
     except Exception:
         avatar = None
     return bool(avatar)
@@ -451,12 +670,18 @@ def _wait_for_login_success(page, email: str, timeout: float = 20.0,
 _LOGIN_SKIP_LABELS = (
     "以后再说",
     "稍后再说",
+    "以後再說",
+    "稍後再說",
     "暂不设置",
     "现在不设置",
+    "暫不設定",
+    "跳过",
+    "跳過",
     "Not now",
     "Maybe later",
     "Remind me later",
     "Skip",
+    "No thanks",
 )
 
 
@@ -465,6 +690,7 @@ def _click_login_skip(page) -> str:
 
     单独用元素定位容易受页面刚刷新、按钮由 c-wiz 延迟挂载影响；这里用实时
     DOM 扫描并按可见性过滤。Passkey 引导页使用 "以后再说" / "Not now"。
+    同时兼容 Google Material/Wiz 的 <div class="VfPpkd-LgbsSe" jsname="LgbsSe"> 按钮。
     """
     labels = json.dumps(_LOGIN_SKIP_LABELS, ensure_ascii=False)
     js = r"""
@@ -472,17 +698,52 @@ def _click_login_skip(page) -> str:
       var wanted = labels.map(function(value) {
         return String(value).trim().toLowerCase();
       });
-      var nodes = document.querySelectorAll(
-        'button, a, [role="button"], [jsname][role="link"]'
-      );
-      for (var i = 0; i < nodes.length; i++) {
-        var node = nodes[i];
-        if (!node.getClientRects().length) continue;
-        if (node.getAttribute('aria-disabled') === 'true' || node.disabled) continue;
-        var text = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (wanted.indexOf(text.toLowerCase()) !== -1) {
-          node.click();
-          return text;
+      function isVisible(el) {
+        if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+        if (el.getAttribute('aria-disabled') === 'true' || el.disabled) return false;
+        var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (style && (style.visibility === 'hidden' || style.display === 'none' || style.pointerEvents === 'none')) {
+          return false;
+        }
+        return true;
+      }
+      function normalizedText(el) {
+        return String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      }
+      function triggerClick(el) {
+        try {
+          if (el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' });
+        } catch (e) {}
+        try {
+          var tag = (el.tagName || '').toUpperCase();
+          if (tag !== 'BUTTON' && tag !== 'A') {
+            el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+            el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+          }
+        } catch (e) {}
+        el.click();
+      }
+      var selectorGroups = [
+        'button, a, [role="button"], [role="link"], [jsname][role="link"], [jsname="LgbsSe"], .VfPpkd-LgbsSe',
+        '[jsaction*="click:"]'
+      ];
+      for (var g = 0; g < selectorGroups.length; g++) {
+        var nodes = document.querySelectorAll(selectorGroups[g]);
+        var matched = null;
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          if (!isVisible(node)) continue;
+          var text = normalizedText(node);
+          if (wanted.indexOf(text.toLowerCase()) !== -1) {
+            if (!matched || matched.contains(node)) {
+              matched = node;
+            }
+          }
+        }
+        if (matched) {
+          var matchedText = normalizedText(matched);
+          triggerClick(matched);
+          return matchedText;
         }
       }
       return '';
@@ -492,16 +753,162 @@ def _click_login_skip(page) -> str:
     surfaces = [page]
     try:
         surfaces.extend(page.get_frames() or [])
+    except CancelledError:
+        raise
     except Exception:
         pass
     for surface in surfaces:
+        check_active_cancel()
         try:
             clicked = str(surface.run_js(js) or "").strip()
             if clicked:
                 return clicked
+        except CancelledError:
+            raise
         except Exception:
             continue
     return ""
+
+
+_ACCOUNT_SWITCH_LABELS = (
+    "Use another account",
+    "Add another account",
+    "使用其他账号",
+    "添加其他账号",
+    "使用其他帳戶",
+    "新增其他帳戶",
+    "Utiliser un autre compte",
+    "Anderes Konto verwenden",
+    "Usar otra cuenta",
+    "Utilizar outra conta",
+    "別のアカウントを使用",
+    "다른 계정 사용",
+    "Gunakan akun lain",
+    "Dùng tài khoản khác",
+    "Использовать другой аккаунт",
+    "Başka bir hesap kullan",
+    "ใช้บัญชีอื่น",
+)
+
+
+def _select_or_switch_account_on_chooser(
+    page,
+    email: str,
+    *,
+    switch_only: bool = False,
+) -> str:
+    """在 Google 账号选择页选择目标账号，或点击“使用其他账号”。
+
+    返回 ``selected`` / ``use_another`` / 空字符串。账号项即使显示 Signed out
+    也可以点击，点击后 Google 会进入该账号的密码或邮箱登录步骤。
+    """
+    candidates = json.dumps(
+        sorted(_email_identity_candidates(email)),
+        ensure_ascii=False,
+    )
+    labels = json.dumps(_ACCOUNT_SWITCH_LABELS, ensure_ascii=False)
+    switch_only_js = "true" if switch_only else "false"
+    js = r"""
+    return (function(candidates, labels, switchOnly) {
+      var wanted = candidates.map(function(value) {
+        return String(value).trim().toLowerCase();
+      });
+      var switchLabels = labels.map(function(value) {
+        return String(value).trim().toLowerCase();
+      });
+      function isVisible(el) {
+        if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+        if (el.getAttribute('aria-disabled') === 'true' || el.disabled) return false;
+        var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (style && (style.visibility === 'hidden' || style.display === 'none' || style.pointerEvents === 'none')) {
+          return false;
+        }
+        return true;
+      }
+      function normalizedText(el) {
+        return String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      }
+      function triggerClick(el) {
+        try {
+          if (el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' });
+        } catch (e) {}
+        try {
+          var tag = (el.tagName || '').toUpperCase();
+          if (tag !== 'BUTTON' && tag !== 'A') {
+            el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+            el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+          }
+        } catch (e) {}
+        el.click();
+      }
+      if (!switchOnly) {
+        var identities = document.querySelectorAll('[data-identifier]');
+        for (var i = 0; i < identities.length; i++) {
+          var identity = identities[i];
+          if (!isVisible(identity)) continue;
+          var value = String(identity.getAttribute('data-identifier') || '').trim().toLowerCase();
+          if (wanted.indexOf(value) !== -1) {
+            triggerClick(identity);
+            return 'selected';
+          }
+        }
+      }
+      var selectors = 'button, a, [role="button"], [role="link"]';
+      var nodes = document.querySelectorAll(selectors);
+      var matched = null;
+      for (var j = 0; j < nodes.length; j++) {
+        var node = nodes[j];
+        if (!isVisible(node)) continue;
+        var text = normalizedText(node).toLowerCase();
+        var aria = String(node.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (switchLabels.indexOf(text) !== -1 || switchLabels.indexOf(aria) !== -1) {
+          if (!matched || matched.contains(node)) matched = node;
+        }
+      }
+      if (matched) {
+        triggerClick(matched);
+        return 'use_another';
+      }
+      return '';
+    })(__ACC_ACCOUNT_CANDIDATES__, __ACC_ACCOUNT_SWITCH_LABELS__, __ACC_SWITCH_ONLY__)
+    """.replace("__ACC_ACCOUNT_CANDIDATES__", candidates).replace(
+        "__ACC_ACCOUNT_SWITCH_LABELS__", labels
+    ).replace("__ACC_SWITCH_ONLY__", switch_only_js)
+
+    surfaces = [page]
+    try:
+        surfaces.extend(page.get_frames() or [])
+    except CancelledError:
+        raise
+    except Exception:
+        pass
+    for surface in surfaces:
+        check_active_cancel()
+        try:
+            action = str(surface.run_js(js) or "").strip()
+            if action:
+                return action
+        except CancelledError:
+            raise
+        except Exception:
+            continue
+    return ""
+
+
+def _wait_for_account_chooser_transition(
+    page,
+    timeout: float = 8.0,
+) -> tuple[str, str, str]:
+    """等待账号选择页完成异步跳转，避免刚点账号就抢先点“使用其他账号”。"""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        check_active_cancel()
+        url, html, text = _page_text_snapshot(page)
+        if not _is_account_chooser_url(url) or _has_password_input(page):
+            return url, html, text
+        if time.monotonic() >= deadline:
+            return url, html, text
+        sleep_active_cancel(0.35)
 
 
 def _finish_login_challenges(
@@ -512,49 +919,18 @@ def _finish_login_challenges(
     timeout: float = 25.0,
     cancel_token=None,
 ) -> bool:
-    """轮询登录后的 TOTP 与可跳过引导页，直到登录成功或超时。
+    """轮询登录后的二验切换、TOTP 与可跳过引导页，直到登录成功或超时。
 
-    Google 在密码提交后可能异步跳到 Passkey 引导页；用户要求全部可跳过项
-    直接点“以后再说”/“Not now”。同时兼容 TOTP 页面延迟出现。
+    Google 在密码提交后可能先落到手机推送等非 TOTP 二验页，或异步跳到 Passkey 引导页；
+    这里复用 _finish_login_with_diagnosis 统一完成自动切换 2FA 与跳过可跳过引导页。
     """
-    deadline = time.monotonic() + timeout
-    last_totp_at = 0.0
-    last_totp_url = ""
-
-    while time.monotonic() < deadline:
-        if cancel_token:
-            cancel_token.check()
-        if _wait_for_login_success(page, email, timeout=0):
-            return True
-
-        url = safe_url(page)
-        if (
-            totp_secret
-            and "challenge" in url.casefold()
-            and (url != last_totp_url or time.monotonic() - last_totp_at >= 12)
-        ):
-            totp_input = safe_ele(
-                page,
-                'css:input[autocomplete="one-time-code"], input[type="tel"]',
-                timeout=0.2,
-                retries=1,
-            )
-            if totp_input and enter_totp(page, totp_secret, timeout=3):
-                last_totp_at = time.monotonic()
-                last_totp_url = url
-                logger.info("登录 TOTP 已提交: %s", url)
-                wait_page_stable(page, timeout=10)
-                continue
-
-        skipped = _click_login_skip(page)
-        if skipped:
-            logger.info("跳过登录中间页按钮: %s (%s)", skipped, url)
-            time.sleep(0.8)
-            wait_page_stable(page, timeout=8)
-            continue
-
-        time.sleep(0.5)
-    return _wait_for_login_success(page, email, timeout=0)
+    return _finish_login_with_diagnosis(
+        page,
+        email,
+        totp_secret,
+        timeout=timeout,
+        cancel_token=cancel_token,
+    ).success
 
 
 @dataclass
@@ -564,6 +940,17 @@ class BrowserInstance:
     page: object = field(default=None, repr=False)
     data_dir: str = ""
     cookies: dict = field(default_factory=dict)
+    account_id: int | None = None
+    pid: int | None = None
+    port: int | None = None
+    state: BrowserInstanceState = "idle"
+    active_ops: int = 0
+    created_at: float = field(default_factory=time.time)
+    last_active_at: float = field(default_factory=time.time)
+    manual_since: float | None = None
+    manual_reason: str = ""
+    task_count: int = 0
+    last_action: str = ""
 
 
 class BrowserManager:
@@ -571,6 +958,9 @@ class BrowserManager:
 
     def __init__(self):
         self._instances: dict[int, BrowserInstance] = {}
+        self._state_lock = threading.RLock()
+        self._allocated_ports: set[int] = set()
+        self._launching_profiles: set[int] = set()
         self._storage_lock = threading.Lock()
         self._post_stop_tasks: set[asyncio.Task] = set()
         PROFILES_DIR.mkdir(parents=True, exist_ok=True)
@@ -625,35 +1015,28 @@ class BrowserManager:
 
     @staticmethod
     def _process_alive(pid: int | None) -> bool:
-        """检测 PID 对应的进程是否存活 (POSIX: signal 0 探测)
+        """检测 PID 对应的进程是否存活（POSIX signal 0 + /proc 僵尸状态 Z/X 过滤）
 
         已知边界: 仅校验 PID 当前对应一个活进程, 无法区分是否为原浏览器进程。
         极端场景 (浏览器死亡 + OS 将相同 PID 复用给其他进程) 下会误判为存活。
         实际触发概率极低, 当前实现接受该边界条件。后续如需更严格校验,
         可引入 psutil.Process(pid).create_time() 比对启动时刻。
         """
-        if not pid or pid <= 0:
-            return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # 进程存在但无权发送信号, 视为存活
-            return True
-        except OSError:
-            return False
+        return is_pid_alive(pid)
 
     @staticmethod
     def _instance_pid(instance: BrowserInstance | None) -> int | None:
         """安全提取 instance 对应的浏览器进程 PID, 不可访问返回 None"""
-        if not instance or not instance.page:
+        if not instance:
             return None
-        try:
-            return instance.page.process_id
-        except Exception:
-            return None
+        if instance.page is not None:
+            try:
+                pid = instance.page.process_id
+                if pid:
+                    return pid
+            except Exception:
+                pass
+        return instance.pid
 
     @classmethod
     def _check_alive(cls, instance: BrowserInstance | None) -> bool:
@@ -665,11 +1048,74 @@ class BrowserManager:
         """向 PID 发送 SIGTERM 强制退出, 成功返回 True"""
         if not pid or pid <= 0:
             return False
+        current_pid = os.getpid()
+        tree_pids = [
+            p for p in list_process_tree_pids(pid) if p > 1 and p != current_pid
+        ]
+        if not tree_pids:
+            tree_pids = [pid] if pid != current_pid else []
+        sent_any = False
+        for target_pid in reversed(tree_pids):
+            try:
+                os.kill(target_pid, signal.SIGTERM)
+                sent_any = True
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+        return sent_any
+
+    @staticmethod
+    def _terminate_process_tree(pid: int | None) -> dict[str, list[int]]:
+        """优雅退出并兜底 SIGKILL 整棵 Chromium 进程树。"""
+        return terminate_process_tree(pid, graceful_timeout=2.5, kill_timeout=1.5)
+
+    @staticmethod
+    def _is_port_available(port: int) -> bool:
         try:
-            os.kill(pid, signal.SIGTERM)
-            return True
-        except (ProcessLookupError, PermissionError, OSError):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", port))
+                return True
+        except OSError:
             return False
+
+    def _allocate_port(self) -> int:
+        """分配一个未被占用的本地调试端口（线程安全，支持在 _state_lock 内重入调用）。"""
+        import random
+
+        with self._state_lock:
+            for _ in range(64):
+                candidate = random.randint(BROWSER_PORT_MIN, BROWSER_PORT_MAX)
+                if candidate in self._allocated_ports:
+                    continue
+                if self._is_port_available(candidate):
+                    self._allocated_ports.add(candidate)
+                    return candidate
+            for candidate in range(BROWSER_PORT_MIN, BROWSER_PORT_MAX + 1):
+                if candidate not in self._allocated_ports and self._is_port_available(candidate):
+                    self._allocated_ports.add(candidate)
+                    return candidate
+        raise RuntimeError("没有可用的本地浏览器调试端口")
+
+    def _release_port(self, port: int | None) -> None:
+        if port is not None:
+            with self._state_lock:
+                self._allocated_ports.discard(port)
+
+    @staticmethod
+    def _clear_account_job(account_id: int | None) -> None:
+        """浏览器停止或退出后清理该账号的托管自动化任务快照（保留运行中的纯 HTTP 任务）。"""
+        if account_id is None:
+            return
+        try:
+            from services.automation.job_manager import automation_job_manager
+
+            automation_job_manager.clear_account(account_id)
+        except Exception as exc:
+            logger.debug(
+                "[browser] 清理账号自动化任务快照失败 (account_id=%s): %s",
+                account_id,
+                exc,
+            )
 
     def prune_dead_instances(self) -> list[int]:
         """剔除所有进程已退出的僵尸 instance, 返回被清理的 profile_id 列表
@@ -681,15 +1127,27 @@ class BrowserManager:
         socket 通信, 进程不在了会卡到 socket 超时。直接丢弃 instance 引用,
         让 GC 回收即可。
         """
+        with self._state_lock:
+            snapshot = list(self._instances.items())
+
         dead: list[int] = [
             profile_id
-            for profile_id in list(self._instances.keys())
-            if not self._check_alive(self._instances.get(profile_id))
+            for profile_id, instance in snapshot
+            if not self._check_alive(instance)
         ]
 
-        for profile_id in dead:
-            self._instances.pop(profile_id, None)
-            logger.info(f"[browser] 清理僵尸 instance: profile_id={profile_id}")
+        cleared_account_ids: list[int] = []
+        with self._state_lock:
+            for profile_id in dead:
+                inst = self._instances.pop(profile_id, None)
+                if inst and inst.port is not None:
+                    self._allocated_ports.discard(inst.port)
+                if inst and inst.account_id is not None:
+                    cleared_account_ids.append(inst.account_id)
+                logger.info(f"[browser] 清理僵尸 instance: profile_id={profile_id}")
+
+        for account_id in cleared_account_ids:
+            self._clear_account_job(account_id)
 
         return dead
 
@@ -706,8 +1164,13 @@ class BrowserManager:
         cleared_dead: list[int] = []
         killed_pids: list[int] = []
 
-        for profile_id in list(self._instances.keys()):
-            instance = self._instances.pop(profile_id, None)
+        with self._state_lock:
+            popped = list(self._instances.items())
+            self._instances.clear()
+            self._allocated_ports.clear()
+            self._launching_profiles.clear()
+
+        for profile_id, instance in popped:
             pid = self._instance_pid(instance)
 
             if self._process_alive(pid):
@@ -716,6 +1179,7 @@ class BrowserManager:
                     killed_pids.append(pid)
             else:
                 cleared_dead.append(profile_id)
+            self._clear_account_job(instance.account_id)
 
         logger.info(
             f"[browser] force_clear_all: 清空 {len(cleared_alive)} 个存活 instance "
@@ -729,25 +1193,33 @@ class BrowserManager:
         }
 
     def is_running(self, profile_id: int) -> bool:
-        instance = self._instances.get(profile_id)
+        with self._state_lock:
+            instance = self._instances.get(profile_id)
         if instance is None:
             return False
         if self._check_alive(instance):
             return True
         # 僵尸 instance 自动清理
-        self._instances.pop(profile_id, None)
+        with self._state_lock:
+            popped = self._instances.pop(profile_id, None)
+            if popped and popped.port is not None:
+                self._allocated_ports.discard(popped.port)
+        if popped is not None:
+            self._clear_account_job(popped.account_id)
         logger.info(f"[browser] is_running 探测到僵尸 instance, 已清理: profile_id={profile_id}")
         return False
 
     def get_running_ids(self) -> list[int]:
         self.prune_dead_instances()
-        return list(self._instances.keys())
+        with self._state_lock:
+            return list(self._instances.keys())
 
     def find_profile_id_by_page(self, page) -> int | None:
         """根据 DrissionPage 实例反查 profile_id, 找不到返回 None。"""
-        for pid, inst in self._instances.items():
-            if inst.page is page:
-                return pid
+        with self._state_lock:
+            for pid, inst in self._instances.items():
+                if inst.page is page:
+                    return pid
         return None
 
     @staticmethod
@@ -760,80 +1232,581 @@ class BrowserManager:
         from services.runtime_config import get_bool
         return get_bool("auto_clean_storage")
 
-    async def launch(self, profile, *, headless: bool | None = None) -> BrowserInstance:
-        """启动 DrissionPage 浏览器实例
+    @staticmethod
+    def _get_max_concurrent_browsers() -> int:
+        from services.runtime_config import get_int
+        return get_int("max_concurrent_browsers", default=3, min_value=1, max_value=10)
+
+    @staticmethod
+    def _get_idle_timeout_seconds() -> float:
+        from services.runtime_config import get_int
+        minutes = get_int("browser_idle_timeout_minutes", default=10, min_value=0, max_value=120)
+        return float(minutes * 60)
+
+    @staticmethod
+    def _get_manual_wait_seconds() -> float:
+        from services.runtime_config import get_int
+        minutes = get_int("browser_manual_wait_minutes", default=20, min_value=5, max_value=120)
+        return float(minutes * 60)
+
+    @staticmethod
+    def _get_max_rss_bytes() -> int:
+        from services.runtime_config import get_int
+        mb = get_int("browser_max_rss_mb", default=1200, min_value=0, max_value=8192)
+        return mb * 1024 * 1024
+
+    def acquire_activity(self, profile_id: int | None, action: str = "") -> bool:
+        """标记浏览器正在执行自动化任务，防止并发淘汰或空闲回收误杀。"""
+        if not profile_id:
+            return False
+        cleaned_action = (action or "").strip()
+        with self._state_lock:
+            inst = self._instances.get(profile_id)
+            if inst is None:
+                return False
+            inst.active_ops += 1
+            inst.state = "busy"
+            inst.manual_since = None
+            inst.manual_reason = ""
+            inst.last_active_at = time.time()
+            inst.task_count += 1
+            if cleaned_action:
+                inst.last_action = cleaned_action
+            return True
+
+    def release_activity(
+        self,
+        profile_id: int | None,
+        *,
+        needs_manual: bool = False,
+        manual_reason: str = "",
+    ) -> None:
+        """释放浏览器自动化占用；若需人工在 noVNC 接管则转入 waiting_manual 保护态。"""
+        if not profile_id:
+            return
+        now = time.time()
+        with self._state_lock:
+            inst = self._instances.get(profile_id)
+            if inst is None:
+                return
+            inst.active_ops = max(0, inst.active_ops - 1)
+            inst.last_active_at = now
+            if inst.active_ops > 0:
+                inst.state = "busy"
+            elif needs_manual:
+                inst.state = "waiting_manual"
+                inst.manual_since = now
+                inst.manual_reason = (manual_reason or "").strip()[:120]
+            else:
+                inst.state = "idle"
+                inst.manual_since = None
+                inst.manual_reason = ""
+
+    def mark_waiting_manual(self, profile_id: int | None, reason: str = "") -> bool:
+        """显式标记实例等待人工在 noVNC 中操作（延长回收宽限期）。"""
+        if not profile_id:
+            return False
+        now = time.time()
+        with self._state_lock:
+            inst = self._instances.get(profile_id)
+            if inst is None:
+                return False
+            if inst.active_ops <= 0:
+                inst.state = "waiting_manual"
+                inst.manual_since = now
+                inst.manual_reason = (reason or "").strip()[:120]
+            inst.last_active_at = now
+            return True
+
+    def touch_activity(self, profile_id: int | None) -> bool:
+        """刷新浏览器活跃时间戳（如用户点击聚焦/操作远程桌面）。"""
+        if not profile_id:
+            return False
+        now = time.time()
+        with self._state_lock:
+            inst = self._instances.get(profile_id)
+            if inst is None:
+                return False
+            inst.last_active_at = now
+            if inst.state == "waiting_manual":
+                inst.manual_since = now
+            return True
+
+    def touch_activity_by_account(self, account_id: int | None) -> bool:
+        """按 account_id 刷新其运行中浏览器的活跃时间戳（如打开/保存付款资料弹窗）。"""
+        if not account_id:
+            return False
+        now = time.time()
+        touched = False
+        with self._state_lock:
+            for inst in self._instances.values():
+                if inst.account_id == account_id:
+                    inst.last_active_at = now
+                    if inst.state == "waiting_manual":
+                        inst.manual_since = now
+                    touched = True
+        return touched
+
+    def _save_instance_cookies_best_effort(self, instance: BrowserInstance) -> bool:
+        """回收关闭前尽力将当前 Google Cookies 落库，避免登录态丢失。"""
+        if not instance.account_id or not instance.page:
+            return False
+        try:
+            from services.automation.persistence import save_browser_cookies
+
+            return bool(save_browser_cookies(instance.account_id, instance.profile_id))
+        except Exception as exc:
+            logger.debug(
+                "[browser] 回收前保存 cookies 失败 (profile_id=%s, account_id=%s): %s",
+                instance.profile_id,
+                instance.account_id,
+                exc,
+            )
+            return False
+
+    def _select_eviction_candidate(self, *, now_ts: float | None = None) -> int | None:
+        """按 LRU 选出一个可安全腾位的浏览器（优先 idle，其次超时的 waiting_manual）。"""
+        now = time.time() if now_ts is None else now_ts
+        manual_limit = self._get_manual_wait_seconds()
+        idle_candidates: list[tuple[float, int]] = []
+        expired_manual: list[tuple[float, int]] = []
+        with self._state_lock:
+            for pid, inst in self._instances.items():
+                if inst.active_ops > 0 or inst.state == "busy":
+                    continue
+                if inst.state == "idle":
+                    idle_candidates.append((inst.last_active_at, pid))
+                elif inst.state == "waiting_manual":
+                    since = inst.manual_since if inst.manual_since is not None else inst.last_active_at
+                    if (now - since) >= manual_limit:
+                        expired_manual.append((since, pid))
+        if idle_candidates:
+            idle_candidates.sort(key=lambda item: item[0])
+            return idle_candidates[0][1]
+        if expired_manual:
+            expired_manual.sort(key=lambda item: item[0])
+            return expired_manual[0][1]
+        return None
+
+    async def _evict_one_idle_browser(self, *, now_ts: float | None = None) -> int | None:
+        """保存 Cookies 并关闭最久未使用的空闲浏览器，腾出一个并发槽位。"""
+        candidate_id = self._select_eviction_candidate(now_ts=now_ts)
+        if candidate_id is None:
+            return None
+        with self._state_lock:
+            inst = self._instances.get(candidate_id)
+        if inst is None or inst.active_ops > 0 or inst.state == "busy":
+            return None
+        logger.info("[browser] 并发/内存压力触发 LRU 自动回收空闲浏览器: profile_id=%s", candidate_id)
+        await asyncio.to_thread(self._save_instance_cookies_best_effort, inst)
+        try:
+            await self.stop(candidate_id, auto_clean=True)
+        except RuntimeError:
+            return None
+        return candidate_id
+
+    def _trim_extra_tabs_sync(self, instance: BrowserInstance) -> int:
+        """关闭空闲浏览器的多余后台标签页（仅保留 1 个主标签页）以降低渲染内存。"""
+        if not instance.page or instance.active_ops > 0 or instance.state != "idle":
+            return 0
+        try:
+            tab_ids = list(getattr(instance.page, "tab_ids", []) or [])
+            if len(tab_ids) <= 1:
+                return 0
+            closed = 0
+            for tab_id in tab_ids[1:]:
+                try:
+                    tab = instance.page.get_tab(tab_id)
+                    if tab is not None:
+                        tab.close()
+                        closed += 1
+                except Exception:
+                    continue
+            return closed
+        except Exception:
+            return 0
+
+    async def reclaim_idle_browsers(
+        self,
+        *,
+        force_pressure: bool = False,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """巡检并回收超时空闲、单实例 RSS 超限、老化或人工等待超时的浏览器。"""
+        now = time.time() if now_ts is None else now_ts
+        pruned_dead = self.prune_dead_instances()
+
+        idle_timeout = self._get_idle_timeout_seconds()
+        manual_timeout = self._get_manual_wait_seconds()
+        max_rss_bytes = self._get_max_rss_bytes()
+
+        effective_idle_timeout = (
+            max(60.0, idle_timeout / 2.0) if (force_pressure and idle_timeout > 0) else idle_timeout
+        )
+
+        with self._state_lock:
+            snapshot = list(self._instances.values())
+
+        to_reclaim: list[tuple[BrowserInstance, str]] = []
+        to_trim: list[BrowserInstance] = []
+        for inst in snapshot:
+            if inst.active_ops > 0 or inst.state == "busy":
+                continue
+            if inst.state == "waiting_manual":
+                since = inst.manual_since if inst.manual_since is not None else inst.last_active_at
+                if (now - since) >= manual_timeout:
+                    to_reclaim.append((inst, "manual_timeout"))
+                continue
+
+            idle_elapsed = max(0.0, now - inst.last_active_at)
+            if effective_idle_timeout > 0 and idle_elapsed >= effective_idle_timeout:
+                to_reclaim.append((inst, "pressure_idle" if force_pressure else "idle_timeout"))
+                continue
+
+            # 刚结束任务短时间内（正常水位下默认 60s）不做 RSS / 老化回收，避免打断连续操作（如登录后立刻切区）
+            allow_non_timeout_reclaim = force_pressure or idle_elapsed >= BROWSER_RECLAIM_MIN_IDLE_SECONDS
+
+            if max_rss_bytes > 0 and allow_non_timeout_reclaim:
+                pid = self._instance_pid(inst)
+                rss = await asyncio.to_thread(get_process_tree_rss_bytes, pid) if pid else 0
+                if rss >= max_rss_bytes:
+                    to_reclaim.append((inst, "rss_limit"))
+                    continue
+
+            if allow_non_timeout_reclaim and (
+                inst.task_count >= BROWSER_AGED_MAX_TASKS
+                or (now - inst.created_at) >= BROWSER_AGED_MAX_LIFETIME_SECONDS
+            ):
+                to_reclaim.append((inst, "aged"))
+                continue
+
+            to_trim.append(inst)
+
+        reclaimed_ids: list[int] = []
+        reasons: dict[int, str] = {}
+        for inst, reason in to_reclaim:
+            with self._state_lock:
+                current = self._instances.get(inst.profile_id)
+                if current is None or current.active_ops > 0 or current.state == "busy":
+                    continue
+            logger.info(
+                "[browser] 自动回收空闲浏览器: profile_id=%s, reason=%s",
+                inst.profile_id,
+                reason,
+            )
+            await asyncio.to_thread(self._save_instance_cookies_best_effort, inst)
+            try:
+                await self.stop(inst.profile_id, auto_clean=True)
+                reclaimed_ids.append(inst.profile_id)
+                reasons[inst.profile_id] = reason
+            except RuntimeError:
+                continue
+
+        trimmed_tabs = 0
+        for inst in to_trim:
+            trimmed_tabs += await asyncio.to_thread(self._trim_extra_tabs_sync, inst)
+
+        return {
+            "reclaimed_profile_ids": reclaimed_ids,
+            "reclaimed_count": len(reclaimed_ids),
+            "reasons": reasons,
+            "pruned_dead": pruned_dead,
+            "trimmed_tabs": trimmed_tabs,
+        }
+
+    def get_pool_summary(self) -> dict[str, Any]:
+        """返回当前浏览器池占用、各实例状态/RSS 与容器内存水位摘要。"""
+        self.prune_dead_instances()
+        now = time.time()
+        max_concurrent = self._get_max_concurrent_browsers()
+        with self._state_lock:
+            launching_count = len(self._launching_profiles)
+            snapshot = list(self._instances.values())
+
+        instances_info: list[dict[str, Any]] = []
+        busy_count = 0
+        waiting_manual_count = 0
+        idle_count = 0
+        for inst in snapshot:
+            pid = self._instance_pid(inst)
+            rss_bytes = get_process_tree_rss_bytes(pid) if pid else 0
+            if inst.state == "busy" or inst.active_ops > 0:
+                state: BrowserInstanceState = "busy"
+                busy_count += 1
+            elif inst.state == "waiting_manual":
+                state = "waiting_manual"
+                waiting_manual_count += 1
+            else:
+                state = "idle"
+                idle_count += 1
+            instances_info.append(
+                {
+                    "profile_id": inst.profile_id,
+                    "account_id": inst.account_id,
+                    "state": state,
+                    "pid": pid,
+                    "rss_bytes": rss_bytes,
+                    "rss_mb": round(rss_bytes / (1024 * 1024), 1) if rss_bytes > 0 else 0.0,
+                    "idle_seconds": max(0, int(now - inst.last_active_at)),
+                    "task_count": inst.task_count,
+                    "manual_reason": inst.manual_reason,
+                }
+            )
+
+        memory = get_memory_snapshot().to_dict()
+        return {
+            "running_count": len(instances_info),
+            "launching_count": launching_count,
+            "max_concurrent": max_concurrent,
+            "busy_count": busy_count,
+            "waiting_manual_count": waiting_manual_count,
+            "idle_count": idle_count,
+            "instances": instances_info,
+            "memory": memory,
+        }
+
+    async def launch(
+        self,
+        profile,
+        *,
+        headless: bool | None = None,
+        wait_timeout: float = 0.0,
+        cancel_token=None,
+    ) -> BrowserInstance:
+        """启动 DrissionPage 浏览器实例（带全局并发池控制、LRU 空闲腾位、内存水位线与线程安全锁）。
 
         Args:
             profile: BrowserProfile ORM 对象或 profile_id
             headless: 强制指定无头模式, None 则读取数据库设置
+            wait_timeout: 并发槽位占满时最多等待秒数（0 表示不排队立即报错）
+            cancel_token: 可选取消令牌，等待槽位期间响应取消
         """
         from models.orm import BrowserProfile
+
         profile_id = profile.id if isinstance(profile, BrowserProfile) else profile
+        account_id = getattr(profile, "account_id", None) if not isinstance(profile, int) else None
         account_email = ""
         if hasattr(profile, "account") and profile.account:
             account_email = profile.account.email
+            if account_id is None:
+                account_id = getattr(profile.account, "id", None)
 
-        if self.is_running(profile_id):
-            raise RuntimeError(f"Profile {profile_id} 已在运行中")
+        self.prune_dead_instances()
+        with self._state_lock:
+            if profile_id in self._instances or profile_id in self._launching_profiles:
+                raise RuntimeError(f"Profile {profile_id} 已在运行中")
 
-        data_dir = self._get_data_dir(profile_id, account_email)
-        use_headless = headless if headless is not None else self._is_headless_mode()
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        reserved_port: int | None = None
 
-        # 每个实例使用独立随机端口，避免接管已有浏览器
-        import random
-        port = random.randint(BROWSER_PORT_MIN, BROWSER_PORT_MAX)
-        co = build_chromium_options(
-            port,
-            data_dir,
-            profile,
-            headless=use_headless,
-        )
+        async def _wait_slot_step(seconds: float = 0.5) -> None:
+            if cancel_token is None:
+                await asyncio.sleep(seconds)
+                return
+            if getattr(cancel_token, "is_cancelled", False):
+                raise CancelledError("操作已取消")
+            if not hasattr(cancel_token, "add_callback"):
+                await asyncio.sleep(min(seconds, 0.1))
+                return
+            loop = asyncio.get_running_loop()
+            wake_event = asyncio.Event()
 
-        page = WebPage(chromium_options=co)
+            def _wake() -> None:
+                try:
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(wake_event.set)
+                except RuntimeError:
+                    pass
 
-        # 若配置了自定义时区，通过 CDP 覆盖浏览器时区，避免与代理地区或 UTC 冲突。
-        timezone = (getattr(profile, "timezone", "") or "").strip()
-        if timezone:
+            unreg = cancel_token.add_callback(_wake)
             try:
-                page.run_cdp("Emulation.setTimezoneOverride", timezoneId=timezone)
-            except Exception as exc:
-                logger.debug("设置浏览器时区覆盖失败 (%s): %s", timezone, exc)
+                if getattr(cancel_token, "is_cancelled", False):
+                    raise CancelledError("操作已取消")
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=seconds)
+                except TimeoutError:
+                    pass
+            finally:
+                unreg()
+            if getattr(cancel_token, "is_cancelled", False):
+                raise CancelledError("操作已取消")
 
-        instance = BrowserInstance(
-            profile_id=profile_id,
-            page=page,
-            data_dir=str(data_dir),
-        )
-        self._instances[profile_id] = instance
-        logger.info(f"Browser launched: profile_id={profile_id}")
-        return instance
+        while True:
+            if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                raise CancelledError("操作已取消")
+
+            mem = get_memory_snapshot()
+            if mem.available and mem.pressure_level in ("high", "critical"):
+                evicted_mem = await self._evict_one_idle_browser()
+                if evicted_mem is not None:
+                    continue
+                if mem.pressure_level == "critical":
+                    if time.monotonic() >= deadline:
+                        avail_mb = mem.available_bytes / (1024 * 1024)
+                        raise BrowserPoolFullError(
+                            f"容器可用内存已达临界水位 ({mem.usage_percent:.0f}%，"
+                            f"剩余 {avail_mb:.0f} MB)，暂无法启动新浏览器；"
+                            f"请等待当前任务结束或关闭不需要的浏览器",
+                            error_code="memory_pressure",
+                        )
+                    await _wait_slot_step(0.5)
+                    continue
+
+            max_browsers = self._get_max_concurrent_browsers()
+            reserved = False
+            in_use = 0
+            with self._state_lock:
+                if profile_id in self._instances or profile_id in self._launching_profiles:
+                    raise RuntimeError(f"Profile {profile_id} 已在运行中")
+                in_use = len(self._instances) + len(self._launching_profiles)
+                if in_use < max_browsers:
+                    self._launching_profiles.add(profile_id)
+                    try:
+                        reserved_port = self._allocate_port()
+                    except Exception:
+                        self._launching_profiles.discard(profile_id)
+                        raise
+                    reserved = True
+            if reserved:
+                break
+
+            evicted = await self._evict_one_idle_browser()
+            if evicted is not None:
+                continue
+
+            if time.monotonic() >= deadline:
+                raise BrowserPoolFullError(
+                    f"浏览器并发数已达上限 ({in_use}/{max_browsers})，"
+                    f"当前所有实例都在执行任务或等待人工验证，请稍候或在系统设置中调高上限",
+                    error_code="browser_pool_full",
+                )
+            await _wait_slot_step(0.5)
+
+        assert reserved_port is not None
+        try:
+            if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                raise CancelledError("操作已取消")
+            data_dir = self._get_data_dir(profile_id, account_email)
+            use_headless = headless if headless is not None else self._is_headless_mode()
+            co = build_chromium_options(
+                reserved_port,
+                data_dir,
+                profile,
+                headless=use_headless,
+            )
+            timezone = (getattr(profile, "timezone", "") or "").strip()
+
+            def _launch_sync():
+                created_page = WebPage(chromium_options=co)
+                if timezone:
+                    try:
+                        created_page.run_cdp("Emulation.setTimezoneOverride", timezoneId=timezone)
+                    except Exception as exc:
+                        logger.debug("设置浏览器时区覆盖失败 (%s): %s", timezone, exc)
+                launched_pid = None
+                try:
+                    launched_pid = created_page.process_id
+                except Exception:
+                    launched_pid = None
+                if launched_pid:
+                    set_process_tree_oom_score_adj(launched_pid, CHROMIUM_OOM_SCORE_ADJ)
+                return created_page, launched_pid
+
+            page, launched_pid = await asyncio.to_thread(_launch_sync)
+            if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                try:
+                    await asyncio.to_thread(page.quit)
+                except Exception:
+                    pass
+                if launched_pid:
+                    self._terminate_process_tree(launched_pid)
+                raise CancelledError("操作已取消")
+            now = time.time()
+            instance = BrowserInstance(
+                profile_id=profile_id,
+                page=page,
+                data_dir=str(data_dir),
+                account_id=account_id,
+                pid=launched_pid,
+                port=reserved_port,
+                state="idle",
+                created_at=now,
+                last_active_at=now,
+            )
+            with self._state_lock:
+                self._launching_profiles.discard(profile_id)
+                self._instances[profile_id] = instance
+            logger.info(
+                "Browser launched: profile_id=%s, pid=%s, port=%s",
+                profile_id,
+                launched_pid,
+                reserved_port,
+            )
+            return instance
+        except Exception:
+            with self._state_lock:
+                self._launching_profiles.discard(profile_id)
+                self._allocated_ports.discard(reserved_port)
+            raise
 
     def focus_window(self, profile_id: int) -> bool:
         """将指定 profile 的浏览器窗口置顶聚焦，便于在 noVNC 远程桌面中操作。"""
         if not self.is_running(profile_id):
             return False
-        instance = self._instances.get(profile_id)
+        with self._state_lock:
+            instance = self._instances.get(profile_id)
         if not instance or not instance.page:
+            return False
+        self.touch_activity(profile_id)
+        page = self._ensure_live_page(instance)
+        if not page:
             return False
 
         focused = False
         try:
-            instance.page.run_cdp("Page.bringToFront")
+            page.run_cdp("Page.bringToFront")
             focused = True
         except Exception as exc:
             logger.debug("CDP Page.bringToFront 失败 (profile_id=%s): %s", profile_id, exc)
+
+        auth_popup_tab = None
+        if hasattr(page, "get_tabs"):
+            try:
+                main_tab_id = getattr(page, "tab_id", None)
+                for tab in page.get_tabs():
+                    if main_tab_id and getattr(tab, "tab_id", None) == main_tab_id:
+                        continue
+                    tab_url = ""
+                    try:
+                        tab_url = str(getattr(tab, "url", "") or "").casefold()
+                    except Exception:
+                        tab_url = ""
+                    if "accounts.google.com" in tab_url:
+                        auth_popup_tab = tab
+                        break
+            except Exception as exc:
+                logger.debug("扫描认证弹窗 tab 失败 (profile_id=%s): %s", profile_id, exc)
 
         pid = self._instance_pid(instance)
         if pid and shutil.which("xdotool"):
             try:
                 res = subprocess.run(
-                    ["xdotool", "search", "--pid", str(pid)],
+                    ["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
                     capture_output=True,
                     text=True,
                     timeout=3,
                     check=False,
                 )
                 window_ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+                if not window_ids:
+                    res = subprocess.run(
+                        ["xdotool", "search", "--pid", str(pid)],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    window_ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
                 if window_ids:
                     subprocess.run(
                         ["xdotool", "windowactivate", "--sync", window_ids[-1]],
@@ -845,6 +1818,14 @@ class BrowserManager:
                     focused = True
             except Exception as exc:
                 logger.debug("xdotool 激活窗口失败 (profile_id=%s, pid=%s): %s", profile_id, pid, exc)
+
+        # 若当前打开着 Google 重验证弹窗，最后将其置顶，防止被主窗口遮挡在后面
+        if auth_popup_tab is not None and hasattr(auth_popup_tab, "run_cdp"):
+            try:
+                auth_popup_tab.run_cdp("Page.bringToFront")
+                focused = True
+            except Exception as exc:
+                logger.debug("置顶认证弹窗失败 (profile_id=%s): %s", profile_id, exc)
 
         return focused
 
@@ -892,17 +1873,60 @@ class BrowserManager:
         self._post_stop_tasks.add(task)
         task.add_done_callback(self._post_stop_tasks.discard)
 
-    async def stop(self, profile_id: int, *, auto_clean: bool = True) -> None:
-        """停止浏览器实例"""
-        instance = self._instances.pop(profile_id, None)
+    async def stop(
+        self,
+        profile_id: int,
+        *,
+        auto_clean: bool = True,
+        save_cookies: bool = False,
+        clear_account_job: bool = True,
+    ) -> None:
+        """停止浏览器实例（先 CDP 优雅退出，超时或残留则对整棵 Chromium 进程树 SIGTERM/SIGKILL 兜底）。"""
+        with self._state_lock:
+            instance = self._instances.get(profile_id)
         if not instance:
             raise RuntimeError(f"Profile {profile_id} 未在运行")
 
+        if save_cookies:
+            await asyncio.to_thread(self._save_instance_cookies_best_effort, instance)
+
+        with self._state_lock:
+            instance = self._instances.pop(profile_id, None)
+        if not instance:
+            return
+
+        pid = self._instance_pid(instance)
         try:
             if instance.page:
-                instance.page.quit()
-        except Exception as e:
-            logger.warning(f"Error closing browser: {e}")
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(instance.page.quit),
+                        timeout=PAGE_QUIT_TIMEOUT_SECONDS,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "[browser] page.quit() 超时 (profile_id=%s, pid=%s)，转入进程树强杀兜底",
+                        profile_id,
+                        pid,
+                    )
+                except Exception as e:
+                    logger.warning(f"Error closing browser: {e}")
+
+            if pid and self._process_alive(pid):
+                term_res = await asyncio.to_thread(self._terminate_process_tree, pid)
+                if term_res.get("killed_pids") or term_res.get("remaining_pids"):
+                    logger.info(
+                        "[browser] 进程树兜底回收完成 (profile_id=%s, pid=%s): %s",
+                        profile_id,
+                        pid,
+                        term_res,
+                    )
+        finally:
+            reap_child_pid(pid)
+            self._release_port(instance.port)
+
+        if clear_account_job:
+            self._clear_account_job(instance.account_id)
 
         logger.info(f"Browser stopped: profile_id={profile_id}")
         if auto_clean:
@@ -912,7 +1936,9 @@ class BrowserManager:
         for task in list(self._post_stop_tasks):
             task.cancel()
         self._post_stop_tasks.clear()
-        for profile_id in list(self._instances.keys()):
+        with self._state_lock:
+            profile_ids = list(self._instances.keys())
+        for profile_id in profile_ids:
             try:
                 await self.stop(profile_id, auto_clean=False)
             except Exception as e:
@@ -926,14 +1952,196 @@ class BrowserManager:
         """
         if not self.is_running(profile_id):
             return {"status": "stopped", "profile_id": profile_id}
-        return {"status": "running", "profile_id": profile_id}
+        with self._state_lock:
+            inst = self._instances.get(profile_id)
+            state = inst.state if inst else "idle"
+            manual_reason = inst.manual_reason if inst else ""
+        return {
+            "status": "running",
+            "profile_id": profile_id,
+            "state": state,
+            "manual_reason": manual_reason,
+        }
 
     def get_instance(self, profile_id: int) -> BrowserInstance | None:
-        return self._instances.get(profile_id)
+        with self._state_lock:
+            return self._instances.get(profile_id)
+
+    @staticmethod
+    def _is_page_tab_alive(page) -> bool:
+        """快速判断 page 当前绑定的标签页是否仍然存活可用。"""
+        if page is None:
+            return False
+        if is_page_tab_dead(page):
+            return False
+        if hasattr(page, "url"):
+            try:
+                _ = page.url
+            except Exception as exc:
+                if is_disconnected_error(exc):
+                    return False
+        return True
+
+    @staticmethod
+    def _activate_best_cdp_tab(port: int, last_action: str = "") -> str | None:
+        """通过本地 CDP HTTP 选出最关键的存活标签页并激活置前。"""
+        tabs = fetch_cdp_tabs(port)
+        if tabs is None:
+            return None
+        if not tabs:
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{int(port)}/json/new?about:blank",
+                    method="PUT",
+                )
+                with urllib.request.urlopen(req, timeout=1.0):
+                    pass
+                tabs = fetch_cdp_tabs(port) or []
+            except Exception:
+                return None
+        best = select_primary_tab(tabs, last_action=last_action)
+        if best is None or not best.tab_id:
+            return None
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{int(port)}/json/activate/{best.tab_id}",
+                timeout=0.8,
+            ):
+                pass
+        except Exception as exc:
+            logger.debug("[browser] CDP 激活目标标签失败 (port=%s, tab=%s): %s", port, best.tab_id, exc)
+        return best.tab_id
+
+    @staticmethod
+    def _connect_page_on_port(port: int, old_page=None):
+        """清理旧 DrissionPage 缓存引用并在同一调试端口上重连到存活标签页。"""
+        from DrissionPage import ChromiumPage
+
+        old_browser = getattr(old_page, "_browser", None) or getattr(old_page, "browser", None)
+        old_browser_id = getattr(old_browser, "id", None)
+        if old_page is not None and hasattr(old_page, "disconnect"):
+            try:
+                old_page.disconnect()
+            except Exception:
+                pass
+
+        target_addr = f"127.0.0.1:{int(port)}"
+        for key in list(ChromiumPage._PAGES.keys()):
+            cached = ChromiumPage._PAGES.get(key)
+            cached_browser = getattr(cached, "_browser", None)
+            if key == old_browser_id or getattr(cached_browser, "address", None) == target_addr:
+                ChromiumPage._PAGES.pop(key, None)
+
+        co = ChromiumOptions().set_local_port(int(port))
+        return WebPage(chromium_options=co)
+
+    def _ensure_live_page(self, instance: BrowserInstance | None):
+        """确保 instance.page 绑定到存活标签页；若旧 Tab 已关闭则自动重绑到当前存活 Tab。"""
+        if instance is None or instance.page is None:
+            return None
+        if self._is_page_tab_alive(instance.page):
+            return instance.page
+        if not instance.port or not self._check_alive(instance):
+            return instance.page
+
+        logger.warning(
+            "[browser] 检测到旧标签页已关闭/断连，尝试自动重绑存活标签页 (profile_id=%s, port=%s)",
+            instance.profile_id,
+            instance.port,
+        )
+        try:
+            self._activate_best_cdp_tab(instance.port, instance.last_action)
+            new_page = self._connect_page_on_port(instance.port, old_page=instance.page)
+            new_pid = None
+            try:
+                new_pid = getattr(new_page, "process_id", None)
+            except Exception:
+                new_pid = None
+            with self._state_lock:
+                if self._instances.get(instance.profile_id) is instance:
+                    instance.page = new_page
+                    if new_pid:
+                        instance.pid = new_pid
+            new_url = ""
+            try:
+                new_url = _sanitize_url_for_display(str(getattr(new_page, "url", "") or ""))
+            except Exception:
+                new_url = ""
+            logger.info(
+                "[browser] 自动重绑存活标签页成功 (profile_id=%s, port=%s, tab_id=%s, url=%s)",
+                instance.profile_id,
+                instance.port,
+                getattr(new_page, "tab_id", ""),
+                new_url,
+            )
+            return new_page
+        except Exception as exc:
+            logger.warning(
+                "[browser] 自动重绑存活标签页失败 (profile_id=%s, port=%s): %s",
+                instance.profile_id,
+                instance.port,
+                exc,
+            )
+            return instance.page
 
     def get_page(self, profile_id: int):
-        instance = self._instances.get(profile_id)
-        return instance.page if instance else None
+        with self._state_lock:
+            instance = self._instances.get(profile_id)
+        if not instance:
+            return None
+        return self._ensure_live_page(instance)
+
+    def inspect_page_state(self, profile_id: int) -> dict[str, Any]:
+        """实时识别指定 profile 浏览器的当前页面与所处业务流程（只读、零副作用）。"""
+        running = self.is_running(profile_id)
+        with self._state_lock:
+            inst = self._instances.get(profile_id) if running else None
+            account_id = inst.account_id if inst else None
+            port = inst.port if inst else None
+            page = inst.page if inst else None
+            last_action = inst.last_action if inst else ""
+            browser_state = inst.state if inst else "stopped"
+            manual_reason = inst.manual_reason if inst else ""
+        state = inspect_browser_instance(
+            profile_id=profile_id,
+            account_id=account_id,
+            port=port,
+            page=page,
+            last_action=last_action,
+            running=bool(running and inst is not None),
+        )
+        payload = state.to_dict()
+        payload["browser_state"] = browser_state if (running and inst is not None) else "stopped"
+        payload["manual_reason"] = manual_reason if (running and inst is not None) else ""
+        return payload
+
+    def inspect_page_state_by_account(self, account_id: int) -> dict[str, Any]:
+        """按 account_id 实时识别运行中浏览器的当前页面与所处业务流程。"""
+        matched_profile_id: int | None = None
+        with self._state_lock:
+            candidates = [
+                pid
+                for pid, inst in self._instances.items()
+                if inst.account_id == account_id
+            ]
+        for pid in candidates:
+            if self.is_running(pid):
+                matched_profile_id = pid
+                break
+        if matched_profile_id is not None:
+            return self.inspect_page_state(matched_profile_id)
+        state = inspect_browser_instance(
+            profile_id=None,
+            account_id=account_id,
+            port=None,
+            page=None,
+            last_action="",
+            running=False,
+        )
+        payload = state.to_dict()
+        payload["browser_state"] = "stopped"
+        payload["manual_reason"] = ""
+        return payload
 
     def get_cookies(self, profile_id: int) -> dict[str, str]:
         """从浏览器实例提取 Google 域的 cookies
@@ -942,8 +2150,12 @@ class BrowserManager:
         其次 accounts.google.com, 再次 .google.com。
         同名 cookie 高优先级域覆盖低优先级域。
         """
-        instance = self._instances.get(profile_id)
+        with self._state_lock:
+            instance = self._instances.get(profile_id)
         if not instance or not instance.page:
+            return {}
+        page = self._ensure_live_page(instance)
+        if not page:
             return {}
 
         def _domain_priority(domain: str) -> int:
@@ -957,7 +2169,7 @@ class BrowserManager:
 
         cookies = {}
         priorities = {}
-        for c in instance.page.cookies(all_domains=True):
+        for c in page.cookies(all_domains=True):
             if isinstance(c, dict):
                 name, value, domain = c.get("name") or "", c.get("value") or "", c.get("domain") or ""
             else:
@@ -1563,7 +2775,7 @@ def _wait_for_password_or_blocker(
 
         if time.monotonic() >= deadline:
             return "timeout", None
-        time.sleep(min(0.4, max(0.0, deadline - time.monotonic())))
+        sleep_active_cancel(min(0.4, max(0.0, deadline - time.monotonic())), cancel_token)
 
 
 def _finish_login_with_diagnosis(
@@ -1572,12 +2784,32 @@ def _finish_login_with_diagnosis(
     totp_secret: str = "",
     *,
     timeout: float = 25.0,
+    on_step: Callable[[str, str, str], None] | None = None,
     cancel_token=None,
 ) -> LoginOutcome:
-    """处理密码提交后的 TOTP / Passkey 跳过 / 重定向，并在阻塞时返回明确原因。"""
-    deadline = time.monotonic() + timeout
+    """处理密码提交后的二验自动切 2FA / TOTP / Passkey 跳过 / 重定向，并在阻塞时返回明确原因。"""
+    def _emit(name: str, status: str, message: str = "") -> None:
+        if on_step:
+            try:
+                on_step(name, status, message)
+            except Exception:
+                pass
+
+    now_start = time.monotonic()
+    deadline = now_start + timeout
+    max_deadline = now_start + max(timeout, 45.0)
     last_totp_at = 0.0
     last_totp_url = ""
+    last_try_another_at = 0.0
+    last_try_another_url = ""
+    try_another_attempts = 0
+    selection_try_another_urls: set[str] = set()
+    last_select_auth_at = 0.0
+    last_select_auth_url = ""
+    select_auth_attempts = 0
+    last_skip_at = 0.0
+    last_skip_url = ""
+    skip_attempts_on_url = 0
     manual_blocker_since: float | None = None
     manual_blocker: LoginOutcome | None = None
     has_totp = bool(totp_secret)
@@ -1590,53 +2822,135 @@ def _finish_login_with_diagnosis(
 
         url, html, text = _page_text_snapshot(page)
         url_lower = url.casefold()
+        now = time.monotonic()
 
-        # 优先尝试提交 TOTP（包含 challenge/selection 选择 Authenticator）
-        if (
-            has_totp
-            and "challenge" in url_lower
-            and (url != last_totp_url or time.monotonic() - last_totp_at >= 12)
-        ):
-            totp_input = safe_ele(
-                page,
-                'css:input[autocomplete="one-time-code"], input[type="tel"]',
-                timeout=0.2,
-                retries=1,
-            )
-            can_select_auth = "challenge/selection" in url_lower and any(
-                kw in (text or html).casefold()
-                for kw in ("authenticator", "验证器")
-            )
-            if (totp_input or can_select_auth) and enter_totp(page, totp_secret, timeout=3):
-                last_totp_at = time.monotonic()
-                last_totp_url = url
-                manual_blocker_since = None
-                manual_blocker = None
-                logger.info("登录 TOTP 已提交: %s", _sanitize_url_for_display(url))
-                wait_page_stable(page, timeout=10)
-                continue
-
-        skipped = _click_login_skip(page)
-        if skipped:
-            manual_blocker_since = None
-            manual_blocker = None
-            logger.info("跳过登录中间页按钮: %s (%s)", skipped, _sanitize_url_for_display(url))
-            time.sleep(0.8)
-            wait_page_stable(page, timeout=8)
-            continue
-
-        diagnosed = diagnose_google_login_state(
+        pre_diagnosed = diagnose_google_login_state(
             url,
             html,
             text,
             has_totp=has_totp,
             phase="challenge",
         )
+        if pre_diagnosed is not None and pre_diagnosed.error_code in {
+            "invalid_credentials",
+            "captcha_required",
+            "login_rejected",
+        }:
+            return pre_diagnosed
+
+        # 优先在已配置 TOTP 密钥时自动切换非 2FA 二验 → 选择 Google Authenticator → 提交 6 位验证码
+        if has_totp and "challenge" in url_lower:
+            if is_selection_challenge_url(url_lower):
+                can_select = select_auth_attempts < 3 and (
+                    url_lower != last_select_auth_url or now - last_select_auth_at >= 3.0
+                )
+                if can_select:
+                    if select_authenticator_option(page, timeout=2.0):
+                        select_auth_attempts += 1
+                        last_select_auth_at = time.monotonic()
+                        last_select_auth_url = url_lower
+                        manual_blocker_since = None
+                        manual_blocker = None
+                        deadline = min(max_deadline, max(deadline, time.monotonic() + 12.0))
+                        _emit("选择 2FA 验证方式", "info", "已选择 Google Authenticator")
+                        logger.info("登录选择页已选中 Google Authenticator: %s", _sanitize_url_for_display(url))
+                        next_url = safe_url(page)
+                        if is_totp_input_page(page, next_url) and enter_totp(page, totp_secret, timeout=3):
+                            last_totp_at = time.monotonic()
+                            last_totp_url = next_url.casefold()
+                            deadline = min(max_deadline, max(deadline, time.monotonic() + 12.0))
+                            _emit("提交 2FA 验证码", "ok", "已提交 Google Authenticator 验证码")
+                            logger.info("登录 TOTP 已提交: %s", _sanitize_url_for_display(next_url))
+                            wait_page_stable(page, timeout=10)
+                        continue
+                    if (
+                        try_another_attempts < 3
+                        and url_lower not in selection_try_another_urls
+                        and (url_lower != last_try_another_url or now - last_try_another_at >= 3.5)
+                    ):
+                        if click_try_another_way(page):
+                            try_another_attempts += 1
+                            last_try_another_at = time.monotonic()
+                            last_try_another_url = url_lower
+                            selection_try_another_urls.add(url_lower)
+                            manual_blocker_since = None
+                            manual_blocker = None
+                            deadline = min(max_deadline, max(deadline, time.monotonic() + 12.0))
+                            _emit("切换 2FA 验证", "info", "当前列表未显示验证器，继续点击 Try another way")
+                            logger.info("登录选择页未见 Authenticator，已点击 Try another way (%s)", _sanitize_url_for_display(url))
+                            continue
+
+            elif is_switchable_challenge_url(url_lower):
+                can_switch = try_another_attempts < 3 and (
+                    url_lower != last_try_another_url or now - last_try_another_at >= 3.5
+                )
+                if can_switch and click_try_another_way(page):
+                    try_another_attempts += 1
+                    last_try_another_at = time.monotonic()
+                    last_try_another_url = url_lower
+                    manual_blocker_since = None
+                    manual_blocker = None
+                    deadline = min(max_deadline, max(deadline, time.monotonic() + 12.0))
+                    _emit("切换 2FA 验证", "info", "检测到非 2FA 二次验证，已点击 Try another way")
+                    logger.info("非 2FA 二验页已点击 Try another way: %s", _sanitize_url_for_display(url))
+                    continue
+
+            elif is_totp_input_page(page, url_lower):
+                if url_lower != last_totp_url or now - last_totp_at >= 12.0:
+                    if enter_totp(page, totp_secret, timeout=3):
+                        last_totp_at = time.monotonic()
+                        last_totp_url = url_lower
+                        manual_blocker_since = None
+                        manual_blocker = None
+                        deadline = min(max_deadline, max(deadline, time.monotonic() + 12.0))
+                        _emit("提交 2FA 验证码", "ok", "已提交 Google Authenticator 验证码")
+                        logger.info("登录 TOTP 已提交: %s", _sanitize_url_for_display(url))
+                        wait_page_stable(page, timeout=10)
+                        continue
+
+        if url_lower != last_skip_url:
+            skip_attempts_on_url = 0
+        can_skip = skip_attempts_on_url < 3 and (
+            url_lower != last_skip_url or now - last_skip_at >= 2.0
+        )
+        if can_skip:
+            skipped = _click_login_skip(page)
+            if skipped:
+                skip_attempts_on_url += 1
+                last_skip_at = time.monotonic()
+                last_skip_url = url_lower
+                manual_blocker_since = None
+                manual_blocker = None
+                deadline = min(max_deadline, max(deadline, time.monotonic() + 12.0))
+                _emit("跳过登录后引导页", "info", skipped)
+                logger.info("跳过登录中间页按钮: %s (%s)", skipped, _sanitize_url_for_display(url))
+                sleep_active_cancel(0.8, cancel_token)
+                wait_page_stable(page, timeout=8)
+                continue
+
+        # 刚点击完 Try another way 或 Google Authenticator，仍在页面跳转缓冲期内时不提前判阻断
+        in_switch_transition = has_totp and (
+            (
+                last_try_another_at > 0
+                and url_lower == last_try_another_url
+                and not is_selection_challenge_url(url_lower)
+                and try_another_attempts < 3
+                and now - last_try_another_at < 3.5
+            )
+            or (
+                last_select_auth_at > 0
+                and url_lower == last_select_auth_url
+                and select_auth_attempts < 3
+                and now - last_select_auth_at < 3.0
+            )
+        )
+        if in_switch_transition:
+            sleep_active_cancel(0.5, cancel_token)
+            continue
+
+        diagnosed = pre_diagnosed
         if diagnosed is not None:
-            # 密码错误、账号停用、reCAPTCHA、明确拒绝可立即返回；其他 challenge 给 2.5s 缓冲避开瞬时跳转
-            if diagnosed.error_code in {"invalid_credentials", "captcha_required", "login_rejected"}:
-                return diagnosed
-            now = time.monotonic()
+            # 其他 challenge 给 2.5s 缓冲避开瞬时跳转
             if manual_blocker_since is None or (manual_blocker and manual_blocker.error_code != diagnosed.error_code):
                 manual_blocker_since = now
                 manual_blocker = diagnosed
@@ -1646,7 +2960,7 @@ def _finish_login_with_diagnosis(
             manual_blocker_since = None
             manual_blocker = None
 
-        time.sleep(0.5)
+        sleep_active_cancel(0.5, cancel_token)
 
     if _wait_for_login_success(page, email, timeout=0):
         return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(safe_url(page)))
@@ -1701,7 +3015,11 @@ def login_with_detail(
     cur_url, cur_html, cur_text = _page_text_snapshot(page)
     cur_url_lower = cur_url.casefold()
     cur_html_lower = cur_html.casefold()
-    cur_has_identity = any(candidate in cur_html_lower for candidate in identity_candidates)
+    cur_text_lower = cur_text.casefold()
+    cur_has_identity = any(
+        candidate in cur_html_lower or candidate in cur_text_lower
+        for candidate in identity_candidates
+    )
 
     if _wait_for_login_success(page, email, timeout=0):
         logger.info("账号当前已在登录态, email=%s", email)
@@ -1709,39 +3027,113 @@ def login_with_detail(
         return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(cur_url))
 
     resume_stage = ""
-    if "accounts.google.com" in cur_url_lower and "sessionexpired" not in cur_url_lower:
+    login_entry_ready = False
+    chooser_selected = False
+
+    # Google 有已保存账号时会先进入 accounts.google.com/accountchooser。
+    # 这不是登录后验证页；必须点击目标账号或“使用其他账号”，否则后续会一直空等。
+    if _is_account_chooser_url(cur_url_lower):
+        chooser_action = _select_or_switch_account_on_chooser(page, email)
+        if chooser_action:
+            _emit("选择登录账号", "ok", f"已处理账号选择页（{chooser_action}）")
+            cur_url, cur_html, cur_text = _wait_for_account_chooser_transition(page)
+            cur_url_lower = cur_url.casefold()
+            cur_html_lower = cur_html.casefold()
+            cur_text_lower = cur_text.casefold()
+            chooser_selected = chooser_action == "selected"
+            if _wait_for_login_success(page, email, timeout=0):
+                _emit("选择登录账号", "ok", "账号已自动登录")
+                return LoginOutcome(
+                    success=True,
+                    reason=f"登录成功: {email}",
+                    url=_sanitize_url_for_display(cur_url),
+                )
+
+        # 点击目标账号后仍留在选择页时，改为明确进入“使用其他账号”的邮箱流程。
+        if _is_account_chooser_url(cur_url_lower):
+            switch_action = _select_or_switch_account_on_chooser(
+                page,
+                email,
+                switch_only=True,
+            )
+            if switch_action:
+                _emit("选择登录账号", "info", "改为使用其他账号登录")
+                chooser_selected = False
+                cur_url, cur_html, cur_text = _wait_for_account_chooser_transition(page)
+                cur_url_lower = cur_url.casefold()
+                cur_html_lower = cur_html.casefold()
+                cur_text_lower = cur_text.casefold()
+                if _wait_for_login_success(page, email, timeout=0):
+                    _emit("选择登录账号", "ok", "账号已自动登录")
+                    return LoginOutcome(
+                        success=True,
+                        reason=f"登录成功: {email}",
+                        url=_sanitize_url_for_display(cur_url),
+                    )
+
+        cur_has_identity = chooser_selected or any(
+            candidate in cur_html_lower or candidate in cur_text_lower
+            for candidate in identity_candidates
+        )
+        login_entry_ready = _is_google_identifier_url(cur_url_lower)
+
+    cur_host, cur_path = _url_host_path(cur_url_lower)
+    if _is_myaccount_interstitial_url(cur_url_lower) and cur_path != "/intro" and not cur_path.startswith("/intro/"):
+        resume_stage = "challenge"
+        _emit("续接当前登录流程", "ok", "检测到登录后引导/验证页，尝试自动跳过")
+    elif _is_accounts_google_url(cur_url_lower) and "sessionexpired" not in cur_url_lower:
         if cur_has_identity and ("challenge/recaptcha" in cur_url_lower or "challenge/captcha" in cur_url_lower):
             diagnosed = diagnose_google_login_state(cur_url, cur_html, cur_text, has_totp=has_totp, phase="recaptcha")
             if diagnosed is not None:
                 logger.warning("当前页面仍停在人机验证: %s", diagnosed.url)
                 _emit("人机验证拦截", "fail", diagnosed.reason)
                 return diagnosed
-        if cur_has_identity and _has_password_input(page):
+        if (cur_has_identity or chooser_selected) and _has_password_input(page):
             resume_stage = "password"
             _emit("续接当前登录流程", "ok", "检测到密码输入页，跳过邮箱步骤")
-        elif cur_has_identity and any(
-            marker in cur_url_lower for marker in ("challenge/totp", "challenge/ootp", "challenge/selection")
+        elif (cur_has_identity or chooser_selected) and (
+            "challenge/totp" in cur_url_lower
+            or is_selection_challenge_url(cur_url_lower)
+            or is_switchable_challenge_url(cur_url_lower)
         ):
             resume_stage = "challenge"
             _emit("续接当前登录流程", "ok", "检测到二次验证页，继续处理")
-        elif "speedbump/" in cur_url_lower:
+        elif "speedbump/" in cur_path:
             resume_stage = "challenge"
             _emit("续接当前登录流程", "ok", "检测到登录后引导页，尝试自动跳过")
 
-    if not resume_stage:
+    if not resume_stage and not login_entry_ready:
         # 1. 检测 user-data-dir 已有会话是否有效
         _emit("检查已有会话", "info", "myaccount.google.com")
         safe_navigate(page, with_google_hl("https://myaccount.google.com/"), min_wait=2.0)
         url, html, _ = _page_text_snapshot(page)
         url_lower = url.casefold()
         html_lower = html.casefold()
-        if "myaccount.google.com" in url_lower and "account/about" not in url_lower and "signin" not in url_lower:
+        url_host, url_path = _url_host_path(url_lower)
+        if (
+            url_host == "myaccount.google.com"
+            and not _is_myaccount_interstitial_url(url_lower)
+            and "account/about" not in url_path
+            and ("/signinoptions/" in url_path or "signin" not in url_path)
+            and "sessionexpired" not in url_path
+        ):
             if any(candidate in html_lower for candidate in identity_candidates):
                 logger.info("账号已登录 (session 有效), email=%s", email)
                 _emit("检查已有会话", "ok", "复用有效会话")
                 return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(url))
             logger.info("浏览器已登录其他账号, 继续登录 %s", email)
+        elif (
+            (
+                _is_myaccount_interstitial_url(url_lower)
+                and url_path != "/intro"
+                and not url_path.startswith("/intro/")
+            )
+            or "speedbump/" in url_path
+        ):
+            resume_stage = "challenge"
+            _emit("检查已有会话", "info", "检测到登录后引导页，尝试自动跳过")
 
+    if not resume_stage and not login_entry_ready:
         if cancel_token:
             cancel_token.check()
         _emit("打开 Google 登录页", "info", "accounts.google.com/signin")
@@ -1752,6 +3144,57 @@ def login_with_detail(
             _emit("打开 Google 登录页", "ok", "已自动跳转到账号主页")
             return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(safe_url(page)))
 
+        # 已有登录 Cookie 时，/signin 仍可能跳到 accountchooser。
+        # 复用同一个选择器，避免旧逻辑只识别英文按钮而卡住。
+        signin_url, signin_html, signin_text = _page_text_snapshot(page)
+        if _is_account_chooser_url(signin_url):
+            chooser_action = _select_or_switch_account_on_chooser(page, email)
+            if chooser_action:
+                _emit("选择登录账号", "ok", f"已处理账号选择页（{chooser_action}）")
+                signin_url, signin_html, signin_text = _wait_for_account_chooser_transition(page)
+                chooser_selected = chooser_action == "selected"
+                if _wait_for_login_success(page, email, timeout=0):
+                    _emit("选择登录账号", "ok", "账号已自动登录")
+                    return LoginOutcome(
+                        success=True,
+                        reason=f"登录成功: {email}",
+                        url=_sanitize_url_for_display(signin_url),
+                    )
+
+            if _is_account_chooser_url(signin_url):
+                switch_action = _select_or_switch_account_on_chooser(
+                    page,
+                    email,
+                    switch_only=True,
+                )
+                if switch_action:
+                    _emit("选择登录账号", "info", "改为使用其他账号登录")
+                    chooser_selected = False
+                    signin_url, signin_html, signin_text = _wait_for_account_chooser_transition(page)
+
+            signin_url_lower = signin_url.casefold()
+            signin_host, signin_path = _url_host_path(signin_url_lower)
+            signin_identity = chooser_selected or any(
+                candidate in signin_html.casefold()
+                or candidate in signin_text.casefold()
+                for candidate in identity_candidates
+            )
+            if (signin_identity or chooser_selected) and _has_password_input(page):
+                resume_stage = "password"
+                _emit("选择登录账号", "ok", "已进入密码输入页")
+            elif (signin_identity or chooser_selected) and _is_accounts_google_url(signin_url_lower) and (
+                "challenge/totp" in signin_path
+                or is_selection_challenge_url(signin_url_lower)
+                or is_switchable_challenge_url(signin_url_lower)
+            ):
+                resume_stage = "challenge"
+                _emit("选择登录账号", "ok", "已进入二次验证页")
+            elif "speedbump/" in signin_path:
+                resume_stage = "challenge"
+            elif _is_google_identifier_url(signin_url_lower):
+                login_entry_ready = True
+
+    if not resume_stage:
         # 2. 输入邮箱
         email_input = safe_ele(page, SEL_EMAIL_INPUT, timeout=10)
         if not email_input:
@@ -1787,7 +3230,7 @@ def login_with_detail(
 
         _emit("输入邮箱", "info", email)
         safe_input(email_input, email, page=page)
-        time.sleep(0.5)
+        sleep_active_cancel(0.5, cancel_token)
         email_next = safe_ele(page, SEL_EMAIL_NEXT, timeout=5)
         if email_next:
             safe_click(email_next, page=page)
@@ -1861,6 +3304,7 @@ def login_with_detail(
         page,
         email,
         totp_secret,
+        on_step=_emit,
         cancel_token=cancel_token,
     )
     if outcome.success:
@@ -1895,6 +3339,7 @@ def handle_reauth_sync(page, password: str, totp_secret: str = "") -> str | None
 
     Returns: rapt token string, or None if no reauth needed
     """
+    check_active_cancel()
     url = safe_url(page)
     if "challenge" not in url and "signin" not in url:
         # 检查 URL 中是否已有 rapt
@@ -1906,12 +3351,30 @@ def handle_reauth_sync(page, password: str, totp_secret: str = "") -> str | None
 
     logger.info("密码重验证...")
 
-    # 密码
-    enter_password(page, password, timeout=5)
+    # 密码（若当前已在非密码二次验证页则跳过，避免空等 5s）
+    url_lower = url.casefold()
+    if not (
+        "challenge/totp" in url_lower
+        or is_selection_challenge_url(url_lower)
+        or is_switchable_challenge_url(url_lower)
+    ):
+        enter_password(page, password, timeout=5)
 
-    # TOTP
-    if "challenge" in safe_url(page) and totp_secret:
-        enter_totp(page, totp_secret, timeout=5)
+    # TOTP（支持非 2FA 二验自动点 Try another way → 选 Google Authenticator → 填 6 位码）
+    if totp_secret:
+        for _ in range(4):
+            check_active_cancel()
+            cur = safe_url(page)
+            if "rapt=" in cur or "challenge" not in cur.casefold():
+                break
+            action = switch_challenge_to_totp(page, totp_secret)
+            if action == "totp_submitted":
+                wait_page_stable(page, timeout=10)
+                break
+            if action in {"selected_authenticator", "clicked_try_another_way"}:
+                wait_page_stable(page, timeout=8)
+                continue
+            break
 
     # 提取 rapt
     import re
@@ -1924,5 +3387,7 @@ def handle_reauth_sync(page, password: str, totp_secret: str = "") -> str | None
 
 def get_rapt_sync(page, target_path: str, password: str, totp_secret: str = "") -> str | None:
     """导航到需要 rapt 的页面, 完成重验证, 返回 rapt token"""
+    check_active_cancel()
     safe_navigate(page, with_google_hl(f"https://myaccount.google.com{target_path}"), min_wait=2.0)
+    check_active_cancel()
     return handle_reauth_sync(page, password, totp_secret)

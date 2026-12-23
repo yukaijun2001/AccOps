@@ -13,6 +13,8 @@ import {
   LockOutlined,
   LoginOutlined,
   PoweroffOutlined,
+  SafetyOutlined,
+  ShareAltOutlined,
   StopOutlined,
   UndoOutlined,
 } from '@ant-design/icons'
@@ -27,7 +29,8 @@ import {
 } from '@/features/family/familyUtils'
 import { getAccountRegionMeta } from '@/features/region/regionUtils'
 import { isAbnormalStatus } from '@/constants/accountStatus'
-import { maskEmail } from '@/utils/mask'
+import { buildNewPasswordTooltip } from '@/features/password/passwordUtils'
+import { maskEmail, maskSecret } from '@/utils/mask'
 
 const { Text } = Typography
 
@@ -38,9 +41,12 @@ interface CreateAccountTableColumnsOptions {
   activeFamilyGroupId?: number
   browserLoading: Set<number>
   browserRunning: Set<number>
+  passwordRunning: Set<number>
   regionLoading: Set<number>
+  shareGoogleOneRunning: Set<number>
   loginFailHints: Record<number, string>
   masked: boolean
+  onChangePassword: (account: Account) => void
   onCheckRegion: (account: Account) => void
   onClearStatus: (id: number) => void
   onCopyFullAccount: (account: Account) => void
@@ -54,6 +60,7 @@ interface CreateAccountTableColumnsOptions {
   onMarkUnusable: (id: number) => void
   onNavigateFamilyGroup: (groupId: number) => void
   onOpenRemoteDesktop: (account: Account, hint?: string) => void
+  onShareGoogleOne: (account: Account) => void
   onStopBrowser: (accountId: number) => void
 }
 
@@ -61,9 +68,12 @@ export function createAccountTableColumns({
   activeFamilyGroupId,
   browserLoading,
   browserRunning,
+  passwordRunning,
   regionLoading,
+  shareGoogleOneRunning,
   loginFailHints,
   masked,
+  onChangePassword,
   onCheckRegion,
   onClearStatus,
   onCopyFullAccount,
@@ -77,6 +87,7 @@ export function createAccountTableColumns({
   onMarkUnusable,
   onNavigateFamilyGroup,
   onOpenRemoteDesktop,
+  onShareGoogleOne,
   onStopBrowser,
 }: CreateAccountTableColumnsOptions): ColumnsType<AccountTableRow> {
   return [
@@ -139,6 +150,50 @@ export function createAccountTableColumns({
               </span>
             ) : null}
           </span>
+        )
+      },
+    },
+    {
+      title: '新密码',
+      dataIndex: 'new_password',
+      key: 'new_password',
+      width: 156,
+      render: (newPassword: string | undefined, record) => {
+        if (record._rowKind === 'group-placeholder') return null
+        if (!newPassword) {
+          return <Text type="secondary" style={{ fontSize: 12 }}>-</Text>
+        }
+        const displayPassword = masked ? maskSecret(newPassword) : newPassword
+        const tip = buildNewPasswordTooltip(record.password_changed_at, masked)
+        return (
+          <Flex align="center" gap={2} style={{ minWidth: 0 }}>
+            <Tooltip title={tip}>
+              <Text
+                type="success"
+                ellipsis
+                style={{
+                  fontFamily: "'SF Mono', Consolas, monospace",
+                  fontSize: 12,
+                  cursor: 'pointer',
+                  minWidth: 0,
+                  flex: 1,
+                }}
+                onClick={() => onCopyText(newPassword, '新密码')}
+              >
+                {displayPassword}
+              </Text>
+            </Tooltip>
+            <Tooltip title="复制新密码">
+              <Button
+                aria-label="复制新密码"
+                type="text"
+                size="small"
+                icon={<CopyOutlined style={{ color: '#1677ff', fontSize: 12 }} />}
+                style={{ padding: '0 2px', flexShrink: 0 }}
+                onClick={() => onCopyText(newPassword, '新密码')}
+              />
+            </Tooltip>
+          </Flex>
         )
       },
     },
@@ -256,12 +311,15 @@ export function createAccountTableColumns({
     {
       title: '操作',
       key: 'actions',
-      width: 260,
+      width: 312,
       render: (_, record) => {
         if (record._rowKind === 'group-placeholder') return null
         const isRunning = browserRunning.has(record.id)
         const isBrowserLoading = browserLoading.has(record.id)
+        const isPasswordRunning = passwordRunning.has(record.id)
         const isRegionLoading = regionLoading.has(record.id)
+        const isShareGoogleOneRunning = shareGoogleOneRunning.has(record.id)
+        const canShareGoogleOne = Boolean(record.has_cookies) || isRunning
         const browserHint = browserActionHint(isRunning, isBrowserLoading)
         const failHint = loginFailHints[record.id]
         const regionHint = isRegionLoading
@@ -269,6 +327,11 @@ export function createAccountTableColumns({
           : record.has_cookies
             ? '纯 HTTP 检测 Google 地区（无需开浏览器）'
             : '未保存 Cookies，请先登录后再检测地区'
+        const shareGoogleOneHint = isShareGoogleOneRunning
+          ? '正在开启 Share Google One with family...'
+          : canShareGoogleOne
+            ? '开启 Share Google One with family'
+            : '未保存 Cookies 且浏览器未启动，请先登录主号后再开启共享'
 
         return (
           <Space size={0}>
@@ -317,11 +380,45 @@ export function createAccountTableColumns({
                 onClick={() => onCheckRegion(record)}
               />
             </Tooltip>
+            {record.is_family_owner ? (
+              <Tooltip title={shareGoogleOneHint}>
+                <Button
+                  aria-label="开启 Google One 家庭共享"
+                  type="text"
+                  size="small"
+                  disabled={isShareGoogleOneRunning || !canShareGoogleOne}
+                  icon={
+                    isShareGoogleOneRunning ? (
+                      <LoadingOutlined style={{ color: '#52c41a' }} />
+                    ) : (
+                      <ShareAltOutlined style={{ color: canShareGoogleOne ? '#52c41a' : '#d9d9d9' }} />
+                    )
+                  }
+                  onClick={() => onShareGoogleOne(record)}
+                />
+              </Tooltip>
+            ) : null}
             {record.password ? (
               <Tooltip title="复制密码">
                 <Button type="text" size="small" icon={<LockOutlined style={{ color: '#faad14' }} />} onClick={() => onCopyText(record.password, '密码')} />
               </Tooltip>
             ) : null}
+            <Tooltip title={isPasswordRunning ? '正在修改 Google 密码...' : '修改 Google 密码'}>
+              <Button
+                aria-label="修改密码"
+                type="text"
+                size="small"
+                disabled={isPasswordRunning}
+                icon={
+                  isPasswordRunning ? (
+                    <LoadingOutlined style={{ color: '#722ed1' }} />
+                  ) : (
+                    <SafetyOutlined style={{ color: '#722ed1' }} />
+                  )
+                }
+                onClick={() => onChangePassword(record)}
+              />
+            </Tooltip>
             {record.totp_secret ? (
               <Tooltip title="复制 2FA 验证码">
                 <Button type="text" size="small" icon={<KeyOutlined style={{ color: '#52c41a' }} />} onClick={() => onCopyTotpCode(record.totp_secret!)} />

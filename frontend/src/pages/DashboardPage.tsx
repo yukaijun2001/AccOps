@@ -121,9 +121,11 @@ const DashboardPage: React.FC = () => {
   const alerts = stats?.alerts ?? [];
   const errorAlertCount = alerts.filter((a) => a.severity === 'error').length;
   const warningAlertCount = alerts.filter((a) => a.severity === 'warning').length;
+  const queuedJobs = stats?.resources_summary?.queued_jobs ?? 0;
   const hasRuntimeActive =
     (stats?.runtime_summary?.running_jobs ?? 0) > 0 ||
-    (stats?.runtime_summary?.running_browsers ?? 0) > 0;
+    (stats?.runtime_summary?.running_browsers ?? 0) > 0 ||
+    queuedJobs > 0;
 
   return (
     <div className="fade-in dashboard-page">
@@ -169,6 +171,11 @@ const DashboardPage: React.FC = () => {
               {hasRuntimeActive && (
                 <Tag color="processing" icon={<SyncOutlined spin />} style={{ margin: 0 }}>
                   运行中
+                </Tag>
+              )}
+              {queuedJobs > 0 && (
+                <Tag color="gold" style={{ margin: 0 }}>
+                  排队 {queuedJobs}
                 </Tag>
               )}
             </>
@@ -238,9 +245,11 @@ const DashboardPage: React.FC = () => {
         <Col xs={24} lg={12}>
           <RuntimeJobsPanel
             runtime={stats?.runtime_summary ?? null}
+            resources={stats?.resources_summary ?? null}
             loading={loading}
             onNavigate={(path) => navigate(path)}
             onOpenDesktop={handleOpenDesktop}
+            onRefresh={() => loadStats({ silent: true })}
           />
         </Col>
         <Col xs={24} lg={12}>

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
+from services.automation.core.discover import discover_family_by_cookies
 from services.automation.core.family_ops import (
     accept_family_invite_sync,
     create_family_group_sync,
@@ -10,16 +11,68 @@ from services.automation.core.family_ops import (
     remove_family_member_sync,
     send_family_invite_sync,
 )
+from services.automation.core.google_one_ops import (
+    enable_google_one_family_sharing_by_cookies,
+)
 from services.automation.core.login import auto_login_sync
+from services.automation.core.password_ops import change_password_sync
 from services.automation.core.payments_ops import change_payments_country_sync
-from services.automation.types import AutomationResult, FamilyDiscoverResult
+from services.automation.types import (
+    AutomationResult,
+    CancellationToken,
+    FamilyDiscoverResult,
+    bind_cancel_token,
+    register_page_cancel_hook,
+)
 from services.browser import browser_manager
 
 
+def _extract_cancel_token(args: tuple, kwargs: dict):
+    token = kwargs.get("cancel_token")
+    if token is not None:
+        return token
+    for arg in args:
+        if isinstance(arg, CancellationToken):
+            return arg
+    return None
+
+
+def _extract_target_page(args: tuple):
+    if not args:
+        return None
+    first = args[0]
+    if first is None:
+        return None
+    if (
+        hasattr(first, "_run_cdp")
+        or hasattr(first, "stop_loading")
+        or hasattr(first, "run_js")
+    ):
+        return first
+    return None
+
+
 async def _run_sync(fn, *args, **kwargs):
-    """Run a synchronous function in the default executor."""
+    """Run a synchronous function in the default executor with cancellation propagation."""
+    cancel_token = _extract_cancel_token(args, kwargs)
+    target_page = _extract_target_page(args)
+
+    def _invoke():
+        if cancel_token is not None:
+            cancel_token.check()
+        unregister = (
+            register_page_cancel_hook(target_page, cancel_token)
+            if target_page is not None and cancel_token is not None
+            else lambda: None
+        )
+        try:
+            with bind_cancel_token(cancel_token):
+                return fn(*args, **kwargs)
+        finally:
+            unregister()
+
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
+    return await loop.run_in_executor(None, _invoke)
 
 
 def _get_page_or_fail(profile_id: int, result_cls=AutomationResult):
@@ -133,6 +186,7 @@ async def run_change_payments_country(
     password: str,
     totp_secret: str = "",
     target_country: str = "US",
+    email: str = "",
     on_step=None,
     cancel_token=None,
 ) -> AutomationResult:
@@ -148,6 +202,84 @@ async def run_change_payments_country(
         totp_secret,
         target_country=target_country,
         account_id=account_id,
+        email=email,
+        on_step=on_step,
+        cancel_token=cancel_token,
+    )
+
+
+async def run_enable_google_one_family_sharing(
+    account_id: int,
+    saved_cookies_json: str = "",
+    profile_id: int | None = None,
+    email: str = "",
+    password: str = "",
+    totp_secret: str = "",
+    recovery_email: str = "",
+    on_step=None,
+    cancel_token=None,
+) -> AutomationResult:
+    """开启管理号的 Share Google One with family（纯 HTTP 优先 + 运行中浏览器兜底）。"""
+    return await _run_sync(
+        enable_google_one_family_sharing_by_cookies,
+        account_id,
+        saved_cookies_json,
+        profile_id,
+        email,
+        password,
+        totp_secret,
+        recovery_email,
+        on_step=on_step,
+        cancel_token=cancel_token,
+    )
+
+
+async def run_discover_family(
+    account_id: int,
+    saved_cookies_json: str = "",
+    profile_id: int | None = None,
+    email: str = "",
+    password: str = "",
+    totp_secret: str = "",
+    recovery_email: str = "",
+    cancel_token=None,
+) -> FamilyDiscoverResult:
+    """在工作线程中执行家庭组发现并绑定取消令牌。"""
+    return await _run_sync(
+        discover_family_by_cookies,
+        account_id,
+        saved_cookies_json,
+        profile_id,
+        email,
+        password,
+        totp_secret,
+        recovery_email,
+        cancel_token=cancel_token,
+    )
+
+
+async def run_change_password(
+    profile_id: int,
+    email: str,
+    current_password: str,
+    new_password: str,
+    totp_secret: str = "",
+    recovery_email: str = "",
+    on_step=None,
+    cancel_token=None,
+) -> AutomationResult:
+    """在运行中的浏览器内执行 Google 账号改密。"""
+    page, err = _get_page_or_fail(profile_id)
+    if err:
+        return err
+    return await _run_sync(
+        change_password_sync,
+        page,
+        email,
+        current_password,
+        new_password,
+        totp_secret,
+        recovery_email,
         on_step=on_step,
         cancel_token=cancel_token,
     )

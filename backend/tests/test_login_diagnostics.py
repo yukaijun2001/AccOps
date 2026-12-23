@@ -314,3 +314,447 @@ def test_build_chromium_options_docker_fingerprint_and_profile_fields():
     assert "--no-sandbox" not in args_local
     assert "--use-angle=swiftshader" not in args_local
     assert "--window-size=1920,1080" in args_local
+
+
+def test_diagnose_does_not_misclassify_recaptcha_script_or_authenticator_text():
+    """challenge/dp、challenge/selection、challenge/totp 带 recaptcha 脚本或 Authenticator 文案不得误报。"""
+    recaptcha_script_html = (
+        '<script src="https://www.google.com/recaptcha/enterprise.js"></script>'
+    )
+
+    # 1. challenge/dp 带 recaptcha 脚本 → 应为设备推送确认，不是 captcha_required
+    dp = browser.diagnose_google_login_state(
+        "https://accounts.google.com/v3/signin/challenge/dp?TL=abc",
+        recaptcha_script_html,
+        "2-Step Verification Open the YouTube app on Apple iPhone 58 Try another way",
+        has_totp=True,
+    )
+    assert dp is not None
+    assert dp.error_code == "manual_verification_required"
+    assert "reCAPTCHA" not in dp.reason
+
+    # 2. challenge/selection 带 recaptcha 脚本 + Google Authenticator 文案 → 验证方式选择，非 captcha/短信
+    sel = browser.diagnose_google_login_state(
+        "https://accounts.google.com/v3/signin/challenge/selection?TL=abc",
+        recaptcha_script_html,
+        (
+            "Choose how you want to sign in: "
+            "Tap Yes on your phone or tablet "
+            "Get a verification code from the Google Authenticator app "
+            "Try another way"
+        ),
+        has_totp=True,
+    )
+    assert sel is not None
+    assert sel.error_code == "manual_verification_required"
+    assert "短信" not in sel.reason
+    assert "reCAPTCHA" not in sel.reason
+
+    # 3. challenge/totp 带 recaptcha 脚本 + "Get a verification code from the Google Authenticator app"
+    #    配置了 TOTP 且无报错时返回 None（允许自动填 6 位码），不误报短信或 reCAPTCHA
+    totp_ok = browser.diagnose_google_login_state(
+        "https://accounts.google.com/v3/signin/challenge/totp?TL=abc",
+        recaptcha_script_html,
+        "2-Step Verification Get a verification code from the Google Authenticator app Enter code",
+        has_totp=True,
+    )
+    assert totp_ok is None
+
+    # 4. challenge/totp 验证码错误仍准确识别
+    totp_wrong = browser.diagnose_google_login_state(
+        "https://accounts.google.com/v3/signin/challenge/totp?TL=abc",
+        recaptcha_script_html,
+        "Get a verification code from the Google Authenticator app Wrong code. Try again.",
+        has_totp=True,
+    )
+    assert totp_wrong is not None
+    assert totp_wrong.error_code == "invalid_credentials"
+    assert totp_wrong.step == "totp"
+
+    # 5. challenge/pk 与 challenge/ootp 归为人工/可切换验证，而非 reCAPTCHA 或 TOTP
+    for path in ("challenge/pk", "challenge/ootp"):
+        res = browser.diagnose_google_login_state(
+            f"https://accounts.google.com/v3/signin/{path}?TL=abc",
+            recaptcha_script_html,
+            "Use your passkey or security code",
+            has_totp=True,
+        )
+        assert res is not None
+        assert res.error_code == "manual_verification_required"
+
+    # 6. 未知 challenge 路径内嵌 recaptcha 脚本仍会判为 captcha_required
+    unknown_cap = browser.diagnose_google_login_state(
+        "https://accounts.google.com/v3/signin/challenge/unknown?TL=abc",
+        recaptcha_script_html,
+        "Verify it's you",
+        has_totp=True,
+    )
+    assert unknown_cap is not None
+    assert unknown_cap.error_code == "captcha_required"
+
+
+def test_auth_steps_url_classification_and_try_another_way_guards(monkeypatch):
+    from services import auth_steps
+
+    assert auth_steps.is_switchable_challenge_url("https://accounts.google.com/v3/signin/challenge/dp?TL=1") is True
+    assert auth_steps.is_switchable_challenge_url("https://accounts.google.com/v3/signin/challenge/pk?TL=1") is True
+    assert auth_steps.is_switchable_challenge_url("https://accounts.google.com/v3/signin/challenge/sms?TL=1") is True
+    assert auth_steps.is_switchable_challenge_url("https://accounts.google.com/v3/signin/challenge/ootp?TL=1") is True
+    assert auth_steps.is_switchable_challenge_url("https://accounts.google.com/v3/signin/challenge/totp?TL=1") is False
+    assert auth_steps.is_switchable_challenge_url("https://accounts.google.com/v3/signin/challenge/pwd?TL=1") is False
+    assert auth_steps.is_switchable_challenge_url("https://accounts.google.com/v3/signin/challenge/selection?TL=1") is False
+    assert auth_steps.is_switchable_challenge_url("https://accounts.google.com/v3/signin/challenge/recaptcha?TL=1") is False
+    assert auth_steps.is_selection_challenge_url("https://accounts.google.com/v3/signin/challenge/selection?TL=1") is True
+    assert auth_steps.is_selection_challenge_url("https://accounts.google.com/v3/signin/challenge/choose?TL=1") is True
+
+    js_called = []
+    monkeypatch.setattr(auth_steps, "_click_try_another_way_js", lambda page: js_called.append(page.url) or "try another way")
+    monkeypatch.setattr(auth_steps, "wait_page_stable", lambda *a, **kw: True)
+
+    # 默认在 totp / pwd / recaptcha / captcha 上拒绝点击
+    for blocked in (
+        "https://accounts.google.com/v3/signin/challenge/totp",
+        "https://accounts.google.com/v3/signin/challenge/pwd",
+        "https://accounts.google.com/v3/signin/challenge/recaptcha",
+        "https://accounts.google.com/v3/signin/challenge/captcha",
+    ):
+        assert auth_steps.click_try_another_way(SimpleNamespace(url=blocked)) is False
+    assert js_called == []
+
+    # allow_on_non_switchable=True 允许 totp/pwd，但永远禁止 recaptcha/captcha
+    assert auth_steps.click_try_another_way(
+        SimpleNamespace(url="https://accounts.google.com/v3/signin/challenge/recaptcha"),
+        allow_on_non_switchable=True,
+    ) is False
+    assert auth_steps.click_try_another_way(
+        SimpleNamespace(url="https://accounts.google.com/v3/signin/challenge/totp"),
+        allow_on_non_switchable=True,
+    ) is True
+    assert len(js_called) == 1
+
+
+def test_enter_totp_switches_from_device_prompt_through_selection_to_totp(monkeypatch):
+    """enter_totp 完整串联: challenge/dp -> Try another way -> selection(选 Authenticator) -> totp 提交。"""
+    from services import auth_steps
+
+    events: list[str] = []
+    state = {"url": "https://accounts.google.com/v3/signin/challenge/dp?TL=1"}
+
+    class _Btn:
+        def __init__(self, name: str):
+            self.name = name
+
+    class _FakePage:
+        @property
+        def url(self):
+            return state["url"]
+
+        def run_js(self, script: str):
+            if "try another way" in script:
+                assert "challenge/dp" in state["url"]
+                events.append("js:try_another_way")
+                state["url"] = "https://accounts.google.com/v3/signin/challenge/selection?TL=1"
+                return "try another way"
+            if 'data-challengetype="6"' in script:
+                assert "challenge/selection" in state["url"]
+                assert "even if it's offline" in script
+                events.append("js:select_authenticator")
+                state["url"] = "https://accounts.google.com/v3/signin/challenge/totp?TL=1"
+                return "data-challengetype=6"
+            return ""
+
+    def fake_safe_ele(page, selector, timeout=0):
+        if "challenge/totp" in state["url"] and selector == auth_steps.SEL_TOTP_INPUT:
+            return _Btn("totp_input")
+        if "challenge/totp" in state["url"] and selector == 'css:button[type="submit"]':
+            return _Btn("totp_next")
+        return None
+
+    monkeypatch.setattr(auth_steps, "safe_ele", fake_safe_ele)
+    monkeypatch.setattr(auth_steps, "safe_input", lambda el, val, **kw: events.append(f"input:{len(val)}") or True)
+    monkeypatch.setattr(auth_steps, "safe_click", lambda el, page=None: events.append(f"click:{el.name}") or True)
+    monkeypatch.setattr(auth_steps, "wait_page_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(auth_steps.time, "sleep", lambda *a: None)
+    monkeypatch.setattr(auth_steps.time, "time", lambda: 10.0)
+
+    assert auth_steps.enter_totp(_FakePage(), "JBSWY3DPEHPK3PXP") is True
+    assert events == [
+        "js:try_another_way",
+        "js:select_authenticator",
+        "input:6",
+        "click:totp_next",
+    ]
+
+
+def test_login_auto_switches_from_dp_with_recaptcha_script_to_2fa_and_succeeds(monkeypatch):
+    """端到端回归（对应老板 3 张截图）：pwd -> dp(带 recaptcha 脚本) -> selection -> totp -> myaccount 成功。"""
+    recaptcha_html = '<script src="https://www.google.com/recaptcha/enterprise.js"></script>'
+    page = _FakeLoginPage(
+        url="https://accounts.google.com/v3/signin/challenge/pwd?TL=abc",
+        html="<div>test.user@gmail.com</div><input type='password'>",
+        text="Welcome test.user@gmail.com Enter your password",
+    )
+    steps: list[tuple[str, str, str]] = []
+    actions: list[str] = []
+
+    monkeypatch.setattr(browser, "safe_navigate", lambda p, target, **kw: p.navigated.append(target))
+    monkeypatch.setattr(browser, "_has_password_input", lambda p: "challenge/pwd" in p.url)
+    monkeypatch.setattr(browser, "wait_page_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(browser.time, "sleep", lambda *a: None)
+
+    def fake_enter_password(p, pwd, timeout=10):
+        actions.append("enter_password")
+        p.url = "https://accounts.google.com/v3/signin/challenge/dp?TL=abc&checkConnection=youtube%3A164"
+        p.html = f"<div>test.user@gmail.com</div>{recaptcha_html}"
+        p.text = (
+            "2-Step Verification test.user@gmail.com 58 "
+            "Open the YouTube app on Apple iPhone 15 Pro Max Try another way"
+        )
+        return True
+
+    def fake_click_try_another_way(p):
+        actions.append("try_another_way")
+        p.url = "https://accounts.google.com/v3/signin/challenge/selection?TL=abc"
+        p.html = f"<div>test.user@gmail.com</div>{recaptcha_html}"
+        p.text = (
+            "2-Step Verification Choose how you want to sign in: "
+            "Tap Yes on your phone or tablet "
+            "Use your phone or tablet to get a security code (even if it's offline) "
+            "Get a verification code from the Google Authenticator app "
+            "Use your passkey Try another way"
+        )
+        return True
+
+    def fake_select_auth(p, timeout=3.0):
+        actions.append("select_authenticator")
+        p.url = "https://accounts.google.com/v3/signin/challenge/totp?TL=abc"
+        p.html = f"<div>test.user@gmail.com</div>{recaptcha_html}"
+        p.text = (
+            "2-Step Verification Get a verification code from the Google Authenticator app "
+            "Enter code Try another way Next"
+        )
+        return True
+
+    def fake_enter_totp(p, secret, timeout=5):
+        actions.append("enter_totp")
+        assert secret == "JBSWY3DPEHPK3PXP"
+        p.url = "https://myaccount.google.com/"
+        p.html = "<meta content='test.user@gmail.com'>"
+        p.text = "Welcome test.user@gmail.com"
+        return True
+
+    monkeypatch.setattr(browser, "enter_password", fake_enter_password)
+    monkeypatch.setattr(browser, "click_try_another_way", fake_click_try_another_way)
+    monkeypatch.setattr(browser, "select_authenticator_option", fake_select_auth)
+    monkeypatch.setattr(browser, "enter_totp", fake_enter_totp)
+
+    outcome = browser.login_with_detail(
+        page,
+        "test.user@gmail.com",
+        "secret-pass",
+        totp_secret="JBSWY3DPEHPK3PXP",
+        on_step=lambda name, status, msg: steps.append((name, status, msg)),
+    )
+
+    assert outcome.success is True
+    assert actions == ["enter_password", "try_another_way", "select_authenticator", "enter_totp"]
+    assert page.navigated == []
+    step_names = [s[0] for s in steps]
+    assert "切换 2FA 验证" in step_names
+    assert "选择 2FA 验证方式" in step_names
+    assert "提交 2FA 验证码" in step_names
+
+
+def test_login_resumes_directly_from_challenge_dp_with_text_only_identity(monkeypatch):
+    """断点续登：当前停在 challenge/dp 且邮箱仅在可见文本中出现时，直接切 2FA 完成登录。"""
+    page = _FakeLoginPage(
+        url="https://accounts.google.com/v3/signin/challenge/dp?TL=resume1",
+        html='<script src="https://www.google.com/recaptcha/enterprise.js"></script>',
+        text="2-Step Verification test.user@gmail.com Open the YouTube app Try another way",
+    )
+    monkeypatch.setattr(browser, "safe_navigate", lambda p, target, **kw: p.navigated.append(target))
+    monkeypatch.setattr(browser, "wait_page_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(browser.time, "sleep", lambda *a: None)
+
+    def fake_click_try(p):
+        p.url = "https://accounts.google.com/v3/signin/challenge/selection?TL=resume1"
+        return True
+
+    def fake_select(p, timeout=3.0):
+        p.url = "https://accounts.google.com/v3/signin/challenge/totp?TL=resume1"
+        return True
+
+    def fake_totp(p, secret, timeout=5):
+        p.url = "https://myaccount.google.com/"
+        p.html = "test.user@gmail.com"
+        return True
+
+    monkeypatch.setattr(browser, "click_try_another_way", fake_click_try)
+    monkeypatch.setattr(browser, "select_authenticator_option", fake_select)
+    monkeypatch.setattr(browser, "enter_totp", fake_totp)
+
+    outcome = browser.login_with_detail(
+        page,
+        "test.user@gmail.com",
+        "secret-pass",
+        totp_secret="JBSWY3DPEHPK3PXP",
+    )
+    assert outcome.success is True
+    assert page.navigated == []
+
+
+def test_finish_login_without_totp_secret_does_not_click_try_another_way(monkeypatch):
+    """未配置 TOTP 密钥时遇到 challenge/dp 不乱点 Try another way，干净报 manual_verification_required。"""
+    page = _FakeLoginPage(
+        url="https://accounts.google.com/v3/signin/challenge/dp?TL=nototp",
+        html='<script src="https://www.google.com/recaptcha/enterprise.js"></script>',
+        text="2-Step Verification Open the YouTube app 58 Try another way",
+    )
+    clicked = []
+    now = {"t": 100.0}
+
+    def fake_sleep(sec):
+        now["t"] += max(sec, 0.5)
+
+    monkeypatch.setattr(browser.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(browser.time, "sleep", fake_sleep)
+    monkeypatch.setattr(browser, "click_try_another_way", lambda p: clicked.append(True) or True)
+
+    outcome = browser._finish_login_with_diagnosis(page, "user@gmail.com", totp_secret="", timeout=10.0)
+    assert outcome.success is False
+    assert outcome.error_code == "manual_verification_required"
+    assert "reCAPTCHA" not in outcome.reason
+    assert clicked == []
+
+
+def test_finish_login_selection_without_authenticator_terminates_cleanly(monkeypatch):
+    """selection 页无 Authenticator 时达到上限后干净退出，不死循环。"""
+    page = _FakeLoginPage(
+        url="https://accounts.google.com/v3/signin/challenge/selection?TL=noauth",
+        html='<script src="https://www.google.com/recaptcha/enterprise.js"></script>',
+        text="Choose how you want to sign in: Tap Yes on your phone Try another way",
+    )
+    try_clicks = []
+    now = {"t": 100.0}
+
+    def fake_sleep(sec):
+        now["t"] += max(sec, 0.5)
+
+    monkeypatch.setattr(browser.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(browser.time, "sleep", fake_sleep)
+    monkeypatch.setattr(browser, "select_authenticator_option", lambda p, timeout=2.0: False)
+    monkeypatch.setattr(browser, "click_try_another_way", lambda p: try_clicks.append(p.url) or True)
+
+    outcome = browser._finish_login_with_diagnosis(
+        page,
+        "user@gmail.com",
+        totp_secret="JBSWY3DPEHPK3PXP",
+        timeout=20.0,
+    )
+    assert outcome.success is False
+    assert outcome.error_code == "manual_verification_required"
+    # 同一 selection URL 至多尝试点击一次 Try another way
+    assert len(try_clicks) == 1
+
+
+def test_handle_reauth_sync_switches_dp_to_2fa_and_extracts_rapt(monkeypatch):
+    """handle_reauth_sync 遇到 challenge/dp 时自动切到 2FA 并提取 rapt。"""
+    state = {"url": "https://accounts.google.com/v3/signin/challenge/dp?TL=reauth"}
+    page = SimpleNamespace()
+    actions: list[str] = []
+
+    monkeypatch.setattr(browser, "safe_url", lambda p: state["url"])
+    monkeypatch.setattr(browser, "wait_page_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(browser, "enter_password", lambda *a, **kw: actions.append("pwd") or False)
+
+    def fake_switch(p, secret):
+        if "challenge/dp" in state["url"]:
+            actions.append("dp->selection")
+            state["url"] = "https://accounts.google.com/v3/signin/challenge/selection?TL=reauth"
+            return "clicked_try_another_way"
+        if "challenge/selection" in state["url"]:
+            actions.append("selection->totp")
+            state["url"] = "https://accounts.google.com/v3/signin/challenge/totp?TL=reauth"
+            return "selected_authenticator"
+        if "challenge/totp" in state["url"]:
+            actions.append("totp->rapt")
+            state["url"] = "https://myaccount.google.com/family/remove/g/1?rapt=RAPT_OK_123"
+            return "totp_submitted"
+        return ""
+
+    monkeypatch.setattr(browser, "switch_challenge_to_totp", fake_switch)
+
+    rapt = browser.handle_reauth_sync(page, "pwd", "JBSWY3DPEHPK3PXP")
+    assert rapt == "RAPT_OK_123"
+    assert actions == ["dp->selection", "selection->totp", "totp->rapt"]
+
+
+def test_login_resumes_from_selfie_precollection_clicks_not_now_and_succeeds(monkeypatch):
+    """停留在 Selfie for sign-in 引导页时，不得误判已登录，应断点续接点击 Not now 后完成登录。"""
+    page = _FakeLoginPage(
+        url=(
+            "https://myaccount.google.com/verification/selfie/precollection"
+            "?ef=2&immf=false&hl=en&next=https://accounts.google.com/ServiceLogin&pli=1"
+        ),
+        html=(
+            '<div class="VfPpkd-LgbsSe" jsname="LgbsSe" jsaction="click:cOuCgd">'
+            '<span aria-hidden="true">Not now</span></div>'
+            '<div>testuser@gmail.com</div>'
+        ),
+        text="Add a selfie for sign-in\ntestuser@gmail.com\nContinue\nNot now",
+    )
+    skip_clicks: list[str] = []
+
+    monkeypatch.setattr(browser, "safe_navigate", lambda p, target, **kw: p.navigated.append(target))
+    monkeypatch.setattr(browser, "wait_page_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(browser.time, "sleep", lambda sec: None)
+
+    def fake_skip(p):
+        skip_clicks.append(p.url)
+        p.url = "https://myaccount.google.com/?utm_source=sign_in_no_continue"
+        p.html = "<meta content='testuser@gmail.com'>"
+        p.text = "Welcome testuser@gmail.com"
+        return "Not now"
+
+    monkeypatch.setattr(browser, "_click_login_skip", fake_skip)
+
+    outcome = browser.login_with_detail(page, "test.user@gmail.com", "secret-pass")
+
+    assert outcome.success is True
+    assert len(skip_clicks) == 1
+    assert "verification/selfie/precollection" in skip_clicks[0]
+    assert page.navigated == []
+
+
+def test_login_existing_session_check_skips_selfie_interstitial(monkeypatch):
+    """访问 myaccount.google.com 被重定向到 Selfie 引导页时，自动跳过并完成登录。"""
+    page = _FakeLoginPage(url="about:blank", html="", text="")
+    skip_clicks: list[str] = []
+
+    def fake_navigate(p, target, **kw):
+        p.navigated.append(target)
+        if "myaccount.google.com" in target:
+            p.url = (
+                "https://myaccount.google.com/verification/selfie/precollection"
+                "?hl=en&next=https://accounts.google.com/ServiceLogin"
+            )
+            p.html = "<div>testuser@gmail.com Not now</div>"
+            p.text = "Add a selfie for sign-in testuser@gmail.com Not now"
+
+    def fake_skip(p):
+        skip_clicks.append(p.url)
+        p.url = "https://myaccount.google.com/"
+        p.html = "<meta content='testuser@gmail.com'>"
+        p.text = "Welcome testuser@gmail.com"
+        return "Not now"
+
+    monkeypatch.setattr(browser, "safe_navigate", fake_navigate)
+    monkeypatch.setattr(browser, "_click_login_skip", fake_skip)
+    monkeypatch.setattr(browser, "wait_page_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(browser.time, "sleep", lambda sec: None)
+
+    outcome = browser.login_with_detail(page, "test.user@gmail.com", "secret-pass")
+
+    assert outcome.success is True
+    assert len(skip_clicks) == 1
+    assert not any("accounts.google.com/signin" in u for u in page.navigated)

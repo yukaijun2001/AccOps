@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState, type SyntheticEvent } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  Alert,
   Button,
   Dropdown,
   Input,
@@ -14,6 +15,7 @@ import {
   App,
   Typography,
   Radio,
+  Tag as AntTag,
 } from 'antd';
 import type { TablePaginationConfig } from 'antd';
 import type { FilterValue, SorterResult } from 'antd/es/table/interface';
@@ -29,8 +31,10 @@ import {
   GlobalOutlined,
   ImportOutlined,
   DownloadOutlined,
+  LoadingOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  SafetyOutlined,
   TagsOutlined,
   TagOutlined,
   UnorderedListOutlined,
@@ -41,6 +45,7 @@ import {
   deleteAccount,
   getTags,
   importAccounts,
+  exportAccounts,
   getBrowserProfiles,
   createBrowserProfile,
   launchBrowser,
@@ -51,6 +56,14 @@ import {
   batchUpdateRegion,
   batchCheckRegions,
   checkAccountRegion,
+  cancelPasswordBatch,
+  getPasswordBatch,
+  listPasswordBatches,
+  retryPasswordBatch,
+  startPasswordBatch,
+  type ImportResult,
+  type PasswordBatchItem,
+  type PasswordBatchSnapshot,
 } from '@/api';
 import { createAccountTableColumns, SELECTION_COLUMN_WIDTH } from '@/features/accountsTableColumns';
 import {
@@ -71,30 +84,41 @@ import {
   RemoteDesktopModal,
   type RemoteDesktopTarget,
 } from '@/features/browser/components/RemoteDesktopModal';
+import { buildPasswordBatchRemoteDesktopTarget } from '@/features/browser/remoteDesktop';
 import {
+  areNumberRecordsEqual,
+  areNumberSetsEqual,
   buildBrowserRuntimeState,
   updateLoadingAccountSet,
   updateRunningAccountSet,
 } from '@/features/browser/runtime';
+import { useBrowserStatusSync } from '@/features/browser/useBrowserStatusSync';
 import type { Account, Group, Tag } from '@/types';
-import { getErrorMessage } from '@/utils/http';
+import { shouldClearOpStateOnBrowserStop } from '@/types/automation';
+import { getErrorMessage, getHttpStatus, isBrowserPoolBusyError } from '@/utils/http';
+import { formatImportTruncationHint } from '@/utils/importResult';
 import AccountModal from '@/components/AccountModal';
 import TagManageModal from '@/components/TagManageModal';
 import ResizableTitle from '@/components/ResizableTitle';
 import { generateTOTP } from '@/utils/totp';
 import { downloadAccountsTxt } from '@/utils/exportAccount';
-import { useAutomation, useAutomationEvents } from '@/contexts/automationContext';
+import { useAutomation, useAutomationEvents, useAutomationOpStates } from '@/contexts/automationContext';
 import { useOnboarding } from '@/features/onboarding/onboardingContext';
 import { IMPORT_FORMAT_SAMPLE } from '@/features/onboarding/onboardingUtils';
+import { ChangePasswordModal } from '@/features/password/ChangePasswordModal';
+import { PasswordBatchProgressDrawer } from '@/features/password/PasswordBatchProgressDrawer';
 
 const { Text } = Typography;
 
-// v4: 「家庭组」列升级为双行归属显示，重置历史缓存列宽避免截断
-const COLUMN_WIDTHS_STORAGE_KEY = 'accops:accounts-column-widths-v4';
+// v7: 新增「新密码」列展示改密成功后的新密码，重置历史缓存列宽避免布局错位
+const COLUMN_WIDTHS_STORAGE_KEY = 'accops:accounts-column-widths-v7';
 const LEGACY_COLUMN_WIDTHS_KEYS = [
   'accops:accounts-column-widths',
   'accops:accounts-column-widths-v2',
   'accops:accounts-column-widths-v3',
+  'accops:accounts-column-widths-v4',
+  'accops:accounts-column-widths-v5',
+  'accops:accounts-column-widths-v6',
 ];
 const VIEW_MODE_STORAGE_KEY = 'accops:accounts-view-mode';
 // localStorage 中保存的列宽超过默认值此倍数视为误拖, 回落默认值, 防止视觉异常
@@ -159,6 +183,7 @@ const AccountsPage: React.FC = () => {
   const [importVisible, setImportVisible] = useState(false);
   const [importText, setImportText] = useState('');
   const [importLoading, setImportLoading] = useState(false);
+  const [importResult, setImportResult] = useState<ImportResult | null>(null);
 
   // 浏览器状态
   const [browserRunning, setBrowserRunning] = useState<Set<number>>(new Set());
@@ -176,6 +201,7 @@ const AccountsPage: React.FC = () => {
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   // 跨页保留选中账号的完整信息（解决后端分页导致 accounts 只含当前页的问题）
   const [selectedAccountsMap, setSelectedAccountsMap] = useState<Map<number, Account>>(() => new Map());
+  const [exportLoading, setExportLoading] = useState(false);
 
   // 批量标签
   const [batchTagVisible, setBatchTagVisible] = useState(false);
@@ -184,7 +210,26 @@ const AccountsPage: React.FC = () => {
   const [batchTagFromId, setBatchTagFromId] = useState<number | undefined>(undefined);
   const [batchTagLoading, setBatchTagLoading] = useState(false);
 
-  const { execute: executeAutomation } = useAutomation();
+  // 单次 / 批量修改 Google 密码
+  const [passwordModalTargets, setPasswordModalTargets] = useState<Account[]>([]);
+  const [passwordModalKey, setPasswordModalKey] = useState(0);
+  const [activePasswordBatch, setActivePasswordBatch] = useState<PasswordBatchSnapshot | null>(null);
+  const [passwordDrawerOpen, setPasswordDrawerOpen] = useState(false);
+  const [passwordBatchCancelling, setPasswordBatchCancelling] = useState(false);
+  const [passwordBatchRetrying, setPasswordBatchRetrying] = useState(false);
+  const lastBatchProgressRef = useRef<{ batchId: string; completed: number; status: string } | null>(null);
+
+  const { execute: executeAutomation, clearOpState } = useAutomation();
+  const automationOpStates = useAutomationOpStates();
+  const shareGoogleOneRunningSet = useMemo(() => {
+    const ids = new Set<number>();
+    for (const [accountIdKey, state] of Object.entries(automationOpStates)) {
+      if (state?.runningOpKey === 'family-share-one') {
+        ids.add(Number(accountIdKey));
+      }
+    }
+    return ids;
+  }, [automationOpStates]);
 
   const parsedFamilyFilter = useMemo(
     () => parseFamilyFilterValue(familyFilter),
@@ -237,24 +282,6 @@ const AccountsPage: React.FC = () => {
     viewMode,
   ]);
 
-  useAutomationEvents({
-    onSuccess: (_opKey, _message, accountId) => {
-      setLoginFailHints((prev) => {
-        if (!(accountId in prev)) return prev;
-        const next = { ...prev };
-        delete next[accountId];
-        return next;
-      });
-      void loadAccounts();
-      void loadGroups();
-    },
-    onFail: (opKey, message, accountId) => {
-      if (opKey === 'login') {
-        setLoginFailHints((prev) => ({ ...prev, [accountId]: message }));
-      }
-    },
-  });
-
   const loadTags = useCallback(async () => {
     try {
       const { data } = await getTags();
@@ -266,10 +293,33 @@ const AccountsPage: React.FC = () => {
     try {
       const { data } = await getBrowserProfiles();
       const runtimeState = buildBrowserRuntimeState(data.profiles);
-      setProfileMap(runtimeState.profileMap);
-      setBrowserRunning(runtimeState.runningAccountIds);
+      setProfileMap((prev) => (areNumberRecordsEqual(prev, runtimeState.profileMap) ? prev : runtimeState.profileMap));
+      setBrowserRunning((prev) => (areNumberSetsEqual(prev, runtimeState.runningAccountIds) ? prev : runtimeState.runningAccountIds));
     } catch { /* silent */ }
   }, []);
+
+  useAutomationEvents({
+    onSuccess: (_opKey, _message, accountId) => {
+      setLoginFailHints((prev) => {
+        if (!(accountId in prev)) return prev;
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
+      void loadAccounts();
+      void loadGroups();
+      void loadBrowserStatus();
+    },
+    onFail: (opKey, message, accountId) => {
+      if (opKey === 'login') {
+        setLoginFailHints((prev) => ({ ...prev, [accountId]: message }));
+      }
+      void loadBrowserStatus();
+    },
+    onError: () => {
+      void loadBrowserStatus();
+    },
+  });
 
   useEffect(() => {
     void loadAccounts();
@@ -302,6 +352,95 @@ const AccountsPage: React.FC = () => {
   useEffect(() => {
     void loadBrowserStatus();
   }, [loadBrowserStatus]);
+
+  useBrowserStatusSync(loadBrowserStatus, browserRunning.size > 0);
+
+  // 页面加载或刷新后自动恢复进行中或近期的改密任务
+  useEffect(() => {
+    let cancelled = false;
+    void listPasswordBatches()
+      .then(({ data }) => {
+        if (cancelled || !data?.batches?.length) return;
+        const running = data.batches.find((b) => b.status === 'running');
+        const latest = running ?? data.batches[0];
+        if (latest) {
+          lastBatchProgressRef.current = {
+            batchId: latest.batch_id,
+            completed: latest.completed_count,
+            status: latest.status,
+          };
+          setActivePasswordBatch(latest);
+        }
+      })
+      .catch(() => { /* silent */ });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 运行中改密任务轮询同步进度与本地账号列表
+  const activeBatchId = activePasswordBatch?.batch_id ?? null;
+  const activeBatchRunning = activePasswordBatch?.status === 'running';
+
+  useEffect(() => {
+    if (!activeBatchId || !activeBatchRunning) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const { data } = await getPasswordBatch(activeBatchId);
+        if (cancelled) return;
+        setActivePasswordBatch(data);
+
+        const prev = lastBatchProgressRef.current;
+        const progressed =
+          !prev ||
+          prev.batchId !== data.batch_id ||
+          prev.completed !== data.completed_count ||
+          prev.status !== data.status;
+        if (progressed) {
+          lastBatchProgressRef.current = {
+            batchId: data.batch_id,
+            completed: data.completed_count,
+            status: data.status,
+          };
+          void loadAccounts();
+          void loadBrowserStatus();
+        }
+        if (prev?.status === 'running' && data.status !== 'running') {
+          if (data.status === 'completed') {
+            msg.success(`改密完成：全部成功 (${data.success_count}/${data.total})`);
+          } else if (data.status === 'partial') {
+            msg.warning(`改密完成：成功 ${data.success_count} 个，失败 ${data.failed_count} 个`);
+          } else if (data.status === 'cancelled') {
+            msg.info('改密任务已取消');
+          } else {
+            msg.warning(`改密失败 (${data.failed_count}/${data.total})，请查看详情`);
+          }
+        }
+      } catch {
+        // 轮询瞬时错误不打断下一次拉取
+      }
+    };
+    const timer = setInterval(() => {
+      void poll();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeBatchId, activeBatchRunning, loadAccounts, loadBrowserStatus, msg]);
+
+  const passwordRunningSet = useMemo(() => {
+    const set = new Set<number>();
+    if (activePasswordBatch?.status === 'running') {
+      for (const item of activePasswordBatch.items) {
+        if (item.status === 'running') {
+          set.add(item.account_id);
+        }
+      }
+    }
+    return set;
+  }, [activePasswordBatch]);
 
   const tableRows = useMemo<AccountTableRow[]>(
     () => (viewMode === 'grouped' ? buildGroupedAccountRows(accounts) : buildFlatAccountRows(accounts)),
@@ -382,12 +521,21 @@ const AccountsPage: React.FC = () => {
       }
       await launchBrowser(profileId);
       setBrowserRunning((prev) => updateRunningAccountSet(prev, accountId, true));
+      void loadBrowserStatus();
       msg.success('浏览器已启动，开始自动登录...');
 
       // 通过 WebSocket 触发自动登录（不显示日志）
       executeAutomation(accountId, 'login');
     } catch (error: unknown) {
-      msg.error(getErrorMessage(error, '启动失败'));
+      if (isBrowserPoolBusyError(error)) {
+        msg.warning({
+          content: getErrorMessage(error, '浏览器并发已满或内存不足，请稍候重试'),
+          duration: 6,
+        });
+      } else {
+        msg.error(getErrorMessage(error, '启动失败'));
+      }
+      void loadBrowserStatus();
     } finally {
       setBrowserLoading((prev) => updateLoadingAccountSet(prev, accountId, false));
     }
@@ -400,6 +548,9 @@ const AccountsPage: React.FC = () => {
     try {
       await stopBrowser(profileId);
       setBrowserRunning((prev) => updateRunningAccountSet(prev, accountId, false));
+      if (shouldClearOpStateOnBrowserStop(automationOpStates[accountId])) {
+        clearOpState(accountId);
+      }
       setLoginFailHints((prev) => {
         if (!(accountId in prev)) return prev;
         const next = { ...prev };
@@ -409,32 +560,205 @@ const AccountsPage: React.FC = () => {
       msg.success('浏览器已停止');
     } catch (error: unknown) {
       msg.error(getErrorMessage(error, '停止失败'));
+      void loadBrowserStatus();
     } finally {
       setBrowserLoading((prev) => updateLoadingAccountSet(prev, accountId, false));
     }
   };
 
   const handleOpenRemoteDesktop = (record: Account, hint?: string) => {
+    if (!hint && !loginFailHints[record.id] && activePasswordBatch) {
+      const pendingManualPasswordItem = activePasswordBatch.items.find(
+        (item) =>
+          item.account_id === record.id &&
+          item.status === 'failed' &&
+          item.needs_manual,
+      );
+      if (pendingManualPasswordItem) {
+        handleOpenRemoteDesktopFromBatch(pendingManualPasswordItem);
+        return;
+      }
+    }
     setRemoteDesktopTarget({
       accountId: record.id,
       profileId: profileMap[record.id] ?? null,
       email: record.email,
       hint: hint ?? null,
+      resumeAction: 'login',
     });
   };
 
-  const handleResumeLogin = (accountId: number) => {
+  const resolveAccountForPasswordModal = useCallback(
+    (accountId: number, email?: string | null): Account => {
+      const found =
+        accounts.find((a) => a.id === accountId) ?? selectedAccountsMap.get(accountId);
+      if (found) return found;
+      return {
+        id: accountId,
+        email: email || '',
+        password: '',
+        recovery_email: '',
+        totp_secret: '',
+        notes: '',
+        created_at: '',
+        updated_at: '',
+      } as Account;
+    },
+    [accounts, selectedAccountsMap],
+  );
+
+  const handleResumeLogin = async (accountId: number, target?: RemoteDesktopTarget) => {
+    if (target?.resumeAction === 'password-change') {
+      const batchId = target.passwordBatchId ?? activePasswordBatch?.batch_id ?? null;
+      if (batchId) {
+        setPasswordBatchRetrying(true);
+        try {
+          const { data } = await retryPasswordBatch(batchId, [accountId]);
+          handlePasswordBatchStarted(data);
+          msg.success('已继续执行修改密码，正在从当前页面续跑...');
+          return;
+        } catch (error: unknown) {
+          if (getHttpStatus(error) === 404) {
+            if (activePasswordBatch?.mode === 'random_each') {
+              const { data } = await startPasswordBatch({
+                account_ids: [accountId],
+                mode: 'random_each',
+                length: activePasswordBatch.password_length,
+                auto_close_browser: activePasswordBatch.auto_close_browser,
+              });
+              handlePasswordBatchStarted(data);
+              msg.success('已重新启动修改密码任务...');
+              return;
+            }
+            msg.warning('原改密任务已过期，请重新确认新密码后继续');
+            openChangePasswordFor([resolveAccountForPasswordModal(accountId, target.email)]);
+            return;
+          }
+          msg.error(getErrorMessage(error, '继续改密失败'));
+          throw error;
+        } finally {
+          setPasswordBatchRetrying(false);
+        }
+      }
+    }
+
     setLoginFailHints((prev) => {
       if (!(accountId in prev)) return prev;
       const next = { ...prev };
       delete next[accountId];
       return next;
     });
+    if (target?.resumeAction === 'payments-country') {
+      msg.info('正在继续改美区，请稍候...');
+      executeAutomation(accountId, 'payments-country', {}, 'payments-country');
+      return;
+    }
+    if (target?.resumeAction === 'oauth') {
+      msg.info('正在继续 OAuth 授权，请稍候...');
+      executeAutomation(accountId, 'oauth', {}, 'oauth');
+      return;
+    }
+    msg.info('正在继续登录，请稍候...');
     executeAutomation(accountId, 'login', {}, 'login');
   };
 
   const handleAdd = () => { setEditingAccount(null); setModalVisible(true); };
   const handleEdit = (record: Account) => { setEditingAccount(record); setModalVisible(true); };
+
+  const openChangePasswordFor = useCallback((targets: Account[]) => {
+    if (targets.length === 0) {
+      msg.warning('请先勾选要修改密码的账号');
+      return;
+    }
+    setPasswordModalTargets(targets);
+    setPasswordModalKey((k) => k + 1);
+  }, [msg]);
+
+  const handleOpenBatchChangePassword = () => {
+    const selected: Account[] = [];
+    const fallbackById = new Map(accounts.map((a) => [a.id, a]));
+    for (const key of selectedRowKeys) {
+      const id = Number(key);
+      const acc = selectedAccountsMap.get(id) ?? fallbackById.get(id);
+      if (acc) selected.push(acc);
+    }
+    openChangePasswordFor(selected);
+  };
+
+  const handlePasswordBatchStarted = (batch: PasswordBatchSnapshot) => {
+    lastBatchProgressRef.current = {
+      batchId: batch.batch_id,
+      completed: batch.completed_count,
+      status: batch.status,
+    };
+    setActivePasswordBatch(batch);
+    setPasswordDrawerOpen(true);
+  };
+
+  const handleCancelPasswordBatch = async (batchId: string) => {
+    setPasswordBatchCancelling(true);
+    try {
+      await cancelPasswordBatch(batchId);
+      msg.info('已发送取消指令，正在停止改密任务...');
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '取消任务失败'));
+    } finally {
+      setPasswordBatchCancelling(false);
+    }
+  };
+
+  const handleRetryFailedPasswordItems = async (items: PasswordBatchItem[]) => {
+    if (items.length === 0) return;
+    const accountIds = items.map((i) => i.account_id);
+    if (activePasswordBatch) {
+      setPasswordBatchRetrying(true);
+      try {
+        const { data } = await retryPasswordBatch(activePasswordBatch.batch_id, accountIds);
+        handlePasswordBatchStarted(data);
+        msg.success(`已重新启动 ${items.length} 个账号的改密任务`);
+        return;
+      } catch (error: unknown) {
+        if (getHttpStatus(error) === 404) {
+          if (activePasswordBatch.mode === 'random_each') {
+            try {
+              const { data } = await startPasswordBatch({
+                account_ids: accountIds,
+                mode: 'random_each',
+                length: activePasswordBatch.password_length,
+                auto_close_browser: activePasswordBatch.auto_close_browser,
+              });
+              handlePasswordBatchStarted(data);
+              msg.success(`已重新启动 ${items.length} 个账号的改密任务`);
+              return;
+            } catch (fallbackError: unknown) {
+              msg.error(getErrorMessage(fallbackError, '重试失败'));
+              return;
+            }
+          }
+          // 原批次已过期且为统一/手动密码模式：回退到弹窗让用户确认或生成新密码
+        } else {
+          msg.error(getErrorMessage(error, '重试失败'));
+          return;
+        }
+      } finally {
+        setPasswordBatchRetrying(false);
+      }
+    }
+    const retryAccounts: Account[] = items.map(
+      (item) => resolveAccountForPasswordModal(item.account_id, item.email),
+    );
+    openChangePasswordFor(retryAccounts);
+  };
+
+  const handleOpenRemoteDesktopFromBatch = (item: PasswordBatchItem) => {
+    setRemoteDesktopTarget(
+      buildPasswordBatchRemoteDesktopTarget(
+        item,
+        activePasswordBatch,
+        profileMap[item.account_id] ?? null,
+      ),
+    );
+  };
   const handleDelete = (id: number) => {
     Modal.confirm({
       title: '确认删除', content: '确定要删除这个账号吗？',
@@ -495,6 +819,14 @@ const AccountsPage: React.FC = () => {
     } finally {
       setRegionLoading((prev) => updateLoadingAccountSet(prev, id, false));
     }
+  };
+
+  const handleShareGoogleOne = (record: Account) => {
+    if (!record.has_cookies && !browserRunning.has(record.id)) {
+      msg.warning('请先登录主号或启动浏览器后再开启 Google One 家庭共享');
+      return;
+    }
+    executeAutomation(record.id, 'family-share-one', {}, 'family-share-one');
   };
 
   const handleBatchCheckRegion = async () => {
@@ -567,9 +899,61 @@ const AccountsPage: React.FC = () => {
     }
   };
 
-  const handleExportSingle = (account: Account) => {
-    downloadAccountsTxt([account]);
-    msg.success('已导出 1 个账号');
+  const handleExportSingle = async (account: Account) => {
+    try {
+      const { data } = await exportAccounts({ accountIds: [account.id] });
+      const latest = data.accounts[0] ?? account;
+      downloadAccountsTxt([latest], { scope: 'single' });
+      msg.success('已导出 1 个邮箱 (.txt)');
+    } catch {
+      downloadAccountsTxt([account], { scope: 'single' });
+      msg.success('已导出 1 个邮箱 (.txt)');
+    }
+  };
+
+  const handleExportAll = async () => {
+    setExportLoading(true);
+    try {
+      const { data } = await exportAccounts({
+        sortBy: sortField,
+        sortOrder,
+      });
+      if (data.accounts.length === 0) {
+        msg.warning('当前没有可导出的邮箱');
+        return;
+      }
+      downloadAccountsTxt(data.accounts, { scope: 'all' });
+      msg.success(`已导出全部 ${data.accounts.length} 个邮箱 (.txt)`);
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '导出所有邮箱失败'));
+    } finally {
+      setExportLoading(false);
+    }
+  };
+
+  const handleExportFiltered = async () => {
+    setExportLoading(true);
+    try {
+      const { data } = await exportAccounts({
+        search: searchText,
+        sortBy: sortField,
+        sortOrder,
+        tagIds: tagFilter,
+        region: regionFilter || undefined,
+        familyRole: parsedFamilyFilter.familyRole,
+        familyGroupId: parsedFamilyFilter.familyGroupId,
+      });
+      if (data.accounts.length === 0) {
+        msg.warning('当前筛选条件下没有可导出的邮箱');
+        return;
+      }
+      downloadAccountsTxt(data.accounts, { scope: 'filtered' });
+      msg.success(`已导出当前筛选结果 ${data.accounts.length} 个邮箱 (.txt)`);
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '导出筛选结果失败'));
+    } finally {
+      setExportLoading(false);
+    }
   };
 
   const selectedAccountTags = useMemo(() => {
@@ -584,22 +968,30 @@ const AccountsPage: React.FC = () => {
     return Array.from(tagMap.values());
   }, [selectedAccountsMap, selectedRowKeys]);
 
-  const handleExportSelected = () => {
-    const selected: Account[] = [];
-    for (const key of selectedRowKeys) {
-      const acc = selectedAccountsMap.get(Number(key));
-      if (acc) selected.push(acc);
-    }
-    if (selected.length === 0) {
+  const handleExportSelected = async () => {
+    const ids = selectedRowKeys.map(Number).filter((id) => Number.isFinite(id));
+    if (ids.length === 0) {
       msg.warning('请先勾选要导出的账号');
       return;
     }
-    downloadAccountsTxt(selected);
-    const missing = selectedRowKeys.length - selected.length;
-    if (missing > 0) {
-      msg.warning(`已导出 ${selected.length} 个，另有 ${missing} 个无法定位（已被删除？）`);
-    } else {
-      msg.success(`已导出 ${selected.length} 个账号`);
+    setExportLoading(true);
+    try {
+      const { data } = await exportAccounts({ accountIds: ids });
+      if (data.accounts.length === 0) {
+        msg.warning('所选账号均已不存在，无法导出');
+        return;
+      }
+      downloadAccountsTxt(data.accounts, { scope: 'selected' });
+      const missing = ids.length - data.accounts.length;
+      if (missing > 0) {
+        msg.warning(`已导出 ${data.accounts.length} 个，另有 ${missing} 个无法定位（已被删除？）`);
+      } else {
+        msg.success(`已导出 ${data.accounts.length} 个邮箱 (.txt)`);
+      }
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '导出已选账号失败'));
+    } finally {
+      setExportLoading(false);
     }
   };
 
@@ -656,8 +1048,20 @@ const AccountsPage: React.FC = () => {
       else if (data.skipped > 0) msg.warning(data.message);
       else msg.error(data.message);
       if (data.success > 0) {
-        setImportVisible(false); setImportText(''); void loadAccounts();
+        void loadAccounts();
         void refreshOnboarding({ silent: true });
+      }
+      const hasIssuesOrTruncation =
+        data.failed > 0 || data.skipped > 0 || Boolean(data.details_truncated);
+      if (data.success > 0 && !hasIssuesOrTruncation) {
+        setImportVisible(false);
+        setImportText('');
+        setImportResult(null);
+      } else {
+        setImportResult(data);
+        if (data.success > 0) {
+          setImportText('');
+        }
       }
     } catch (error: unknown) {
       msg.error(getErrorMessage(error, '导入失败'));
@@ -668,9 +1072,12 @@ const AccountsPage: React.FC = () => {
     activeFamilyGroupId: parsedFamilyFilter.familyGroupId,
     browserLoading,
     browserRunning,
+    passwordRunning: passwordRunningSet,
     regionLoading,
+    shareGoogleOneRunning: shareGoogleOneRunningSet,
     loginFailHints,
     masked,
+    onChangePassword: (account) => openChangePasswordFor([account]),
     onCheckRegion: handleCheckSingleRegion,
     onCopyFullAccount: copyFullAccount,
     onCopyText: copyToClipboard,
@@ -682,6 +1089,7 @@ const AccountsPage: React.FC = () => {
     onLaunchAndLogin: handleLaunchAndLogin,
     onNavigateFamilyGroup: handleNavigateFamilyGroup,
     onOpenRemoteDesktop: handleOpenRemoteDesktop,
+    onShareGoogleOne: handleShareGoogleOne,
     onStopBrowser: handleStopBrowser,
     onMarkUnusable: handleMarkUnusable,
     onClearStatus: handleClearStatus,
@@ -899,17 +1307,57 @@ const AccountsPage: React.FC = () => {
               </Button>
             </Tooltip>
           </Dropdown>
-          <Tooltip title={selectedRowKeys.length === 0 ? '勾选账号后导出' : `导出已选 ${selectedRowKeys.length} 个账号 (.txt)`}>
-            <Button
-              type={selectedRowKeys.length > 0 ? 'primary' : 'text'}
-              icon={<DownloadOutlined />}
-              disabled={selectedRowKeys.length === 0}
-              onClick={handleExportSelected}
-              aria-label="批量导出已选账号"
+          {selectedRowKeys.length === 0 && !hasActiveFilters ? (
+            <Tooltip title="一键导出所有邮箱为 .txt（一行一个，自动包含最新修改后的密码）">
+              <Button
+                icon={<DownloadOutlined />}
+                loading={exportLoading}
+                onClick={() => { void handleExportAll(); }}
+                aria-label="导出所有邮箱"
+              >
+                导出全部
+              </Button>
+            </Tooltip>
+          ) : (
+            <Dropdown
+              disabled={exportLoading}
+              menu={{
+                items: [
+                  ...(selectedRowKeys.length > 0
+                    ? [{
+                        key: 'export-selected',
+                        label: `导出已选 ${selectedRowKeys.length} 个邮箱 (.txt)`,
+                        onClick: () => { void handleExportSelected(); },
+                      }]
+                    : []),
+                  ...(hasActiveFilters
+                    ? [{
+                        key: 'export-filtered',
+                        label: `导出当前筛选结果 (${total} 个) (.txt)`,
+                        onClick: () => { void handleExportFiltered(); },
+                      }]
+                    : []),
+                  {
+                    key: 'export-all',
+                    label: '导出所有邮箱（全部）(.txt)',
+                    onClick: () => { void handleExportAll(); },
+                  },
+                ],
+              }}
+              trigger={['click']}
             >
-              {selectedRowKeys.length > 0 ? `导出 ${selectedRowKeys.length}` : null}
-            </Button>
-          </Tooltip>
+              <Tooltip title="选择导出范围（.txt 一行一个，自动包含最新修改后的密码）">
+                <Button
+                  type={selectedRowKeys.length > 0 ? 'primary' : 'default'}
+                  icon={<DownloadOutlined />}
+                  loading={exportLoading}
+                  aria-label="导出邮箱"
+                >
+                  {selectedRowKeys.length > 0 ? `导出 ${selectedRowKeys.length}` : '导出全部'}
+                </Button>
+              </Tooltip>
+            </Dropdown>
+          )}
           <Tooltip title={selectedRowKeys.length === 0 ? '勾选账号后打标签' : `为已选 ${selectedRowKeys.length} 个账号打标签`}>
             <Button
               type={selectedRowKeys.length > 0 ? 'primary' : 'text'}
@@ -921,7 +1369,46 @@ const AccountsPage: React.FC = () => {
               {selectedRowKeys.length > 0 ? `标签 ${selectedRowKeys.length}` : null}
             </Button>
           </Tooltip>
-          <Tooltip title={masked ? '显示邮箱' : '隐藏邮箱'}>
+          <Tooltip
+            title={
+              selectedRowKeys.length === 0
+                ? '勾选账号后批量修改 Google 密码'
+                : `批量修改已选 ${selectedRowKeys.length} 个账号的 Google 密码`
+            }
+          >
+            <Button
+              type={selectedRowKeys.length > 0 ? 'primary' : 'text'}
+              ghost={selectedRowKeys.length > 0}
+              icon={<SafetyOutlined />}
+              disabled={selectedRowKeys.length === 0}
+              onClick={handleOpenBatchChangePassword}
+              aria-label="批量修改密码"
+            >
+              {selectedRowKeys.length > 0 ? `改密 ${selectedRowKeys.length}` : null}
+            </Button>
+          </Tooltip>
+          {activePasswordBatch ? (
+            <Tooltip title="查看修改密码进度与结果">
+              <Button
+                size="small"
+                type={activePasswordBatch.status === 'running' ? 'primary' : 'default'}
+                ghost={activePasswordBatch.status === 'running'}
+                icon={
+                  activePasswordBatch.status === 'running' ? (
+                    <LoadingOutlined />
+                  ) : (
+                    <SafetyOutlined style={{ color: '#722ed1' }} />
+                  )
+                }
+                onClick={() => setPasswordDrawerOpen(true)}
+              >
+                {activePasswordBatch.status === 'running'
+                  ? `改密中 ${activePasswordBatch.completed_count}/${activePasswordBatch.total}`
+                  : `改密结果 ${activePasswordBatch.success_count}/${activePasswordBatch.total}`}
+              </Button>
+            </Tooltip>
+          ) : null}
+          <Tooltip title={masked ? '显示邮箱与新密码' : '隐藏邮箱与新密码'}>
             <Button type="text" icon={masked ? <EyeInvisibleOutlined /> : <EyeOutlined />} onClick={() => setMasked((v) => !v)} />
           </Tooltip>
         </Flex>
@@ -1058,7 +1545,7 @@ const AccountsPage: React.FC = () => {
       <Modal
         title="批量导入账号"
         open={importVisible}
-        onCancel={() => { setImportVisible(false); setImportText(''); }}
+        onCancel={() => { setImportVisible(false); setImportText(''); setImportResult(null); }}
         onOk={handleImport}
         okText="导入"
         cancelText="取消"
@@ -1078,7 +1565,10 @@ const AccountsPage: React.FC = () => {
           rows={8}
           placeholder={`支持多种格式，例如：\nemail----密码----辅助邮箱----2FA密钥----短信链接\nemail|密码|辅助邮箱|2FA密钥|国家\nemail----密码----辅助邮箱`}
           value={importText}
-          onChange={(e) => setImportText(e.target.value)}
+          onChange={(e) => {
+            setImportText(e.target.value);
+            if (importResult) setImportResult(null);
+          }}
           style={{ fontFamily: 'monospace', fontSize: 12 }}
         />
         {importText.trim() && (
@@ -1086,6 +1576,71 @@ const AccountsPage: React.FC = () => {
             <Text type="secondary">
               共 {importText.trim().split('\n').filter((l) => l.trim()).length} 条记录
             </Text>
+          </div>
+        )}
+        {importResult && (
+          <div style={{ marginTop: 12 }}>
+            <Flex align="center" gap={8} wrap style={{ marginBottom: 8 }}>
+              <Text strong style={{ fontSize: 13 }}>导入结果：</Text>
+              <AntTag color="success" style={{ margin: 0 }}>成功 {importResult.success}</AntTag>
+              <AntTag color="warning" style={{ margin: 0 }}>跳过 {importResult.skipped}</AntTag>
+              <AntTag color={importResult.failed > 0 ? 'error' : 'default'} style={{ margin: 0 }}>
+                失败 {importResult.failed}
+              </AntTag>
+            </Flex>
+            {formatImportTruncationHint(importResult) && (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 8 }}
+                title={formatImportTruncationHint(importResult)}
+              />
+            )}
+            {importResult.details.length > 0 && (
+              <div
+                style={{
+                  maxHeight: 180,
+                  overflowY: 'auto',
+                  border: '1px solid rgba(140, 140, 140, 0.25)',
+                  borderRadius: 6,
+                  padding: '6px 10px',
+                  fontSize: 12,
+                }}
+              >
+                {importResult.details.map((item, idx) => (
+                  <Flex
+                    key={`${item.email ?? item.line ?? 'row'}-${idx}`}
+                    justify="space-between"
+                    align="center"
+                    gap={8}
+                    style={{ padding: '3px 0' }}
+                  >
+                    <Flex align="center" gap={6} style={{ minWidth: 0, flex: 1 }}>
+                      <AntTag
+                        color={
+                          item.status === 'success'
+                            ? 'success'
+                            : item.status === 'skipped'
+                              ? 'warning'
+                              : 'error'
+                        }
+                        style={{ margin: 0, fontSize: 11, flexShrink: 0 }}
+                      >
+                        {item.status === 'success' ? '成功' : item.status === 'skipped' ? '跳过' : '失败'}
+                      </AntTag>
+                      <Text ellipsis style={{ fontSize: 12 }}>
+                        {item.email || item.line || '-'}
+                      </Text>
+                    </Flex>
+                    {item.reason ? (
+                      <Text type="secondary" style={{ fontSize: 11, flexShrink: 0 }}>
+                        {item.reason}
+                      </Text>
+                    ) : null}
+                  </Flex>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </Modal>
@@ -1178,6 +1733,24 @@ const AccountsPage: React.FC = () => {
         target={remoteDesktopTarget}
         onClose={() => setRemoteDesktopTarget(null)}
         onResumeLogin={handleResumeLogin}
+        resumeDisabled={passwordBatchRetrying}
+      />
+      <ChangePasswordModal
+        key={passwordModalKey}
+        open={passwordModalTargets.length > 0}
+        targets={passwordModalTargets}
+        onClose={() => setPasswordModalTargets([])}
+        onStarted={handlePasswordBatchStarted}
+      />
+      <PasswordBatchProgressDrawer
+        open={passwordDrawerOpen}
+        batch={activePasswordBatch}
+        cancelling={passwordBatchCancelling}
+        retrying={passwordBatchRetrying}
+        onClose={() => setPasswordDrawerOpen(false)}
+        onCancelBatch={(batchId) => { void handleCancelPasswordBatch(batchId); }}
+        onRetryFailed={(items) => { void handleRetryFailedPasswordItems(items); }}
+        onOpenRemoteDesktop={handleOpenRemoteDesktopFromBatch}
       />
     </div>
   );

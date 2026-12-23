@@ -30,8 +30,10 @@ import {
 import { getAutomationOperationIcon } from '@/features/automation/operationPresentation'
 import { browserActionHint } from '@/features/browser/runtime'
 import { getAccountRegionMeta } from '@/features/region/regionUtils'
-import { maskEmail } from '@/utils/mask'
+import { buildNewPasswordTooltip } from '@/features/password/passwordUtils'
+import { maskEmail, maskSecret } from '@/utils/mask'
 import type { Account } from '@/types'
+import { isAccountOpCancelling, isAccountOpQueued } from '@/types/automation'
 import { isAbnormalStatus } from '@/constants/accountStatus'
 import { useAccountOpState } from '@/contexts/automationContext'
 
@@ -87,6 +89,8 @@ export function GroupAccountCard({
   const isPending = Boolean(account.is_family_pending)
   const visibleOps = isPending ? [] : getVisibleAutomationOperations(account)
   const isThisAccountRunning = Boolean(opState?.runningOpKey)
+  const isThisAccountQueued = isAccountOpQueued(opState)
+  const isThisAccountCancelling = isAccountOpCancelling(opState)
   const runningOpKey = opState?.runningOpKey ?? null
   const memberCount = account.family_member_count ?? 0
   const browserHint = browserActionHint(isRunning, isBrowserLoading)
@@ -217,8 +221,60 @@ export function GroupAccountCard({
               <Tag color="blue" style={{ margin: '0 0 0 auto', fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>浏览器运行中</Tag>
             </Tooltip>
           ) : null}
-          {isThisAccountRunning ? <LoadingOutlined style={{ color: '#1677ff', fontSize: 11, marginLeft: 'auto' }} /> : null}
+          {isThisAccountCancelling ? (
+            <Tag color="default" style={{ margin: '0 0 0 auto', fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>
+              <LoadingOutlined style={{ marginRight: 2 }} />取消中
+            </Tag>
+          ) : isThisAccountQueued ? (
+            <Tag color="gold" style={{ margin: '0 0 0 auto', fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>
+              <ClockCircleOutlined style={{ marginRight: 2 }} />排队中
+            </Tag>
+          ) : isThisAccountRunning ? (
+            <LoadingOutlined style={{ color: '#1677ff', fontSize: 11, marginLeft: 'auto' }} />
+          ) : null}
         </Flex>
+
+        {account.new_password ? (
+          <Flex
+            align="center"
+            gap={6}
+            style={{
+              marginBottom: 4,
+              padding: '2px 6px',
+              borderRadius: 4,
+              background: token.colorFillQuaternary,
+            }}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <Text type="secondary" style={{ fontSize: 11, flexShrink: 0 }}>新密码</Text>
+            <Tooltip title={buildNewPasswordTooltip(account.password_changed_at, isMasked)}>
+              <Text
+                type="success"
+                ellipsis
+                style={{
+                  fontFamily: "'SF Mono', Consolas, monospace",
+                  fontSize: 11,
+                  cursor: 'pointer',
+                  flex: 1,
+                  minWidth: 0,
+                }}
+                onClick={() => onCopyText(account.new_password!, '新密码')}
+              >
+                {isMasked ? maskSecret(account.new_password) : account.new_password}
+              </Text>
+            </Tooltip>
+            <Tooltip title="复制新密码">
+              <Button
+                aria-label="复制新密码"
+                type="text"
+                size="small"
+                icon={<CopyOutlined style={{ color: '#1677ff', fontSize: 11 }} />}
+                style={{ padding: '0 2px', height: 18, flexShrink: 0 }}
+                onClick={() => onCopyText(account.new_password!, '新密码')}
+              />
+            </Tooltip>
+          </Flex>
+        ) : null}
 
         <Flex gap={3} wrap onClick={(event) => event.stopPropagation()}>
           {isPending ? (

@@ -1,29 +1,39 @@
 import { Alert, Button, Flex, Modal, Space, Spin, Tag, Tooltip, Typography, theme as antTheme } from 'antd'
 import {
+  CheckCircleOutlined,
   DesktopOutlined,
+  ExclamationCircleOutlined,
   ExportOutlined,
   PlayCircleOutlined,
+  RadarChartOutlined,
   ReloadOutlined,
 } from '@ant-design/icons'
 import { useEffect, useState } from 'react'
 
+import {
+  getAccountBrowserPageState,
+  getBrowserPageState,
+  type BrowserPageState,
+} from '@/api/browser'
 import { createVncSession, resolveVncViewerUrl } from '@/api/vnc'
 import { getErrorMessage } from '@/utils/http'
 
-const { Text } = Typography
+import {
+  getPageStateStageTone,
+  resolveEffectiveResumeAction,
+  resolveRemoteDesktopResumeLabel,
+  type RemoteDesktopTarget,
+} from '../remoteDesktop'
 
-export interface RemoteDesktopTarget {
-  accountId?: number | null
-  profileId?: number | null
-  email?: string | null
-  hint?: string | null
-}
+export type { RemoteDesktopTarget }
+
+const { Text } = Typography
 
 interface RemoteDesktopModalProps {
   open: boolean
   target: RemoteDesktopTarget | null
   onClose: () => void
-  onResumeLogin?: (accountId: number) => void
+  onResumeLogin?: (accountId: number, target: RemoteDesktopTarget) => void | Promise<void>
   resumeDisabled?: boolean
 }
 
@@ -43,6 +53,13 @@ const INITIAL_SESSION: VncSessionState = {
   iframeNonce: 0,
 }
 
+const PAGE_STATE_POLL_INTERVAL_MS = 2000
+
+interface PageStateSnapshot {
+  key: string
+  state: BrowserPageState
+}
+
 export function RemoteDesktopModal({
   open,
   target,
@@ -53,13 +70,18 @@ export function RemoteDesktopModal({
   const { token } = antTheme.useToken()
   const [reloadTick, setReloadTick] = useState(0)
   const [session, setSession] = useState<VncSessionState>(INITIAL_SESSION)
+  const [pageStateSnapshot, setPageStateSnapshot] = useState<PageStateSnapshot | null>(null)
+  const [resuming, setResuming] = useState(false)
 
   const targetAccountId = target?.accountId ?? null
   const targetProfileId = target?.profileId ?? null
+  const pageStateKey = `${targetAccountId ?? 'none'}:${targetProfileId ?? 'none'}`
   const requestKey = `${targetAccountId ?? 'all'}:${targetProfileId ?? 'auto'}:${reloadTick}`
   const loading = open && session.requestKey !== requestKey
   const viewerUrl = session.requestKey === requestKey ? session.viewerUrl : ''
   const error = session.requestKey === requestKey ? session.error : ''
+  const pageState =
+    open && pageStateSnapshot?.key === pageStateKey ? pageStateSnapshot.state : null
 
   useEffect(() => {
     if (!open) {
@@ -97,6 +119,51 @@ export function RemoteDesktopModal({
     }
   }, [open, requestKey, targetAccountId, targetProfileId])
 
+  useEffect(() => {
+    if (!open || (targetProfileId === null && targetAccountId === null)) {
+      return
+    }
+
+    let active = true
+    let inFlight = false
+
+    const poll = async () => {
+      if (!active || inFlight) return
+      if (typeof document !== 'undefined' && document.hidden) return
+      inFlight = true
+      try {
+        const { data } =
+          targetProfileId !== null
+            ? await getBrowserPageState(targetProfileId)
+            : await getAccountBrowserPageState(targetAccountId as number)
+        if (!active) return
+        setPageStateSnapshot({ key: pageStateKey, state: data })
+      } catch {
+        // 轮询页面识别失败不影响远程桌面画面展示
+      } finally {
+        inFlight = false
+      }
+    }
+
+    void poll()
+    const timer = window.setInterval(() => {
+      void poll()
+    }, PAGE_STATE_POLL_INTERVAL_MS)
+
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        void poll()
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [open, pageStateKey, targetAccountId, targetProfileId])
+
   const handleRefresh = () => {
     setReloadTick((previous) => previous + 1)
   }
@@ -106,13 +173,51 @@ export function RemoteDesktopModal({
     window.open(viewerUrl, '_blank', 'noopener,noreferrer')
   }
 
-  const handleResume = () => {
-    if (targetAccountId === null || !onResumeLogin) return
-    onResumeLogin(targetAccountId)
-    onClose()
+  const handleResume = async () => {
+    if (targetAccountId === null || !target || !onResumeLogin || resuming) return
+    const effectiveAction = resolveEffectiveResumeAction(target, pageState)
+    const effectiveLabel = resolveRemoteDesktopResumeLabel(target, pageState)
+    setResuming(true)
+    try {
+      await onResumeLogin(targetAccountId, {
+        ...target,
+        resumeAction: effectiveAction,
+        resumeLabel: effectiveLabel,
+      })
+      onClose()
+    } catch {
+      // 失败提示由调用方展示，保持远程桌面打开方便继续处理
+    } finally {
+      setResuming(false)
+    }
   }
 
   const canResume = targetAccountId !== null && Boolean(onResumeLogin)
+  const resumeLabel = resolveRemoteDesktopResumeLabel(target, pageState)
+  const stageTone = getPageStateStageTone(pageState)
+  const stageTagColor =
+    stageTone === 'warning'
+      ? 'orange'
+      : stageTone === 'success'
+        ? 'green'
+        : stageTone === 'processing'
+          ? 'blue'
+          : 'default'
+  const statusBannerStyle =
+    pageState?.running && stageTone === 'warning'
+      ? {
+          background: token.colorWarningBg,
+          border: `1px solid ${token.colorWarningBorder}`,
+        }
+      : pageState?.running && stageTone === 'success'
+        ? {
+            background: token.colorSuccessBg,
+            border: `1px solid ${token.colorSuccessBorder}`,
+          }
+        : {
+            background: token.colorFillAlter,
+            border: `1px solid ${token.colorBorderSecondary}`,
+          }
 
   return (
     <Modal
@@ -132,6 +237,29 @@ export function RemoteDesktopModal({
           {session.requestKey === requestKey && session.focused ? (
             <Tag color="green" style={{ margin: 0 }}>已置顶目标窗口</Tag>
           ) : null}
+          {pageState?.running ? (
+            <>
+              <Tag color="geekblue" icon={<RadarChartOutlined />} style={{ margin: 0 }}>
+                {pageState.flow_label}
+              </Tag>
+              <Tag
+                color={stageTagColor}
+                icon={
+                  stageTone === 'warning' ? (
+                    <ExclamationCircleOutlined />
+                  ) : stageTone === 'success' ? (
+                    <CheckCircleOutlined />
+                  ) : undefined
+                }
+                style={{ margin: 0 }}
+              >
+                {pageState.stage_label}
+              </Tag>
+              {pageState.tab_count > 1 ? (
+                <Tag style={{ margin: 0 }}>{pageState.tab_count} 个标签页</Tag>
+              ) : null}
+            </>
+          ) : null}
         </Flex>
       }
     >
@@ -144,18 +272,36 @@ export function RemoteDesktopModal({
           marginBottom: 10,
           padding: '8px 12px',
           borderRadius: 6,
-          background: token.colorFillAlter,
-          border: `1px solid ${token.colorBorderSecondary}`,
+          ...statusBannerStyle,
         }}
       >
         <div style={{ flex: 1, minWidth: 260 }}>
-          <Text style={{ fontSize: 12 }}>
-            {target?.hint
-              ? target.hint
-              : canResume
-                ? '请在下方桌面中手动完成人机验证或确认提示，完成后点击右侧「我已完成验证，继续登录」即可从当前步骤续跑。'
-                : '正在实时查看容器虚拟桌面，可直接点击浏览器窗口进行操作。'}
-          </Text>
+          {pageState?.running ? (
+            <Flex vertical gap={2}>
+              <Text strong={stageTone === 'success' || stageTone === 'warning'} style={{ fontSize: 12 }}>
+                {pageState.summary}
+              </Text>
+              {pageState.active_url ? (
+                <Tooltip title={pageState.active_title ? `${pageState.active_title} · ${pageState.active_url}` : pageState.active_url}>
+                  <Text
+                    type="secondary"
+                    ellipsis
+                    style={{ fontSize: 11, fontFamily: "'SF Mono', Consolas, monospace" }}
+                  >
+                    当前页面：{pageState.active_url}
+                  </Text>
+                </Tooltip>
+              ) : null}
+            </Flex>
+          ) : (
+            <Text style={{ fontSize: 12 }}>
+              {target?.hint
+                ? target.hint
+                : canResume
+                  ? `请在下方桌面中手动完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
+                  : '正在实时查看容器虚拟桌面，可直接点击浏览器窗口进行操作。'}
+            </Text>
+          )}
         </div>
         <Space size={8} wrap>
           <Tooltip title="重新签发短期会话并刷新画面">
@@ -178,10 +324,13 @@ export function RemoteDesktopModal({
               size="small"
               type="primary"
               icon={<PlayCircleOutlined />}
-              disabled={resumeDisabled}
-              onClick={handleResume}
+              loading={resuming}
+              disabled={resumeDisabled || resuming}
+              onClick={() => {
+                void handleResume()
+              }}
             >
-              我已完成验证，继续登录
+              {resumeLabel}
             </Button>
           ) : null}
         </Space>

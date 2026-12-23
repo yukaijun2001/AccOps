@@ -6,3 +6,9 @@ export const maskEmail = (email: string): string => {
   const domain = email.slice(at);
   return `${local.slice(0, 3)}***${domain}`;
 };
+
+/** 密码等敏感短文本脱敏: •••••••• */
+export const maskSecret = (value: string): string => {
+  if (!value) return '';
+  return '•'.repeat(Math.min(Math.max(value.length, 6), 12));
+};

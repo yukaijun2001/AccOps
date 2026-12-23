@@ -9,6 +9,10 @@ import {
 } from '@ant-design/icons';
 
 import type { DashboardStats } from '@/api/dashboard';
+import {
+  formatMemoryUsageSummary,
+  getMemoryPressureMeta,
+} from './dashboardUtils';
 
 const { Text } = Typography;
 
@@ -31,6 +35,7 @@ export const DashboardKpiRow: React.FC<DashboardKpiRowProps> = ({
   const pay = stats?.payments_summary;
   const grp = stats?.groups_summary;
   const rt = stats?.runtime_summary;
+  const res = stats?.resources_summary;
   const sms = stats?.sms_summary;
 
   const totalAccounts = acc?.total ?? stats?.total_accounts ?? 0;
@@ -44,9 +49,23 @@ export const DashboardKpiRow: React.FC<DashboardKpiRowProps> = ({
   const seatsUsed = grp?.total_seats_used ?? 0;
   const seatPercent = seatCapacity > 0 ? Math.round((seatsUsed / seatCapacity) * 100) : 0;
 
-  const runningBrowsers = rt?.running_browsers ?? 0;
+  const runningBrowsers = res?.running_browsers ?? rt?.running_browsers ?? 0;
+  const maxBrowsers = res?.max_concurrent_browsers;
   const runningJobs = rt?.running_jobs ?? 0;
-  const isRuntimeActive = runningBrowsers > 0 || runningJobs > 0;
+  const queuedJobs = res?.queued_jobs ?? 0;
+  const isRuntimeActive = runningBrowsers > 0 || runningJobs > 0 || queuedJobs > 0;
+  const memory = res?.memory;
+  const memorySummaryText = formatMemoryUsageSummary(memory);
+  const pressureMeta = getMemoryPressureMeta(memory?.pressure_level);
+  const memoryPercent = memory?.available
+    ? Math.min(100, Math.max(0, Math.round(memory.usage_percent ?? 0)))
+    : 0;
+  const memoryStrokeColor =
+    pressureMeta.tone === 'critical'
+      ? token.colorError
+      : pressureMeta.tone === 'high' || pressureMeta.tone === 'elevated'
+        ? token.colorWarning
+        : token.colorSuccess;
 
   return (
     <>
@@ -345,7 +364,7 @@ export const DashboardKpiRow: React.FC<DashboardKpiRowProps> = ({
                       />
                     )}
                   </Flex>
-                  <Flex align="baseline" gap={10} style={{ marginTop: 6 }} wrap>
+                  <Flex align="baseline" gap={8} style={{ marginTop: 6 }} wrap>
                     <span
                       className="dashboard-tabular"
                       style={{
@@ -355,10 +374,11 @@ export const DashboardKpiRow: React.FC<DashboardKpiRowProps> = ({
                         color: isRuntimeActive ? token.colorPrimary : token.colorTextHeading,
                       }}
                     >
-                      {runningBrowsers + runningJobs}
+                      {runningBrowsers + runningJobs + queuedJobs}
                     </span>
                     <Text type="secondary" style={{ fontSize: 12 }} className="dashboard-tabular">
-                      浏览器 {runningBrowsers} · 任务 {runningJobs}
+                      浏览器 {maxBrowsers ? `${runningBrowsers}/${maxBrowsers}` : runningBrowsers} · 任务 {runningJobs}
+                      {queuedJobs > 0 ? ` · 排队 ${queuedJobs}` : ''}
                     </Text>
                   </Flex>
                 </div>
@@ -373,9 +393,41 @@ export const DashboardKpiRow: React.FC<DashboardKpiRowProps> = ({
                 </span>
               </Flex>
 
-              <div style={{ marginTop: 14 }}>
+              <div style={{ marginTop: 12 }}>
+                {memorySummaryText && (
+                  <div style={{ marginBottom: 6 }}>
+                    <Flex justify="space-between" align="center" gap={6} style={{ marginBottom: 3 }}>
+                      <Text
+                        type="secondary"
+                        style={{ fontSize: 11 }}
+                        className="dashboard-tabular dashboard-ellipsis"
+                      >
+                        {memorySummaryText}
+                      </Text>
+                      <Tag
+                        color={pressureMeta.color}
+                        style={{ margin: 0, fontSize: 10, lineHeight: '16px', paddingInline: 5, flexShrink: 0 }}
+                      >
+                        {pressureMeta.label}
+                      </Tag>
+                    </Flex>
+                    <Progress
+                      percent={memoryPercent}
+                      showInfo={false}
+                      size={['100%', 5]}
+                      strokeColor={memoryStrokeColor}
+                      railColor={token.colorFillSecondary}
+                      style={{ margin: 0 }}
+                    />
+                  </div>
+                )}
                 {isRuntimeActive ? (
                   <Flex gap={6} wrap align="center">
+                    {queuedJobs > 0 && (
+                      <Tag color="gold" style={{ margin: 0, fontSize: 11 }}>
+                        排队 {queuedJobs}
+                      </Tag>
+                    )}
                     {rt?.running_browser_accounts.slice(0, 2).map((b) => (
                       <Tag key={b.profile_id} color="processing" style={{ margin: 0, fontSize: 11 }}>
                         {b.email}

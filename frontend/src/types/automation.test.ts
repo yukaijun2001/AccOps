@@ -3,9 +3,15 @@ import { describe, expect, it } from 'vitest'
 import {
   createAccountOpState,
   formatAutomationErrorBadge,
+  isAccountOpCancelled,
+  isAccountOpCancelling,
+  isAccountOpQueued,
+  isAutomationJobActive,
   jobSnapshotToOpState,
   mergeAutomationStep,
   needsManualDesktopIntervention,
+  removeAccountOpState,
+  shouldClearOpStateOnBrowserStop,
   updateAccountOpState,
   type AutomationJobSnapshot,
 } from './automation'
@@ -73,6 +79,7 @@ describe('automation state helpers', () => {
   it('formats known error badges and ignores unknown codes', () => {
     expect(formatAutomationErrorBadge('captcha_required')).toBe('人机验证')
     expect(formatAutomationErrorBadge('invalid_credentials')).toBe('凭据异常')
+    expect(formatAutomationErrorBadge('cancelled')).toBe('已取消')
     expect(formatAutomationErrorBadge('unknown_code')).toBeNull()
     expect(formatAutomationErrorBadge(null)).toBeNull()
   })
@@ -149,5 +156,155 @@ describe('automation state helpers', () => {
     expect(failedState.resultErrorCode).toBe('captcha_required')
     expect(needsManualDesktopIntervention(failedState)).toBe(true)
     expect(formatAutomationErrorBadge('cookies_expired')).toBe('登录态失效')
+    expect(formatAutomationErrorBadge('no_google_one_subscription')).toBe('未订阅 Google One')
+    expect(formatAutomationErrorBadge('browser_pool_full')).toBe('浏览器并发已满')
+    expect(formatAutomationErrorBadge('memory_pressure')).toBe('容器内存告急')
+  })
+
+  it('treats queued job snapshots as active and preserves queued indicator', () => {
+    expect(isAutomationJobActive('queued')).toBe(true)
+    expect(isAutomationJobActive('running')).toBe(true)
+    expect(isAutomationJobActive('completed')).toBe(false)
+    expect(isAutomationJobActive('failed')).toBe(false)
+    expect(isAutomationJobActive('cancelled')).toBe(false)
+    expect(isAutomationJobActive(null)).toBe(false)
+
+    const queuedSnapshot: AutomationJobSnapshot = {
+      job_id: 'job-q-1',
+      account_id: 21,
+      action: 'login',
+      op_key: 'login',
+      slot_type: 'browser',
+      status: 'queued',
+      steps: [
+        {
+          type: 'step',
+          name: '任务排队中',
+          status: 'info',
+          message: '当前浏览器并发已满 (3/3)，已进入队列等待...',
+        },
+      ],
+      result: null,
+      started_at: 2000,
+      finished_at: null,
+    }
+
+    const queuedState = jobSnapshotToOpState(queuedSnapshot)
+    expect(queuedState.runningOpKey).toBe('login')
+    expect(queuedState.lastOpKey).toBe('login')
+    expect(queuedState.resultSuccess).toBeNull()
+    expect(queuedState.resultMsg).toBe('')
+    expect(queuedState.queued).toBe(true)
+    expect(isAccountOpQueued(queuedState)).toBe(true)
+
+    const cancelledQueued = jobSnapshotToOpState({
+      ...queuedSnapshot,
+      status: 'cancelled',
+      result: { type: 'result', success: false, error_code: 'cancelled', message: '操作已取消' },
+      finished_at: 2005,
+    })
+    expect(cancelledQueued.runningOpKey).toBeNull()
+    expect(cancelledQueued.resultSuccess).toBe(false)
+    expect(cancelledQueued.resultMsg).toBe('操作已取消')
+    expect(cancelledQueued.resultErrorCode).toBe('cancelled')
+    expect(cancelledQueued.cancelling).toBe(false)
+    expect(isAccountOpQueued(cancelledQueued)).toBe(false)
+    expect(isAccountOpCancelling(cancelledQueued)).toBe(false)
+    expect(isAccountOpCancelled(cancelledQueued)).toBe(true)
+    expect(needsManualDesktopIntervention(cancelledQueued)).toBe(false)
+  })
+
+  it('maps cancelling state for active snapshots and clears it on terminal snapshots', () => {
+    const cancellingRunningSnapshot: AutomationJobSnapshot = {
+      job_id: 'job-cancel-1',
+      account_id: 33,
+      action: 'login',
+      op_key: 'login',
+      status: 'running',
+      cancelling: true,
+      steps: [
+        {
+          type: 'step',
+          name: '取消操作',
+          status: 'info',
+          message: '正在取消...',
+        },
+      ],
+      result: null,
+      started_at: 3000,
+      finished_at: null,
+    }
+
+    const cancellingState = jobSnapshotToOpState(cancellingRunningSnapshot)
+    expect(cancellingState.runningOpKey).toBe('login')
+    expect(cancellingState.cancelling).toBe(true)
+    expect(isAccountOpCancelling(cancellingState)).toBe(true)
+    expect(isAccountOpCancelled(cancellingState)).toBe(false)
+
+    const activeNotCancelling = jobSnapshotToOpState({
+      ...cancellingRunningSnapshot,
+      cancelling: false,
+    })
+    expect(activeNotCancelling.cancelling).toBe(false)
+    expect(isAccountOpCancelling(activeNotCancelling)).toBe(false)
+
+    const terminalCancelled = jobSnapshotToOpState({
+      ...cancellingRunningSnapshot,
+      status: 'cancelled',
+      cancelling: true,
+      result: {
+        type: 'result',
+        success: false,
+        error_code: 'cancelled',
+        message: '操作已取消',
+      },
+      finished_at: 3010,
+    })
+    expect(terminalCancelled.runningOpKey).toBeNull()
+    expect(terminalCancelled.cancelling).toBe(false)
+    expect(terminalCancelled.resultErrorCode).toBe('cancelled')
+    expect(isAccountOpCancelling(terminalCancelled)).toBe(false)
+    expect(isAccountOpCancelled(terminalCancelled)).toBe(true)
+
+    const terminalCompleted = jobSnapshotToOpState({
+      ...cancellingRunningSnapshot,
+      status: 'completed',
+      cancelling: true,
+      result: { type: 'result', success: true, message: '操作成功' },
+      finished_at: 3010,
+    })
+    expect(terminalCompleted.cancelling).toBe(false)
+    expect(isAccountOpCancelled(terminalCompleted)).toBe(false)
+  })
+
+  it('removes account op state cleanly and decides when browser stop clears logs', () => {
+    const initial = {
+      18: updateAccountOpState({}, 18, {
+        runningOpKey: null,
+        lastOpKey: 'payments-country',
+        resultSuccess: false,
+        resultMsg: 'Google 重验证触发人机验证',
+        resultErrorCode: 'captcha_required',
+      })[18],
+      19: createAccountOpState('family-discover'),
+    }
+
+    expect(removeAccountOpState(initial, 999)).toBe(initial)
+
+    const removed = removeAccountOpState(initial, 18)
+    expect(removed[18]).toBeUndefined()
+    expect(removed[19]).toBe(initial[19])
+
+    expect(shouldClearOpStateOnBrowserStop(null)).toBe(false)
+    expect(shouldClearOpStateOnBrowserStop(initial[18])).toBe(true)
+    expect(shouldClearOpStateOnBrowserStop(createAccountOpState('payments-country'))).toBe(true)
+    expect(shouldClearOpStateOnBrowserStop(initial[19])).toBe(false)
+    expect(
+      shouldClearOpStateOnBrowserStop({
+        ...initial[19],
+        runningOpKey: null,
+        resultSuccess: true,
+      }),
+    ).toBe(true)
   })
 })

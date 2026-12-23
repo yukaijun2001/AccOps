@@ -28,18 +28,33 @@ from services.automation.persistence import (
 )
 from services.automation.runners import (
     run_auto_login,
+    run_discover_family,
     run_remove_family_member,
     run_send_family_invite,
 )
-from services.automation.types import CancellationToken
+from services.automation.types import (
+    CancellationToken,
+    CancelledError,
+    ErrorCode,
+    bind_cancel_token,
+)
 from services.automation.ws_helpers import (
     create_step_handler,
     drain_task_queue,
-    flush_step_messages,
     get_task_result,
 )
 from services.browser import browser_manager
 from services.group_sync import sync_group_after_action, sync_group_from_discover
+
+
+async def _send_cancelled_result(ws: WebSocket) -> None:
+    await ws.send_json({
+        "type": "result",
+        "success": False,
+        "message": "操作已取消",
+        "error_code": ErrorCode.CANCELLED.value,
+        "duration_ms": 0,
+    })
 
 
 def _swap_ensure_browser_profile(account_id: int):
@@ -159,7 +174,8 @@ async def _swap_phase_remove(
         task = asyncio.ensure_future(
             run_remove_family_member(profile_id, email, password, totp_secret, on_step=step, cancel_token=cancel_token)
         )
-        if not await drain_task_queue(ws, msg_queue, task, cancel_token):
+        drained = await drain_task_queue(ws, msg_queue, task, cancel_token)
+        if not drained or cancel_token.is_cancelled:
             return -1
 
         result, error = get_task_result(task)
@@ -195,7 +211,7 @@ async def _swap_phase_login_and_accept(
     login_fail = []
     for i, email in enumerate(invite_success):
         if cancel_token.is_cancelled:
-            break
+            raise CancelledError("操作已被用户取消")
 
         info = sub_map.get(email.lower())
         if not info:
@@ -208,14 +224,26 @@ async def _swap_phase_login_and_accept(
                 test_cookies = json.loads(cookies_json)
 
                 def _validate_cookies(_c=test_cookies):
-                    with FamilyAPI(_c):
+                    with bind_cancel_token(cancel_token), FamilyAPI(_c):
                         pass  # constructor refresh_tokens 成功 = cookies 有效
 
-                await asyncio.get_running_loop().run_in_executor(None, _validate_cookies)
+                validate_task = asyncio.ensure_future(
+                    asyncio.get_running_loop().run_in_executor(None, _validate_cookies)
+                )
+                drained = await drain_task_queue(ws, msg_queue, validate_task, cancel_token)
+                if not drained or cancel_token.is_cancelled:
+                    raise CancelledError("操作已被用户取消")
+                _v_res, v_err = get_task_result(validate_task)
+                if v_err:
+                    raise RuntimeError(v_err)
                 login_success += 1
                 await ws.send_json({"type": "step", "name": f"验证 {email}", "status": "ok", "message": "cookies 有效"})
                 continue
+            except CancelledError:
+                raise
             except Exception:
+                if cancel_token.is_cancelled:
+                    raise CancelledError("操作已被用户取消")
                 pass
 
         await ws.send_json({"type": "step", "name": f"登录 {email}", "status": "running", "message": f"({i+1}/{len(invite_success)})"})
@@ -245,38 +273,59 @@ async def _swap_phase_login_and_accept(
                         return fresh_bp
 
                 fresh_bp = await asyncio.get_running_loop().run_in_executor(None, _launch_sub)
-                await browser_manager.launch(fresh_bp)
+                await browser_manager.launch(fresh_bp, wait_timeout=120.0, cancel_token=cancel_token)
+        except CancelledError:
+            raise
         except Exception as exc:
+            if cancel_token.is_cancelled:
+                raise CancelledError("操作已被用户取消")
             login_fail.append(f"{email}: 启动浏览器失败 {exc}")
             continue
 
+        browser_manager.acquire_activity(sub_profile_id)
         try:
             from services.verification import extract_verification_link
             verification_url = extract_verification_link(info["notes"]) or ""
 
-            result = await run_auto_login(
-                sub_profile_id, email, info["password"], info["totp_secret"],
-                info["recovery_email"], verification_url,
-                on_step=create_step_handler(msg_queue, 2000 + i * 100),
-                cancel_token=cancel_token,
+            login_task = asyncio.ensure_future(
+                run_auto_login(
+                    sub_profile_id, email, info["password"], info["totp_secret"],
+                    info["recovery_email"], verification_url,
+                    on_step=create_step_handler(msg_queue, 2000 + i * 100),
+                    cancel_token=cancel_token,
+                )
             )
-            await flush_step_messages(ws, msg_queue)
+            drained = await drain_task_queue(ws, msg_queue, login_task, cancel_token)
+            if not drained or cancel_token.is_cancelled:
+                raise CancelledError("操作已被用户取消")
+            result, login_error = get_task_result(login_task)
 
             if result and result.success:
                 login_success += 1
                 save_browser_cookies(info["id"], sub_profile_id)
                 await ws.send_json({"type": "step", "name": f"登录 {email}", "status": "ok", "message": "已保存 cookies"})
             else:
-                login_fail.append(f"{email}: {result.message if result else '登录失败'}")
-                await ws.send_json({"type": "step", "name": f"登录 {email}", "status": "fail", "message": result.message if result else "登录失败"})
+                fail_text = result.message if result else (login_error or "登录失败")
+                login_fail.append(f"{email}: {fail_text}")
+                await ws.send_json({"type": "step", "name": f"登录 {email}", "status": "fail", "message": fail_text})
+        except CancelledError:
+            raise
         except Exception as exc:
+            if cancel_token.is_cancelled:
+                raise CancelledError("操作已被用户取消")
             login_fail.append(f"{email}: {exc}")
         finally:
+            browser_manager.release_activity(sub_profile_id)
             try:
-                await browser_manager.stop(sub_profile_id)
+                try:
+                    await browser_manager.stop(sub_profile_id, clear_account_job=False)
+                except TypeError:
+                    await browser_manager.stop(sub_profile_id)
             except Exception:
                 pass
 
+    if cancel_token.is_cancelled:
+        raise CancelledError("操作已被用户取消")
     await ws.send_json({"type": "step", "name": "登录完成", "status": "ok", "message": f"登录成功 {login_success}/{len(invite_success)}"})
 
     # ── 自动接受邀请 ──
@@ -287,7 +336,7 @@ async def _swap_phase_login_and_accept(
 
     for i, email in enumerate(invite_success):
         if cancel_token.is_cancelled:
-            break
+            raise CancelledError("操作已被用户取消")
 
         await ws.send_json({"type": "step", "name": f"接受 {email}", "status": "running", "message": f"({i+1}/{len(invite_success)})"})
 
@@ -310,10 +359,18 @@ async def _swap_phase_login_and_accept(
             cookies = json.loads(cookies_json)
 
             def _accept(_c=cookies):
-                with FamilyAPI(_c) as api:
+                with bind_cancel_token(cancel_token), FamilyAPI(_c) as api:
                     return api.accept_invite()
 
-            result = await asyncio.get_running_loop().run_in_executor(None, _accept)
+            accept_task = asyncio.ensure_future(
+                asyncio.get_running_loop().run_in_executor(None, _accept)
+            )
+            drained = await drain_task_queue(ws, msg_queue, accept_task, cancel_token)
+            if not drained or cancel_token.is_cancelled:
+                raise CancelledError("操作已被用户取消")
+            result, accept_err = get_task_result(accept_task)
+            if result is None:
+                raise RuntimeError(accept_err or "接受邀请异常")
             if result.get("success"):
                 accept_success += 1
                 await ws.send_json({"type": "step", "name": f"接受 {email}", "status": "ok", "message": "已加入"})
@@ -323,7 +380,11 @@ async def _swap_phase_login_and_accept(
                 error_msg = result.get("error", "接受失败")
                 accept_fail.append(f"{email}: {error_msg}")
                 await ws.send_json({"type": "step", "name": f"接受 {email}", "status": "fail", "message": error_msg})
+        except CancelledError:
+            raise
         except Exception as exc:
+            if cancel_token.is_cancelled:
+                raise CancelledError("操作已被用户取消")
             accept_fail.append(f"{email}: {exc}")
             await ws.send_json({"type": "step", "name": f"接受 {email}", "status": "fail", "message": str(exc)[:100]})
 
@@ -335,8 +396,12 @@ async def _swap_phase_discover_sync(
     profile_id: int | None,
     account_id: int,
     invite_success: list[str],
+    msg_queue: queue.Queue | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> int:
     """阶段5: 完整 discover 同步。返回实际加入数。"""
+    if cancel_token is not None and cancel_token.is_cancelled:
+        raise CancelledError("操作已被用户取消")
     await ws.send_json({"type": "step", "name": PHASE_DISCOVER_SYNC, "status": "info", "message": "执行完整同步..."})
 
     verified_count = 0
@@ -348,17 +413,37 @@ async def _swap_phase_discover_sync(
             await ws.send_json({"type": "step", "name": "同步验证", "status": "skip", "message": "主号信息缺失"})
             return 0
 
-        dr = await asyncio.get_running_loop().run_in_executor(
-            None,
-            discover_family_by_cookies,
-            account_id,
-            main_info["cookies_json"],
-            profile_id,
-            main_info["email"],
-            main_info["password"],
-            main_info["totp_secret"],
-            main_info["recovery_email"],
-        )
+        if cancel_token is not None and msg_queue is not None:
+            discover_task = asyncio.ensure_future(
+                run_discover_family(
+                    account_id,
+                    main_info["cookies_json"],
+                    profile_id,
+                    main_info["email"],
+                    main_info["password"],
+                    main_info["totp_secret"],
+                    main_info["recovery_email"],
+                    cancel_token=cancel_token,
+                )
+            )
+            drained = await drain_task_queue(ws, msg_queue, discover_task, cancel_token)
+            if not drained or cancel_token.is_cancelled:
+                raise CancelledError("操作已被用户取消")
+            dr, discover_err = get_task_result(discover_task)
+            if dr is None and discover_err:
+                raise RuntimeError(discover_err)
+        else:
+            dr = await asyncio.get_running_loop().run_in_executor(
+                None,
+                discover_family_by_cookies,
+                account_id,
+                main_info["cookies_json"],
+                profile_id,
+                main_info["email"],
+                main_info["password"],
+                main_info["totp_secret"],
+                main_info["recovery_email"],
+            )
 
         if dr and dr.success:
             sync_group_from_discover(account_id, dr)
@@ -374,7 +459,11 @@ async def _swap_phase_discover_sync(
             await ws.send_json({"type": "step", "name": "同步验证", "status": "ok", "message": f"discover 同步完成, 实际加入 {verified_count}/{len(invite_success)}"})
         else:
             await ws.send_json({"type": "step", "name": "同步验证", "status": "skip", "message": f"discover 失败: {dr.message if dr else '未知'}, 以接受结果为准"})
+    except CancelledError:
+        raise
     except Exception as exc:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise CancelledError("操作已被用户取消")
         await ws.send_json({"type": "step", "name": "同步验证", "status": "skip", "message": f"同步异常: {str(exc)[:80]}"})
 
     return verified_count
@@ -393,19 +482,9 @@ async def handle_family_swap(
     specific_emails: list[str] | None = None,
 ) -> bool:
     """统一换号：移除旧子号 → 选取/指定新子号 → 邀请 → 自动接受 → discover 同步。"""
-
-    if not profile_id or not browser_manager.is_running(profile_id):
-        await ws.send_json({"type": "step", "name": "启动浏览器", "status": "running", "message": "自动启动主号浏览器..."})
-        try:
-            bp = await asyncio.get_running_loop().run_in_executor(
-                None, _swap_ensure_browser_profile, account_id,
-            )
-            profile_id = bp.id
-            await browser_manager.launch(bp)
-            await ws.send_json({"type": "step", "name": "启动浏览器", "status": "ok", "message": "浏览器已启动"})
-        except Exception as exc:
-            await ws.send_json({"type": "result", "success": False, "message": f"启动浏览器失败: {exc}", "duration_ms": 0})
-            return True
+    if cancel_token.is_cancelled:
+        await _send_cancelled_result(ws)
+        return False
 
     if not remove_emails:
         emails, _ = await asyncio.get_running_loop().run_in_executor(
@@ -425,71 +504,135 @@ async def handle_family_swap(
             "message": f"将移除 {len(remove_emails)} 个子号: {', '.join(remove_emails)}",
         })
 
-    remove_success = 0
-    if remove_emails:
-        remove_success = await _swap_phase_remove(
-            ws, msg_queue, cancel_token, profile_id, account_id, password, totp_secret, remove_emails,
-        )
-        if remove_success < 0:  # cancelled
+    auto_launched_main = False
+    if not profile_id or not browser_manager.is_running(profile_id):
+        await ws.send_json({"type": "step", "name": "启动浏览器", "status": "running", "message": "自动启动主号浏览器..."})
+        try:
+            bp = await asyncio.get_running_loop().run_in_executor(
+                None, _swap_ensure_browser_profile, account_id,
+            )
+            profile_id = bp.id
+            await browser_manager.launch(bp, wait_timeout=120.0, cancel_token=cancel_token)
+            auto_launched_main = True
+            await ws.send_json({"type": "step", "name": "启动浏览器", "status": "ok", "message": "浏览器已启动"})
+        except CancelledError:
+            await _send_cancelled_result(ws)
             return False
-        if remove_success < len(remove_emails):
-            await ws.send_json({
-                "type": "result",
-                "success": False,
-                "message": f"移除未全部成功 ({remove_success}/{len(remove_emails)}), 已中止换号",
-                "duration_ms": 0,
-            })
+        except Exception as exc:
+            if cancel_token.is_cancelled:
+                await _send_cancelled_result(ws)
+                return False
+            await ws.send_json({"type": "result", "success": False, "message": f"启动浏览器失败: {exc}", "duration_ms": 0})
             return True
 
-    if specific_emails:
-        selected_emails = specific_emails
-        actual_count = len(selected_emails)
-        await ws.send_json({"type": "step", "name": PHASE_INVITE_NEW, "status": "info", "message": f"指定 {actual_count} 个账号"})
-    else:
-        await ws.send_json({"type": "result", "success": False, "message": "请指定新成员邮箱", "duration_ms": 0})
-        return True
+    browser_manager.acquire_activity(profile_id)
+    try:
+        remove_success = 0
+        if remove_emails:
+            remove_success = await _swap_phase_remove(
+                ws, msg_queue, cancel_token, profile_id, account_id, password, totp_secret, remove_emails,
+            )
+            if remove_success < 0:  # cancelled
+                await _send_cancelled_result(ws)
+                return False
+            if remove_success < len(remove_emails):
+                await ws.send_json({
+                    "type": "result",
+                    "success": False,
+                    "message": f"移除未全部成功 ({remove_success}/{len(remove_emails)}), 已中止换号",
+                    "duration_ms": 0,
+                })
+                return True
 
-    await ws.send_json({"type": "step", "name": "选号完成", "status": "ok", "message": f"已选取 {actual_count} 个: {', '.join(selected_emails)}"})
-
-    invite_success = []
-    invite_fail = []
-
-    for i, email in enumerate(selected_emails):
-        if cancel_token.is_cancelled:
-            break
-        step = create_step_handler(msg_queue, 1000 + i * 50)
-        step({"type": "step", "name": f"邀请 {email}", "status": "running", "message": f"({i+1}/{actual_count})"})
-
-        task = asyncio.ensure_future(
-            run_send_family_invite(profile_id, email, on_step=step, cancel_token=cancel_token)
-        )
-        if not await drain_task_queue(ws, msg_queue, task, cancel_token):
-            return False
-
-        result, error = get_task_result(task)
-        if result and result.success:
-            invite_success.append(email)
-            sync_group_after_action(ACTION_FAMILY_INVITE, account_id, True, result.message, {"invite_email": email})
+        if specific_emails:
+            selected_emails = specific_emails
+            actual_count = len(selected_emails)
+            await ws.send_json({"type": "step", "name": PHASE_INVITE_NEW, "status": "info", "message": f"指定 {actual_count} 个账号"})
         else:
-            invite_fail.append(f"{email}: {result.message if result else error}")
+            await ws.send_json({"type": "result", "success": False, "message": "请指定新成员邮箱", "duration_ms": 0})
+            return True
 
-    await ws.send_json({"type": "step", "name": "邀请完成", "status": "ok", "message": f"邀请成功 {len(invite_success)}/{actual_count}"})
+        await ws.send_json({"type": "step", "name": "选号完成", "status": "ok", "message": f"已选取 {actual_count} 个: {', '.join(selected_emails)}"})
 
-    if not invite_success:
-        await ws.send_json({"type": "result", "success": False, "message": f"邀请全部失败: {'; '.join(invite_fail)}", "duration_ms": 0})
-        return True
+        invite_success = []
+        invite_fail = []
+
+        for i, email in enumerate(selected_emails):
+            if cancel_token.is_cancelled:
+                await _send_cancelled_result(ws)
+                return False
+            step = create_step_handler(msg_queue, 1000 + i * 50)
+            step({"type": "step", "name": f"邀请 {email}", "status": "running", "message": f"({i+1}/{actual_count})"})
+
+            task = asyncio.ensure_future(
+                run_send_family_invite(profile_id, email, on_step=step, cancel_token=cancel_token)
+            )
+            drained = await drain_task_queue(ws, msg_queue, task, cancel_token)
+            if not drained or cancel_token.is_cancelled:
+                await _send_cancelled_result(ws)
+                return False
+
+            result, error = get_task_result(task)
+            if result and result.success:
+                invite_success.append(email)
+                sync_group_after_action(ACTION_FAMILY_INVITE, account_id, True, result.message, {"invite_email": email})
+            else:
+                invite_fail.append(f"{email}: {result.message if result else error}")
+
+        await ws.send_json({"type": "step", "name": "邀请完成", "status": "ok", "message": f"邀请成功 {len(invite_success)}/{actual_count}"})
+
+        if not invite_success:
+            await ws.send_json({"type": "result", "success": False, "message": f"邀请全部失败: {'; '.join(invite_fail)}", "duration_ms": 0})
+            return True
+    finally:
+        # 主号阶段完成后先保存 Cookies 并释放活跃锁；若是本流程自动拉起的主号浏览器，
+        # 在进入子号登录前主动关闭，避免单换号任务同时占 2 个浏览器槽位引发并发死锁。
+        if not cancel_token.is_cancelled and profile_id and browser_manager.is_running(profile_id):
+            try:
+                save_browser_cookies(account_id, profile_id)
+            except Exception:
+                pass
+        browser_manager.release_activity(profile_id)
+        if auto_launched_main and profile_id and browser_manager.is_running(profile_id):
+            try:
+                try:
+                    await browser_manager.stop(profile_id, clear_account_job=False)
+                except TypeError:
+                    await browser_manager.stop(profile_id)
+            except Exception:
+                pass
+
+    if cancel_token.is_cancelled:
+        await _send_cancelled_result(ws)
+        return False
 
     sub_map = await asyncio.get_running_loop().run_in_executor(
         None, _swap_batch_load_sub_accounts, invite_success,
     )
 
-    accept_success, accept_fail = await _swap_phase_login_and_accept(
-        ws, msg_queue, cancel_token, account_id, invite_success, sub_map,
-    )
+    try:
+        accept_success, accept_fail = await _swap_phase_login_and_accept(
+            ws, msg_queue, cancel_token, account_id, invite_success, sub_map,
+        )
+        if cancel_token.is_cancelled:
+            await _send_cancelled_result(ws)
+            return False
 
-    verified_count = await _swap_phase_discover_sync(
-        ws, profile_id, account_id, invite_success,
-    )
+        verified_count = await _swap_phase_discover_sync(
+            ws,
+            profile_id,
+            account_id,
+            invite_success,
+            msg_queue=msg_queue,
+            cancel_token=cancel_token,
+        )
+    except CancelledError:
+        await _send_cancelled_result(ws)
+        return False
+
+    if cancel_token.is_cancelled:
+        await _send_cancelled_result(ws)
+        return False
     if verified_count > 0:
         accept_success = verified_count
 

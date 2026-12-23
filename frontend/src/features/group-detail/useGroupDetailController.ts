@@ -19,18 +19,23 @@ import { uploadToCliproxy } from '@/api/cliproxy'
 import type { AutomationOperationDefinition } from '@/features/automation/operationMeta'
 import { createDefaultBrowserProfile } from '@/features/browser/browserProfileDefaults'
 import type { RemoteDesktopTarget } from '@/features/browser/components/RemoteDesktopModal'
+import { mapOpKeyToResumeAction } from '@/features/browser/remoteDesktop'
 import {
+  areNumberRecordsEqual,
+  areNumberSetsEqual,
   buildBrowserRuntimeState,
   updateLoadingAccountSet,
   updateRunningAccountSet,
 } from '@/features/browser/runtime'
+import { useBrowserStatusSync } from '@/features/browser/useBrowserStatusSync'
 import {
   useAutomation,
   useAutomationEvents,
   useAutomationOpStates,
 } from '@/contexts/automationContext'
 import type { Account, Group } from '@/types'
-import { getErrorMessage } from '@/utils/http'
+import { shouldClearOpStateOnBrowserStop } from '@/types/automation'
+import { getErrorMessage, isBrowserPoolBusyError } from '@/utils/http'
 import { generateTOTP } from '@/utils/totp'
 
 import { useSwapOperation } from './useSwapOperation'
@@ -62,8 +67,15 @@ export function useGroupDetailController(groupId: number) {
   const [availableAccountOptions, setAvailableAccountOptions] = useState<{ label: string; value: string }[]>([])
   const [availableAccountsLoading, setAvailableAccountsLoading] = useState(false)
   const availableSearchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const prevBrowserRunningRef = useRef<Set<number>>(new Set())
 
-  const { execute, cancel, setOpState, resetOpState } = useAutomation()
+  const { execute, cancel, setOpState, resetOpState, clearOpState } = useAutomation()
+  const opStates = useAutomationOpStates()
+  const opStatesRef = useRef(opStates)
+
+  useEffect(() => {
+    opStatesRef.current = opStates
+  }, [opStates])
 
   const loadGroup = useCallback(async () => {
     setLoading(true)
@@ -81,17 +93,33 @@ export function useGroupDetailController(groupId: number) {
     try {
       const { data } = await getBrowserProfiles()
       const runtimeState = buildBrowserRuntimeState(data.profiles)
-      setProfileMap(runtimeState.profileMap)
-      setBrowserRunning(runtimeState.runningAccountIds)
+      const prevRunning = prevBrowserRunningRef.current
+      for (const accountId of prevRunning) {
+        if (!runtimeState.runningAccountIds.has(accountId)) {
+          if (shouldClearOpStateOnBrowserStop(opStatesRef.current[accountId])) {
+            clearOpState(accountId)
+          }
+          setRemoteDesktopTarget((previous) => (previous?.accountId === accountId ? null : previous))
+        }
+      }
+      prevBrowserRunningRef.current = new Set(runtimeState.runningAccountIds)
+      setProfileMap((prev) =>
+        areNumberRecordsEqual(prev, runtimeState.profileMap) ? prev : runtimeState.profileMap,
+      )
+      setBrowserRunning((prev) =>
+        areNumberSetsEqual(prev, runtimeState.runningAccountIds) ? prev : runtimeState.runningAccountIds,
+      )
     } catch {
       // noop
     }
-  }, [])
+  }, [clearOpState])
 
   useEffect(() => {
     void loadGroup()
     void loadBrowserStatus()
   }, [loadBrowserStatus, loadGroup])
+
+  useBrowserStatusSync(loadBrowserStatus, browserRunning.size > 0)
 
   // 清理防抖 timer
   useEffect(() => {
@@ -102,12 +130,19 @@ export function useGroupDetailController(groupId: number) {
     }
   }, [])
 
-  // 任务成功后刷新本分组数据（Provider 内已经弹了全局 message，这里只做本页副作用）
+  // 任务结束后同步本分组数据与浏览器真实运行态（Provider 内已经弹了全局 message，这里只做本页副作用）
   useAutomationEvents({
     onSuccess: (_opKey, _message, accountId) => {
       if (group?.accounts?.some((account) => account.id === accountId)) {
         void loadGroup()
       }
+      void loadBrowserStatus()
+    },
+    onFail: () => {
+      void loadBrowserStatus()
+    },
+    onError: () => {
+      void loadBrowserStatus()
     },
   })
 
@@ -139,15 +174,25 @@ export function useGroupDetailController(groupId: number) {
       }
 
       await launchBrowser(profileId)
+      prevBrowserRunningRef.current.add(accountId)
       setBrowserRunning((previous) => updateRunningAccountSet(previous, accountId, true))
+      void loadBrowserStatus()
       msg.success('浏览器已启动，开始自动登录...')
       executeViaWs(accountId, 'login', {}, 'login')
     } catch (error: unknown) {
-      msg.error(getErrorMessage(error, '启动失败'))
+      if (isBrowserPoolBusyError(error)) {
+        msg.warning({
+          content: getErrorMessage(error, '浏览器并发已满或内存不足，请稍候重试'),
+          duration: 6,
+        })
+      } else {
+        msg.error(getErrorMessage(error, '启动失败'))
+      }
+      void loadBrowserStatus()
     } finally {
       toggleBrowserLoading(accountId, false)
     }
-  }, [executeViaWs, group?.accounts, msg, profileMap, toggleBrowserLoading])
+  }, [executeViaWs, group?.accounts, loadBrowserStatus, msg, profileMap, toggleBrowserLoading])
 
   const handleStopBrowser = useCallback(async (accountId: number) => {
     const profileId = profileMap[accountId]
@@ -158,24 +203,37 @@ export function useGroupDetailController(groupId: number) {
     toggleBrowserLoading(accountId, true)
     try {
       await stopBrowser(profileId)
+      prevBrowserRunningRef.current.delete(accountId)
       setBrowserRunning((previous) => updateRunningAccountSet(previous, accountId, false))
+      if (shouldClearOpStateOnBrowserStop(opStatesRef.current[accountId])) {
+        clearOpState(accountId)
+      }
+      setRemoteDesktopTarget((previous) => (previous?.accountId === accountId ? null : previous))
       msg.success('浏览器已停止')
     } catch (error: unknown) {
       msg.error(getErrorMessage(error, '停止失败'))
+      void loadBrowserStatus()
     } finally {
       toggleBrowserLoading(accountId, false)
     }
-  }, [msg, profileMap, toggleBrowserLoading])
+  }, [clearOpState, loadBrowserStatus, msg, profileMap, toggleBrowserLoading])
 
   const handleToggleBrowser = useCallback((accountId: number, running: boolean) => {
     if (running) {
-      cancel(accountId)
+      if (opStatesRef.current[accountId]?.runningOpKey) {
+        cancel(accountId)
+      }
       void handleStopBrowser(accountId)
       return
     }
 
     void handleLaunchBrowser(accountId)
   }, [cancel, handleLaunchBrowser, handleStopBrowser])
+
+  const handleCancelOperation = useCallback((accountId: number) => {
+    cancel(accountId)
+    msg.info('已请求取消任务')
+  }, [cancel, msg])
 
   const handleDiscover = useCallback(async (accountId: number) => {
     resetOpState(accountId, 'family-discover')
@@ -193,7 +251,7 @@ export function useGroupDetailController(groupId: number) {
     } catch (error: unknown) {
       msg.error(getErrorMessage(error, '同步请求失败'))
     } finally {
-      setOpState(accountId, { runningOpKey: null })
+      setOpState(accountId, { runningOpKey: null, cancelling: false })
     }
   }, [loadGroup, msg, resetOpState, setOpState])
 
@@ -286,11 +344,18 @@ export function useGroupDetailController(groupId: number) {
   const handleOpenRemoteDesktop = useCallback(
     (account?: Account | null, hint?: string) => {
       if (account) {
+        const accountOp = opStates[account.id]
+        const extraAction =
+          typeof accountOp?.resultExtra?.resume_action === 'string'
+            ? mapOpKeyToResumeAction(accountOp.resultExtra.resume_action)
+            : undefined
+        const inferredAction = extraAction ?? mapOpKeyToResumeAction(accountOp?.lastOpKey)
         setRemoteDesktopTarget({
           accountId: account.id,
           profileId: profileMap[account.id] ?? null,
           email: account.email,
           hint: hint ?? null,
+          resumeAction: inferredAction,
         })
         return
       }
@@ -301,7 +366,7 @@ export function useGroupDetailController(groupId: number) {
         hint: hint ?? null,
       })
     },
-    [profileMap],
+    [opStates, profileMap],
   )
 
   const handleCloseRemoteDesktop = useCallback(() => {
@@ -309,14 +374,38 @@ export function useGroupDetailController(groupId: number) {
   }, [])
 
   const handleResumeLogin = useCallback(
-    (accountId: number) => {
+    (accountId: number, target?: RemoteDesktopTarget) => {
       if (!browserRunning.has(accountId)) {
         void handleLaunchBrowser(accountId)
         return
       }
+      const accountOp = opStates[accountId]
+      const extraAction =
+        typeof accountOp?.resultExtra?.resume_action === 'string'
+          ? mapOpKeyToResumeAction(accountOp.resultExtra.resume_action)
+          : undefined
+      const action =
+        target?.resumeAction ?? extraAction ?? mapOpKeyToResumeAction(accountOp?.lastOpKey) ?? 'login'
+
+      if (action === 'payments-country') {
+        msg.info('正在继续改美区，请稍候...')
+        executeViaWs(accountId, 'payments-country', {}, 'payments-country')
+        return
+      }
+      if (action === 'oauth') {
+        msg.info('正在继续 OAuth 授权，请稍候...')
+        executeViaWs(accountId, 'oauth', {}, 'oauth')
+        return
+      }
+      if (action === 'password-change') {
+        msg.info('正在继续修改密码，请稍候...')
+        executeViaWs(accountId, 'change-password', {}, 'change-password')
+        return
+      }
+      msg.info('正在继续登录，请稍候...')
       executeViaWs(accountId, 'login', {}, 'login')
     },
-    [browserRunning, executeViaWs, handleLaunchBrowser],
+    [browserRunning, executeViaWs, handleLaunchBrowser, msg, opStates],
   )
 
   const handlePhoneVerify = useCallback((accountId: number, validationUrl: string) => {
@@ -493,7 +582,9 @@ export function useGroupDetailController(groupId: number) {
     try {
       await Promise.allSettled(
         targets.map(async (account) => {
-          cancel(account.id)
+          if (opStatesRef.current[account.id]?.runningOpKey) {
+            cancel(account.id)
+          }
           await handleStopBrowser(account.id)
         }),
       )
@@ -643,7 +734,6 @@ export function useGroupDetailController(groupId: number) {
     () => (group?.accounts ?? []).find((account) => account.id === paymentAccountId) ?? null,
     [group?.accounts, paymentAccountId],
   )
-  const opStates = useAutomationOpStates()
   const selectedOpState = selectedAccountId !== null ? (opStates[selectedAccountId] ?? null) : null
 
   // 页面刷新恢复后台任务时，若尚未手动选中账号，自动聚焦正在执行或有最新日志的账号。
@@ -676,6 +766,7 @@ export function useGroupDetailController(groupId: number) {
     handleBatchLaunch,
     handleBatchOAuth,
     handleBatchStop,
+    handleCancelOperation,
     handleClearSelectedEmails,
     handleClearStatus,
     handleClearSwapManualEmails,

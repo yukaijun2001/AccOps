@@ -12,7 +12,6 @@
 
 import logging
 import secrets
-import time
 from datetime import UTC, datetime, timedelta
 
 from core.constants import (
@@ -22,6 +21,11 @@ from core.constants import (
     SMS_POLL_INTERVAL,
     SMS_WAIT_TIMEOUT,
 )
+from services.cancellation import (
+    CancelledError,
+    check_active_cancel,
+    sleep_active_cancel,
+)
 from services.oauth_support import (
     build_auth_url,
     check_for_code,
@@ -29,8 +33,11 @@ from services.oauth_support import (
     exchange_code_for_tokens,
     fetch_project_id,
     handle_password,
+    handle_switchable_challenge,
     handle_totp,
     is_password_page,
+    is_selection_challenge_url,
+    is_switchable_challenge_page,
     is_totp_page,
     probe_api,
     try_click_consent_buttons,
@@ -125,13 +132,18 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
         code = None
         password_handled = False
         totp_handled = False
+        switch_attempts = 0
 
         for tick in range(max_wait):
             if cancel_token:
                 cancel_token.check()
+            else:
+                check_active_cancel()
 
             try:
                 current_url = safe_url(page)
+            except CancelledError:
+                raise
             except Exception as e:
                 if is_refresh_error(e):
                     logger.debug("OAuth loop: URL fetch interrupted by refresh at tick=%d", tick)
@@ -189,8 +201,22 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                     else:
                         return tracker.result(False, "密码验证失败", step="password")
 
-                # 5) 2FA/TOTP 验证页面
+                # 5) 非 TOTP 二验自动切 2FA / 验证方式选择 / TOTP 验证页面
                 _step = "totp_verify"
+                if (
+                    not totp_handled
+                    and totp_secret
+                    and (is_switchable_challenge_page(page) or is_selection_challenge_url(current_url))
+                    and switch_attempts < 3
+                ):
+                    action = handle_switchable_challenge(page, totp_secret, tracker)
+                    if action == "totp_submitted":
+                        totp_handled = True
+                        continue
+                    if action in {"selected_authenticator", "clicked_try_another_way"}:
+                        switch_attempts += 1
+                        continue
+
                 if not totp_handled and is_totp_page(page):
                     if handle_totp(page, totp_secret, tracker):
                         totp_handled = True
@@ -211,6 +237,8 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                     if tick % 5 == 0:
                         tracker.step("等待验证", "info", f"请在手机上确认或等待... ({tick}s)")
 
+            except CancelledError:
+                raise
             except Exception as e:
                 if is_refresh_error(e):
                     logger.debug("OAuth: refresh error during '%s' (tick=%d): %s", _step, tick, e)
@@ -218,7 +246,7 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                     continue
                 raise
 
-            time.sleep(1)
+            sleep_active_cancel(1, cancel_token)
 
         if not code:
             # 最后一次检查 URL
@@ -249,7 +277,10 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                 tracker.step("Project ID", "ok", project_id)
             else:
                 tracker.step("Project ID", "skip", "未获取到, 不影响使用")
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel(cancel_token)
             tracker.step("Project ID", "skip", f"获取失败: {e}")
 
         # Step 6: 构建认证 JSON
@@ -291,16 +322,24 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                         credential["verify_final_url"] = safe_url(page)
                         try:
                             page.get_screenshot(".verification_final.png")
+                        except CancelledError:
+                            raise
                         except Exception:
                             pass
                     else:
                         tracker.step("自动接码验证", "fail", verify_msg or "验证失败")
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel(cancel_token)
             tracker.step("API 探测", "skip", f"探测异常: {e}")
 
         return tracker.result(True, "OAuth 认证成功", extra={"credential": credential})
 
+    except CancelledError:
+        raise
     except Exception as e:
+        check_active_cancel(cancel_token)
         return tracker.result(False, f"OAuth 异常: {e}", step="error")
 
 
@@ -331,6 +370,9 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
 
     tracker = StepTracker("phone_verify", on_step)
 
+    sms_api = None
+    activation_id = None
+    sms_finished = False
     try:
         # Step 1: 获取接码提供商
         tracker.step("获取接码配置", "info")
@@ -399,7 +441,7 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
         # 输入带+号的完整号码, Google 会自动切换国家
         phone_with_plus = f"+{phone_number}" if not phone_number.startswith("+") else phone_number
         safe_input(phone_input, phone_with_plus, page=page, clear_first=True)
-        time.sleep(1)
+        sleep_active_cancel(1, cancel_token)
 
         # 点 Next
         next_btn = (
@@ -450,7 +492,7 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
 
         # 输入框预填了 "G-", 只需输入纯数字验证码
         safe_input(code_input, code, page=page, clear_first=True)
-        time.sleep(1)
+        sleep_active_cancel(1, cancel_token)
 
         # 点确认 (Google 用 #idvanyphoneverifyNext)
         verify_btn = (
@@ -465,6 +507,7 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
 
         # Step 8: 完成激活
         sms_api.finish(activation_id)
+        sms_finished = True
         tracker.step("验证完成", "ok")
 
         # 检查是否成功 (页面跳转到成功页)
@@ -480,5 +523,13 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
         # 不确定是否成功, 返回当前 URL
         return tracker.result(True, f"验证流程已完成, URL: {current_url[:80]}")
 
+    except CancelledError:
+        if sms_api is not None and activation_id and not sms_finished:
+            try:
+                sms_api.cancel(activation_id)
+            except Exception:
+                pass
+        raise
     except Exception as e:
+        check_active_cancel(cancel_token)
         return tracker.result(False, f"自动验证异常: {e}", step="error")

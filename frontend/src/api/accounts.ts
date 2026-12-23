@@ -84,6 +84,9 @@ export interface ImportResult {
   success: number;
   skipped: number;
   failed: number;
+  total_lines?: number;
+  total_details?: number;
+  details_truncated?: boolean;
   details: { email?: string; line?: string; status: string; reason?: string; id?: number }[];
 }
 
@@ -157,3 +160,64 @@ export const batchCheckRegions = (
 
 export const checkAccountRegion = (accountId: number) =>
   client.post<RegionProbeItem>(`${API_PREFIX}/accounts/${accountId}/check-region`);
+
+export interface ExportAccountItem {
+  id: number;
+  email: string;
+  password: string;
+  totp_secret: string;
+}
+
+export interface ExportAccountsParams {
+  accountIds?: number[];
+  search?: string;
+  ownerOnly?: boolean;
+  sortBy?: string;
+  sortOrder?: string;
+  tagIds?: number[];
+  region?: string;
+  familyRole?: string;
+  familyGroupId?: number;
+}
+
+export interface ExportAccountsResponse {
+  accounts: ExportAccountItem[];
+  total: number;
+}
+
+/** 从后端实时拉取最新账号数据用于导出（不分页，确保始终导出修改后的最新密码） */
+export const exportAccounts = ({
+  accountIds,
+  search,
+  ownerOnly = false,
+  sortBy = 'created_at',
+  sortOrder = 'desc',
+  tagIds,
+  region,
+  familyRole,
+  familyGroupId,
+}: ExportAccountsParams = {}) => {
+  const params = new URLSearchParams();
+  params.append('format', 'json');
+  if (accountIds && accountIds.length > 0) {
+    params.append('account_ids', accountIds.join(','));
+  } else {
+    if (search) params.append('search', search);
+    if (ownerOnly) params.append('owner_only', 'true');
+    params.append('sort_by', sortBy);
+    params.append('sort_order', sortOrder);
+    if (tagIds && tagIds.length > 0) {
+      params.append('tag_ids', tagIds.join(','));
+    }
+    if (region && region !== 'all') {
+      params.append('region', region);
+    }
+    if (familyRole) {
+      params.append('family_role', familyRole);
+    }
+    if (familyGroupId !== undefined && familyGroupId !== null) {
+      params.append('family_group_id', String(familyGroupId));
+    }
+  }
+  return client.get<ExportAccountsResponse>(`${API_PREFIX}/accounts/export?${params}`);
+};

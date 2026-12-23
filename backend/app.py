@@ -31,6 +31,7 @@ from routers import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from services.automation.job_manager import automation_job_manager
+    from services.automation.password_batch import password_batch_manager
     from services.browser import browser_manager
     from services.storage_maintenance import storage_maintenance
 
@@ -42,6 +43,7 @@ async def lifespan(app: FastAPI):
     finally:
         await storage_maintenance.stop()
         state.code_file.unlink(missing_ok=True)
+        await password_batch_manager.shutdown()
         await automation_job_manager.shutdown()
         await browser_manager.stop_all()
 

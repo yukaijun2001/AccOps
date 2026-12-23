@@ -37,7 +37,6 @@ from core.constants import (
     SEL_OAUTH_CONTINUE,
     SEL_OAUTH_CONTINUE_CN,
     SEL_PASSWORD_INPUT,
-    SEL_TOTP_INPUT,
 )
 from core.constants import (
     OAUTH_AUTH_ENDPOINT as AUTH_ENDPOINT,
@@ -60,7 +59,15 @@ from core.constants import (
 from core.constants import (
     OAUTH_USERINFO_ENDPOINT as USERINFO_ENDPOINT,
 )
-from services.auth_steps import enter_password, enter_totp
+from services.auth_steps import (
+    enter_password,
+    enter_totp,
+    is_selection_challenge_url,
+    is_switchable_challenge_url,
+    is_totp_input_page,
+    switch_challenge_to_totp,
+)
+from services.cancellation import check_active_cancel, sleep_active_cancel
 from services.page_wait import safe_click, safe_ele, safe_url
 
 logger = logging.getLogger(__name__)
@@ -181,7 +188,8 @@ def onboard_user(access_token: str, tier_id: str = "legacy-tier") -> str:
                 return project.strip()
             return ""
 
-        time.sleep(2)
+        check_active_cancel()
+        sleep_active_cancel(2)
 
     return ""
 
@@ -271,12 +279,28 @@ def is_password_page(page) -> bool:
 
 
 def is_totp_page(page) -> bool:
-    """检测是否在 2FA/TOTP 验证页面。"""
+    """检测是否在 2FA/TOTP 或验证方式选择页面。"""
     url = safe_url(page)
-    if "challenge/totp" in url or "challenge/selection" in url:
+    if is_selection_challenge_url(url):
         return True
-    totp_input = safe_ele(page, SEL_TOTP_INPUT, timeout=0.5) or safe_ele(page, 'input[type="tel"]', timeout=0.5)
-    return bool(totp_input)
+    return is_totp_input_page(page, url)
+
+
+def is_switchable_challenge_page(page) -> bool:
+    """检测是否在可通过 Try another way 切换为 2FA 的非 TOTP 二验页。"""
+    return is_switchable_challenge_url(safe_url(page))
+
+
+def handle_switchable_challenge(page, totp_secret: str, tracker) -> str:
+    """推进非 TOTP 二验切换或验证方式选择至 Google Authenticator (2FA)。"""
+    action = switch_challenge_to_totp(page, totp_secret)
+    if action == "totp_submitted":
+        tracker.step("2FA 验证", "ok", "已切换至 Google Authenticator 并提交验证码")
+    elif action == "selected_authenticator":
+        tracker.step("选择 2FA 验证方式", "info", "已选择 Google Authenticator")
+    elif action == "clicked_try_another_way":
+        tracker.step("切换 2FA 验证", "info", "检测到非 2FA 二次验证，已点击 Try another way")
+    return action
 
 
 def handle_password(page, password: str, tracker) -> bool:

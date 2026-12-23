@@ -2,14 +2,14 @@
 import asyncio
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from deps import verify_token
 from models.database import get_db
 from models.orm import Account, BrowserProfile
 from models.schemas import BrowserProfileCreate, BrowserProfileUpdate
 from services import runtime_config
-from services.browser import browser_manager
+from services.browser import BrowserPoolFullError, browser_manager
 from services.storage_maintenance import storage_maintenance
 
 router = APIRouter(
@@ -95,6 +95,35 @@ async def force_clear_all_browsers():
     "无浏览器运行" 状态。
     """
     return await asyncio.to_thread(browser_manager.force_clear_all)
+
+
+@router.get("/pool")
+async def get_browser_pool_status():
+    """获取浏览器并发池状态、各运行实例 RSS 与容器内存水位。"""
+    return await asyncio.to_thread(browser_manager.get_pool_summary)
+
+
+@router.post("/pool/reclaim-idle")
+async def reclaim_idle_browsers_now():
+    """手动触发一次空闲浏览器回收（仅关闭空闲或人工等待超时的浏览器，回收前保存 Cookies）。"""
+    return await browser_manager.reclaim_idle_browsers(force_pressure=True)
+
+
+@router.get("/by-account/{account_id}/page-state")
+async def get_account_browser_page_state(account_id: int, db: Session = Depends(get_db)):
+    """实时识别指定账号运行中浏览器的当前页面与所处业务流程（零副作用只读）。"""
+    state = await asyncio.to_thread(browser_manager.inspect_page_state_by_account, account_id)
+    if state.get("running"):
+        return state
+    profiles = (
+        db.query(BrowserProfile.id)
+        .filter(BrowserProfile.account_id == account_id)
+        .all()
+    )
+    for (pid,) in profiles:
+        if browser_manager.is_running(pid):
+            return await asyncio.to_thread(browser_manager.inspect_page_state, pid)
+    return state
 
 
 # ── 集合路由 ──
@@ -184,15 +213,27 @@ async def delete_profile(profile_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{profile_id}/launch")
-async def launch_browser(profile_id: int, db: Session = Depends(get_db)):
+async def launch_browser(profile_id: int):
     """启动浏览器"""
-    profile = db.query(BrowserProfile).get(profile_id)
-    if not profile:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="配置不存在")
+    from models.database import get_db_session
+
+    with get_db_session() as db:
+        profile = (
+            db.query(BrowserProfile)
+            .options(joinedload(BrowserProfile.account))
+            .filter(BrowserProfile.id == profile_id)
+            .first()
+        )
+        if not profile:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="配置不存在")
+        _ = profile.account
+        db.expunge_all()
 
     try:
         instance = await browser_manager.launch(profile)
         return {"message": "浏览器已启动", "profile_id": instance.profile_id}
+    except BrowserPoolFullError as e:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
@@ -213,6 +254,12 @@ async def stop_browser(profile_id: int):
 async def get_browser_status(profile_id: int):
     """获取浏览器运行状态"""
     return browser_manager.get_status(profile_id)
+
+
+@router.get("/{profile_id}/page-state")
+async def get_browser_page_state(profile_id: int):
+    """实时识别指定浏览器配置当前页面与所处业务流程（零副作用只读）。"""
+    return await asyncio.to_thread(browser_manager.inspect_page_state, profile_id)
 
 
 @router.post("/{profile_id}/focus")

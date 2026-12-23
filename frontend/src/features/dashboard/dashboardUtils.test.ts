@@ -6,9 +6,14 @@ import {
   formatClockTime,
   formatDashboardTime,
   formatDurationMs,
+  formatIdleDuration,
+  formatMb,
+  formatMemoryUsageSummary,
   getAccountStatusMeta,
   getAutomationActionMeta,
+  getBrowserStateMeta,
   getJobStatusMeta,
+  getMemoryPressureMeta,
   getPaymentBadgeMeta,
   getSeatUsageMeta,
   getSubscriptionMeta,
@@ -65,6 +70,10 @@ describe('dashboardUtils - duration, actions, status & seats', () => {
 
   it('maps known automation actions and falls back gracefully', () => {
     expect(getAutomationActionMeta('login')).toEqual({ label: '自动登录', color: 'blue' });
+    expect(getAutomationActionMeta('change-password')).toEqual({
+      label: '修改密码',
+      color: 'purple',
+    });
     expect(getAutomationActionMeta('payments-country')).toEqual({
       label: '切换美区',
       color: 'cyan',
@@ -72,6 +81,10 @@ describe('dashboardUtils - duration, actions, status & seats', () => {
     expect(getAutomationActionMeta('family-swap')).toEqual({
       label: '家庭组换号',
       color: 'gold',
+    });
+    expect(getAutomationActionMeta('family-share-one')).toEqual({
+      label: '开启 Google One 共享',
+      color: 'green',
     });
     expect(getAutomationActionMeta('custom-op')).toEqual({
       label: 'custom-op',
@@ -81,10 +94,68 @@ describe('dashboardUtils - duration, actions, status & seats', () => {
   });
 
   it('maps job statuses', () => {
+    expect(getJobStatusMeta('queued')).toEqual({
+      label: '排队中',
+      color: 'gold',
+      badgeStatus: 'warning',
+    });
     expect(getJobStatusMeta('running').badgeStatus).toBe('processing');
     expect(getJobStatusMeta('completed').label).toBe('已完成');
     expect(getJobStatusMeta('failed').color).toBe('error');
     expect(getJobStatusMeta('cancelled').label).toBe('已取消');
+  });
+
+  it('maps memory pressure levels, browser states, MB and idle durations', () => {
+    expect(getMemoryPressureMeta('normal')).toEqual({
+      label: '正常',
+      color: 'success',
+      tone: 'normal',
+    });
+    expect(getMemoryPressureMeta('elevated')).toEqual({
+      label: '偏高',
+      color: 'gold',
+      tone: 'elevated',
+    });
+    expect(getMemoryPressureMeta('high')).toEqual({
+      label: '高负载',
+      color: 'orange',
+      tone: 'high',
+    });
+    expect(getMemoryPressureMeta('critical')).toEqual({
+      label: '告急',
+      color: 'error',
+      tone: 'critical',
+    });
+    expect(getMemoryPressureMeta(undefined).label).toBe('正常');
+
+    expect(getBrowserStateMeta('busy')).toEqual({ label: '忙碌', color: 'processing' });
+    expect(getBrowserStateMeta('waiting_manual')).toEqual({
+      label: '待人工验证',
+      color: 'warning',
+    });
+    expect(getBrowserStateMeta('idle')).toEqual({ label: '空闲', color: 'default' });
+
+    expect(formatMb(434.6)).toBe('435 MB');
+    expect(formatMb(0)).toBe('0 MB');
+    expect(formatMb(-1)).toBe('-');
+    expect(formatMb(null)).toBe('-');
+
+    expect(
+      formatMemoryUsageSummary({
+        available: true,
+        used_mb: 1200.4,
+        limit_mb: 4096.0,
+        usage_percent: 29.3,
+      }),
+    ).toBe('内存 1200 MB / 4096 MB (29%)');
+    expect(formatMemoryUsageSummary({ available: false, used_mb: 0, limit_mb: 0 })).toBeNull();
+    expect(formatMemoryUsageSummary(null)).toBeNull();
+
+    expect(formatIdleDuration(42)).toBe('42s');
+    expect(formatIdleDuration(180)).toBe('3m');
+    expect(formatIdleDuration(3600)).toBe('1h');
+    expect(formatIdleDuration(5400)).toBe('1h 30m');
+    expect(formatIdleDuration(-10)).toBe('-');
   });
 
   it('computes seat usage and warning tones', () => {

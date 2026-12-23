@@ -1,8 +1,9 @@
 """Google Payments 国家/地区切换编排。
 
-定位与重验证由浏览器完成；真正提交关闭旧 profile / 保存美国账单资料的
-请求由 :mod:`services.payments_api` 通过 httpx 重放，最后以 Settings 页面
-可见的 Country/Region 作为成功判定依据。
+登录、重验证与一次性的 BotGuard/secure token 生成由浏览器完成；关闭旧
+profile、保存美国账单资料等写请求统一由 :mod:`services.payments_api`
+依据协议状态和服务端配置重建并经 httpx 提交，最后以 Settings 页面可见的
+Country/Region 作为成功判定依据。
 """
 from __future__ import annotations
 
@@ -12,11 +13,26 @@ import re
 import time
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from core.parsing import with_google_hl
-from services.auth_steps import enter_password, enter_totp
-from services.automation.types import AutomationResult, StepTracker
+from services.auth_steps import (
+    enter_password,
+    enter_totp,
+    is_selection_challenge_url,
+    is_switchable_challenge_url,
+    switch_challenge_to_totp,
+)
+from services.automation.types import (
+    AutomationResult,
+    CancelledError,
+    ErrorCode,
+    StepTracker,
+    check_active_cancel,
+    get_active_cancel_token,
+    sleep_active_cancel,
+)
+from services.page_inspector import sanitize_url_for_display
 from services.page_wait import safe_navigate, safe_url
 from services.payment_profile import record_payment_profile_result
 from services.payments_api import (
@@ -33,14 +49,32 @@ from services.payments_api import (
     build_close_payload,
     build_wipeout_submit_url,
     cookie_jar_from_records,
+    describe_captured_instrument_structure,
     extract_authuser,
     parse_payments_frame_state,
     parse_save_response,
     parse_settings_text,
+    rebuild_close_payload,
+    rebuild_instrument_payload,
 )
 from services.region import REGION_SOURCE_VERIFIED, record_account_region
 
 logger = logging.getLogger(__name__)
+
+
+class PaymentsManualVerificationError(PaymentsProtocolError):
+    """改美区流程触发人机验证 (reCAPTCHA) 或人工确认关卡，需经远程桌面 (noVNC) 完成后继续。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: ErrorCode = ErrorCode.CAPTCHA_REQUIRED,
+        current_url: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.current_url = current_url
 
 _US_STATE_NAMES = {
     "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
@@ -156,6 +190,172 @@ _AUTH_CONTINUE_TEXT_MARKERS = (
     "ยืนยัน",
     "verifikasi",
     "konfirmasi",
+)
+_SIGNIN_WINDOW_WAITING_MARKERS = (
+    "in the new sign-in window",
+    "cancel verification",
+    "new sign-in window",
+    "在新登录窗口",
+    "取消验证",
+    "在新的登入視窗",
+    "取消驗證",
+    "新しいログイン ウィンドウ",
+    "確認をキャンセル",
+    "새 로그인 창에서",
+    "확인 취소",
+    "trong cửa sổ đăng nhập mới",
+    "hủy xác minh",
+    "dans la nouvelle fenêtre de connexion",
+    "annuler la validation",
+    "en la nueva ventana de inicio de sesión",
+    "cancelar la verificación",
+    "im neuen anmeldefenster",
+    "bestätigung abbrechen",
+    "na nova janela de login",
+    "cancelar verificação",
+    "в новом окне входа",
+    "отменить подтверждение",
+    "في نافذة تسجيل الدخول الجديدة",
+    "إلغاء التحقق",
+    "ในหน้าต่างลงชื่อเข้าใช้ใหม่",
+    "ยกเลิกการยืนยัน",
+    "di jendela masuk baru",
+    "batalkan verifikasi",
+    "yeni oturum açma penceresinde",
+    "doğrulamayı iptal et",
+)
+_AUTH_HELPER_URL_MARKERS = (
+    "/rotatecookiespage",
+    "/checkcookie",
+    "/gsi/",
+    "/oauth2/static/",
+)
+_SIGNIN_WINDOW_NEXT_LABELS = (
+    "next",
+    "continue",
+    "next step",
+    "下一步",
+    "下一步驟",
+    "继续",
+    "繼續",
+    "确认",
+    "確認",
+    "siguiente",
+    "continuar",
+    "suivant",
+    "continuer",
+    "weiter",
+    "fortfahren",
+    "avanti",
+    "continua",
+    "prossimo",
+    "próximo",
+    "proximo",
+    "далее",
+    "продолжить",
+    "næste",
+    "fortsæt",
+    "nästa",
+    "fortsätt",
+    "seuraava",
+    "jatka",
+    "neste",
+    "fortsett",
+    "volgende",
+    "doorgaan",
+    "következő",
+    "tovább",
+    "další",
+    "pokračovat",
+    "następny",
+    "dalej",
+    "naslednji",
+    "naprej",
+    "sledeće",
+    "nastavi",
+    "următor",
+    "continuă",
+    "sonraki",
+    "devam",
+    "ถัดไป",
+    "ต่อไป",
+    "ดำเนินการต่อ",
+    "lanjutkan",
+    "selanjutnya",
+    "tiếp theo",
+    "tiếp tục",
+    "التالي",
+    "متابعة",
+    "次へ",
+    "続行",
+    "다음",
+    "계속",
+)
+_REAUTH_CTA_EXCLUDED_TOKENS = (
+    "cancel",
+    "close",
+    "back",
+    "forgot",
+    "try another way",
+    "more ways",
+    "create account",
+    "取消",
+    "关闭",
+    "關閉",
+    "返回",
+    "忘记",
+    "忘記",
+    "试试其他方式",
+    "其他验证方式",
+    "hủy",
+    "キャンセル",
+    "취소",
+    "annuler",
+    "abbrechen",
+    "cancelar",
+    "отменить",
+    "not now",
+    "skip",
+    "learn more",
+    "help",
+    "why",
+    "跳过",
+    "稍后",
+    "إلغاء",
+    "رجوع",
+    "ยกเลิก",
+    "batal",
+    "kembali",
+    "iptal",
+    "vazgeç",
+)
+_REAUTH_CAPTCHA_URL_MARKERS = (
+    "challenge/recaptcha",
+    "challenge/captcha",
+)
+_REAUTH_CAPTCHA_TEXT_MARKERS = (
+    "confirm you're not a robot",
+    "confirm you’re not a robot",
+    "type the text you hear or see",
+    "输入您听到或看到的文字",
+    "輸入您聽到或看到的文字",
+)
+_REAUTH_WRONG_PASSWORD_MARKERS = (
+    "wrong password",
+    "密码错误",
+    "密碼錯誤",
+    "mật khẩu không chính xác",
+    "パスワードが正しくありません",
+    "잘못된 비밀번호",
+)
+_REAUTH_WRONG_TOTP_MARKERS = (
+    "wrong code",
+    "incorrect code",
+    "验证码错误",
+    "驗證碼錯誤",
+    "mã không chính xác",
+    "コードが正しくありません",
+    "잘못된 코드",
 )
 _SIGNUP_CTA_CLASS_TOKENS = (
     "button.VfPpkd-LgbsSe-OWXEXe-k8QpJ",
@@ -404,38 +604,411 @@ return (function(pattern) {
 def _visible_text(surface) -> str:
     try:
         return str(surface.run_js("return document.body ? document.body.innerText : ''") or "")
+    except CancelledError:
+        raise
     except Exception:
         return ""
 
 
+def _real_click(ele) -> bool:
+    """执行 DrissionPage 真实点击；DrissionPage 失败时可能静默返回 False，必须显式判 False。"""
+    if not ele:
+        return False
+    try:
+        return ele.click() is not False
+    except CancelledError:
+        raise
+    except Exception:
+        return False
+
+
+def _safe_url_folded(surface) -> str:
+    try:
+        return str(safe_url(surface) or "").casefold()
+    except CancelledError:
+        raise
+    except Exception:
+        return ""
+
+
+def _is_google_auth_helper_url(url_folded: str) -> bool:
+    """判断 URL 是否为 Google 页面内嵌的 cookie/GSI 辅助页/iframe，而非登录挑战页。
+
+    Payments Settings 等 Google 页面常挂载
+    ``accounts.google.com/RotateCookiesPage`` 之类的隐藏 iframe，它不是重验证
+    窗口，不能作为“已打开 accounts 登录页”或“重验证窗口停留在该地址”的依据。
+    """
+    return any(marker in url_folded for marker in _AUTH_HELPER_URL_MARKERS)
+
+
+def _is_accounts_google_auth_url(url_folded: str) -> bool:
+    """判断 URL 是否为 accounts.google.com 上真正需要交互的登录/重验证页面。"""
+    return "accounts.google.com" in url_folded and not _is_google_auth_helper_url(url_folded)
+
+
+def _surface_is_embedded_frame(surface) -> bool:
+    """判断 surface 是否页面内嵌 iframe（区别于顶层 tab/popup 窗口）。"""
+    if getattr(surface, "is_frame", False):
+        return True
+    if hasattr(surface, "owner") and hasattr(surface, "tab"):
+        return True
+    return type(surface).__name__.lower().endswith("frame")
+
+
+def _prioritize_auth_surfaces(surfaces: list[Any]) -> list[Any]:
+    """认证步骤优先扫描真正的 accounts.google.com 弹窗，再扫描父页，辅助 iframe 放最后。"""
+    accounts: list[Any] = []
+    others: list[Any] = []
+    helpers: list[Any] = []
+    for surface in surfaces:
+        url = _safe_url_folded(surface)
+        if _is_accounts_google_auth_url(url):
+            accounts.append(surface)
+        elif _is_google_auth_helper_url(url):
+            helpers.append(surface)
+        else:
+            others.append(surface)
+    return accounts + others + helpers
+
+
+def _bring_auth_tab_to_front(surface, main_page) -> None:
+    """操作独立登录弹窗前将其置顶，防止后台窗口丢弃输入事件或在 noVNC 中被主窗口遮挡。"""
+    if surface is main_page:
+        return
+    if hasattr(surface, "run_cdp"):
+        try:
+            surface.run_cdp("Page.bringToFront")
+        except CancelledError:
+            raise
+        except Exception:
+            pass
+
+
+def _is_surface_document_loading(surface) -> bool:
+    """判断真实页面是否仍在加载（loading/interactive），避免跳转动画未稳定就抢先操作。"""
+    if not hasattr(surface, "run_js"):
+        return False
+    try:
+        state = surface.run_js("return document.readyState")
+    except CancelledError:
+        raise
+    except Exception:
+        return False
+    return isinstance(state, str) and state in ("loading", "interactive")
+
+
+def _is_signin_window_modal(surface) -> bool:
+    """识别 Payments 主页的『Verify it's you / 新登录窗口』引导或等待弹窗。"""
+    if "accounts.google.com" in _safe_url_folded(surface):
+        return False
+    text = _visible_text(surface).casefold()
+    if not text:
+        return False
+    return any(marker in text for marker in _SIGNIN_WINDOW_WAITING_MARKERS)
+
+
+def _signin_window_modal_next_js(*, mark_only: bool, click_now: bool) -> str:
+    """构造在『Verify it's you』弹窗内查找/标记/点击 Next 主按钮的 JS。
+
+    不依赖单一文案：优先匹配多语言 Next/继续 文案，匹配不到时回退到弹窗内的
+    主按钮（submit / nCP5yc / jfk-button-action）并排除 Cancel verification。
+    """
+    labels_json = json.dumps(
+        [label.casefold() for label in _SIGNIN_WINDOW_NEXT_LABELS],
+        ensure_ascii=False,
+    )
+    excluded_json = json.dumps(
+        [token.casefold() for token in _REAUTH_CTA_EXCLUDED_TOKENS],
+        ensure_ascii=False,
+    )
+    markers_json = json.dumps(
+        [marker.casefold() for marker in _SIGNIN_WINDOW_WAITING_MARKERS],
+        ensure_ascii=False,
+    )
+    return r"""
+    return (function(nextLabels, excludedTokens, modalMarkers, markOnly, clickNow) {
+      function norm(s) {
+        return String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      }
+      function visible(el) {
+        if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+        var r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1};
+        if (!r || r.width < 20 || r.height < 16) return false;
+        var vw = window.innerWidth || 0;
+        var vh = window.innerHeight || 0;
+        if (vw > 0 && (r.right <= 0 || r.left >= vw)) return false;
+        if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) return false;
+        var cs = window.getComputedStyle ? getComputedStyle(el) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none')) {
+          return false;
+        }
+        if (cs && cs.opacity !== '' && parseFloat(cs.opacity) < 0.1) return false;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        if (el.classList && (
+          el.classList.contains('jfk-button-disabled') ||
+          el.classList.contains('b3-button-disabled')
+        )) {
+          return false;
+        }
+        if (el.closest && el.closest(
+          'header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"]'
+        )) {
+          return false;
+        }
+        return true;
+      }
+      function inModal(el) {
+        var node = el;
+        var depth = 0;
+        while (node && node !== document.body && node !== document.documentElement && depth < 8) {
+          if (node.getAttribute && (
+            node.getAttribute('role') === 'dialog' ||
+            node.getAttribute('aria-modal') === 'true'
+          )) {
+            return true;
+          }
+          var t = norm(node.innerText || node.textContent);
+          if (t && t.length < 1200) {
+            for (var i = 0; i < modalMarkers.length; i++) {
+              if (modalMarkers[i] && t.indexOf(modalMarkers[i]) !== -1) return true;
+            }
+          }
+          node = node.parentElement;
+          depth++;
+        }
+        return false;
+      }
+      var prev = document.querySelectorAll('[data-accops-signin-next="1"]');
+      for (var p = 0; p < prev.length; p++) prev[p].removeAttribute('data-accops-signin-next');
+      var nodes = document.querySelectorAll(
+        'button, [role="button"], .jfk-button, [data-button-type="2"], ' +
+        '[jsname="LgbsSe"], [data-idom-class*="nCP5yc"], input[type="submit"], input[type="button"]'
+      );
+      var best = null;
+      var bestScore = 0;
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (node.closest) {
+          var buttonish = node.closest('button, [role="button"], .jfk-button');
+          if (buttonish) node = buttonish;
+        }
+        if (!visible(node) || !inModal(node)) continue;
+        var raw = node.tagName === 'INPUT' ? (node.value || '') : (node.innerText || node.textContent || '');
+        var txt = norm(raw);
+        if (!txt) continue;
+        var excluded = false;
+        for (var x = 0; x < excludedTokens.length; x++) {
+          if (excludedTokens[x] && txt.indexOf(excludedTokens[x]) !== -1) {
+            excluded = true;
+            break;
+          }
+        }
+        if (excluded) continue;
+        var score = 0;
+        for (var n = 0; n < nextLabels.length; n++) {
+          var label = nextLabels[n];
+          if (!label) continue;
+          if (txt === label) {
+            score = Math.max(score, 100);
+            break;
+          }
+          if (txt.indexOf(label) !== -1 && txt.length <= label.length + 16) {
+            score = Math.max(score, 70);
+          }
+        }
+        var cls = (node.className && typeof node.className === 'string') ? node.className : '';
+        if (
+          node.getAttribute('type') === 'submit' ||
+          node.getAttribute('data-button-type') === '2' ||
+          node.getAttribute('jsname') === 'LgbsSe' ||
+          cls.indexOf('nCP5yc') !== -1 ||
+          cls.indexOf('jfk-button-action') !== -1 ||
+          cls.indexOf('b3-primary-button') !== -1
+        ) {
+          score = Math.max(score, 40);
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = node;
+        }
+      }
+      if (!best) return false;
+      if (best.scrollIntoView) best.scrollIntoView({block: 'center', inline: 'nearest'});
+      if (markOnly) {
+        best.setAttribute('data-accops-signin-next', '1');
+        return true;
+      }
+      if (clickNow) {
+        if (best.focus) best.focus();
+        best.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
+        best.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
+        best.click();
+      }
+      return true;
+    })(__NEXT_LABELS__, __EXCLUDED__, __MODAL_MARKERS__, __MARK_ONLY__, __CLICK_NOW__)
+    """.replace(
+        "__NEXT_LABELS__", labels_json
+    ).replace(
+        "__EXCLUDED__", excluded_json
+    ).replace(
+        "__MODAL_MARKERS__", markers_json
+    ).replace(
+        "__MARK_ONLY__", "true" if mark_only else "false"
+    ).replace(
+        "__CLICK_NOW__", "true" if click_now else "false"
+    )
+
+
+def _signin_window_next_available(surface) -> bool:
+    """探测『Verify it's you』引导弹窗中是否存在可见可点的 Next/继续 主按钮。"""
+    if not _is_signin_window_modal(surface) or not hasattr(surface, "run_js"):
+        return False
+    try:
+        return surface.run_js(
+            _signin_window_modal_next_js(mark_only=False, click_now=False)
+        ) is True
+    except CancelledError:
+        raise
+    except Exception:
+        return False
+
+
+def _click_signin_window_modal_next(surface) -> bool:
+    """点击『Verify it's you』引导弹窗的 Next/继续 主按钮；绝不点击 Cancel verification。"""
+    if not _is_signin_window_modal(surface) or not hasattr(surface, "run_js"):
+        return False
+    use_real_click = hasattr(surface, "ele")
+    try:
+        matched = surface.run_js(
+            _signin_window_modal_next_js(
+                mark_only=use_real_click,
+                click_now=not use_real_click,
+            )
+        ) is True
+    except CancelledError:
+        raise
+    except Exception:
+        return False
+    if not matched:
+        return False
+    if not use_real_click:
+        return True
+    try:
+        ele = surface.ele('css:[data-accops-signin-next="1"]', timeout=1.5)
+    except CancelledError:
+        raise
+    except Exception:
+        ele = None
+    if ele and _real_click(ele):
+        return True
+    try:
+        return surface.run_js(
+            """
+            return (function() {
+              var node = document.querySelector('[data-accops-signin-next="1"]');
+              if (!node) return false;
+              node.scrollIntoView && node.scrollIntoView({block: 'center', inline: 'nearest'});
+              node.focus && node.focus();
+              node.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
+              node.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
+              node.click();
+              return true;
+            })()
+            """
+        ) is True
+    except CancelledError:
+        raise
+    except Exception:
+        return False
+
+
+def _is_signin_window_waiting_modal(surface) -> bool:
+    """识别 Payments 主页的『请在新登录窗口中验证 / Cancel verification』等待提示弹窗。
+
+    弹窗若仍带可点击的 Next/继续 主按钮（引导态），返回 False；
+    待点击后才能打开新的 accounts.google.com 登录窗口。
+    """
+    if not _is_signin_window_modal(surface):
+        return False
+    return not _signin_window_next_available(surface)
+
+
 def _surfaces(page) -> list[Any]:
-    """返回当前浏览器 tab 及 iframe，供重验证弹窗扫描。"""
+    """返回当前浏览器 tab 及 iframe，供重验证弹窗扫描。
+
+    跳过 accounts.google.com 标签页的 ``get_frames()``，避免 DrissionPage 通过
+    CDP 附着到 reCAPTCHA (anchor/bframe) 与 BotGuard 跨域 iframe，从而减少
+    reCAPTCHA 风控异常以及 iframe 关闭时的后台线程 WebSocketBadStatusException。
+    """
     rows: list[Any] = []
     seen: set[int] = set()
+    seen_tab_ids: set[str] = set()
+    scanned_owners: set[int] = set()
+    scanned_tab_ids: set[str] = set()
+
+    def _tab_key(obj) -> str:
+        if _surface_is_embedded_frame(obj):
+            return ""
+        raw = getattr(obj, "tab_id", None)
+        return str(raw).strip() if raw else ""
 
     def add(obj) -> None:
         ident = id(obj)
-        if ident not in seen:
-            seen.add(ident)
-            rows.append(obj)
+        if ident in seen:
+            return
+        tkey = _tab_key(obj)
+        if tkey:
+            if tkey in seen_tab_ids:
+                return
+            seen_tab_ids.add(tkey)
+        seen.add(ident)
+        rows.append(obj)
+
+    def should_scan_frames(owner) -> bool:
+        ident = id(owner)
+        if ident in scanned_owners:
+            return False
+        tkey = _tab_key(owner)
+        if tkey and tkey in scanned_tab_ids:
+            return False
+        if "accounts.google.com" in _safe_url_folded(owner):
+            return False
+        scanned_owners.add(ident)
+        if tkey:
+            scanned_tab_ids.add(tkey)
+        return True
 
     add(page)
     try:
-        tabs = page.get_tabs()
+        if hasattr(page, "get_tabs"):
+            tabs = page.get_tabs()
+        elif hasattr(getattr(page, "browser", None), "get_tabs"):
+            tabs = page.browser.get_tabs()
+        else:
+            tabs = []
+    except CancelledError:
+        raise
     except Exception:
         tabs = []
     for tab in tabs:
         add(tab)
+        if not should_scan_frames(tab):
+            continue
         try:
             for frame in tab.get_frames(timeout=0.5):
                 add(frame)
+        except CancelledError:
+            raise
         except Exception:
             continue
-    try:
-        for frame in page.get_frames(timeout=0.5):
-            add(frame)
-    except Exception:
-        pass
+    if should_scan_frames(page):
+        try:
+            for frame in page.get_frames(timeout=0.5):
+                add(frame)
+        except CancelledError:
+            raise
+        except Exception:
+            pass
     return rows
 
 
@@ -448,9 +1021,11 @@ def _find_frame(page, url_pattern: str, *, timeout: float = 25.0, cancel_token=N
             try:
                 if url_pattern in safe_url(surface):
                     return surface
+            except CancelledError:
+                raise
             except Exception:
                 continue
-        time.sleep(0.5)
+        _sleep_cancel(0.5)
     return None
 
 
@@ -462,6 +1037,8 @@ def _settings_frames(page) -> list[Any]:
             parsed = urlsplit(safe_url(surface).casefold())
             if "payments.google.com" in parsed.netloc and "embedded_settings" in parsed.path:
                 rows.append(surface)
+        except CancelledError:
+            raise
         except Exception:
             continue
     return rows
@@ -472,6 +1049,8 @@ def _has_expired_settings_iframe_session(page) -> bool:
     for surface in _surfaces(page):
         try:
             parsed = urlsplit(safe_url(surface).casefold())
+        except CancelledError:
+            raise
         except Exception:
             continue
         if (
@@ -542,6 +1121,8 @@ def _extract_settings_dom_snapshot(frame) -> PaymentsSettingsSnapshot | None:
             })()
             """
         )
+    except CancelledError:
+        raise
     except Exception:
         return None
     if not isinstance(raw, dict):
@@ -607,6 +1188,8 @@ def _has_visible_signup_cta(surface) -> bool:
     """.replace("__CLASS_TOKENS__", tokens_json)
     try:
         return surface.run_js(js) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -681,6 +1264,8 @@ def _click_signup_primary_cta(page) -> bool:
         )
         try:
             matched = surface.run_js(js) is True
+        except CancelledError:
+            raise
         except Exception:
             continue
         if not matched:
@@ -689,14 +1274,13 @@ def _click_signup_primary_cta(page) -> bool:
             return True
         try:
             btn = surface.ele('css:[data-accops-signup-cta="1"]', timeout=1.5)
+        except CancelledError:
+            raise
         except Exception:
             btn = None
         if btn:
-            try:
-                btn.click()
+            if _real_click(btn):
                 return True
-            except Exception:
-                pass
         try:
             if surface.run_js(
                 """
@@ -713,6 +1297,8 @@ def _click_signup_primary_cta(page) -> bool:
                 """
             ) is True:
                 return True
+        except CancelledError:
+            raise
         except Exception:
             continue
     return False
@@ -723,6 +1309,8 @@ def _is_no_profile_landing(page) -> bool:
     for surface in _surfaces(page):
         try:
             url = safe_url(surface).casefold()
+        except CancelledError:
+            raise
         except Exception:
             continue
         if "/signup" not in url or "embedded_settings" in url:
@@ -739,6 +1327,8 @@ def _is_settings_wait_interrupted(page) -> bool:
     """页面已跳到重验证、登录页或无资料 signup 页时，立即结束初始空等。"""
     try:
         url = safe_url(page).casefold()
+    except CancelledError:
+        raise
     except Exception:
         url = ""
     if (
@@ -776,7 +1366,7 @@ def _find_settings_frame(
                 return frame
         if stop_on_interrupt and _is_settings_wait_interrupted(page):
             return None
-        time.sleep(0.5)
+        _sleep_cancel(0.5)
     return None
 
 
@@ -831,6 +1421,8 @@ def _click_text(surface, text: str, *, contains: bool = True) -> bool:
     ).replace("__ACC_OPS_MARK_ONLY__", "true" if use_real_click else "false")
     try:
         matched = bool(surface.run_js(js))
+    except CancelledError:
+        raise
     except Exception:
         return False
     if not matched:
@@ -840,14 +1432,13 @@ def _click_text(surface, text: str, *, contains: bool = True) -> bool:
 
     try:
         ele = surface.ele('css:[data-accops-click-target="1"]', timeout=1.5)
+    except CancelledError:
+        raise
     except Exception:
         ele = None
     if ele:
-        try:
-            ele.click()
+        if _real_click(ele):
             return True
-        except Exception:
-            pass
 
     fallback_js = """
     return (function() {
@@ -863,6 +1454,8 @@ def _click_text(surface, text: str, *, contains: bool = True) -> bool:
     """
     try:
         return bool(surface.run_js(fallback_js))
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -922,6 +1515,8 @@ def _click_selector(surface, selector: str) -> bool:
     )
     try:
         matched = surface.run_js(js) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
     if not matched:
@@ -930,14 +1525,13 @@ def _click_selector(surface, selector: str) -> bool:
         return True
     try:
         ele = surface.ele('css:[data-accops-sel-target="1"]', timeout=1.5)
+    except CancelledError:
+        raise
     except Exception:
         ele = None
     if ele:
-        try:
-            ele.click()
+        if _real_click(ele):
             return True
-        except Exception:
-            pass
     try:
         return surface.run_js(
             """
@@ -953,6 +1547,8 @@ def _click_selector(surface, selector: str) -> bool:
             })()
             """
         ) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -1036,6 +1632,8 @@ def _click_text_within(
     )
     try:
         matched = surface.run_js(js) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
     if not matched:
@@ -1044,14 +1642,13 @@ def _click_text_within(
         return True
     try:
         ele = surface.ele('css:[data-accops-scoped-target="1"]', timeout=1.5)
+    except CancelledError:
+        raise
     except Exception:
         ele = None
     if ele:
-        try:
-            ele.click()
+        if _real_click(ele):
             return True
-        except Exception:
-            pass
     try:
         return surface.run_js(
             """
@@ -1067,6 +1664,8 @@ def _click_text_within(
             })()
             """
         ) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -1079,21 +1678,80 @@ def _has_visible_password_input(surface) -> bool:
             """
             return (function() {
               var nodes = document.querySelectorAll('input[type="password"]');
+              var vw = window.innerWidth || 0;
+              var vh = window.innerHeight || 0;
               for (var i = 0; i < nodes.length; i++) {
                 var n = nodes[i];
+                if (!n || n.disabled) continue;
+                if ((n.getAttribute && n.getAttribute('name')) === 'hiddenPassword') continue;
+                if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') continue;
+                if (n.closest && n.closest('[aria-hidden="true"]')) continue;
                 if (!n.getClientRects || !n.getClientRects().length) continue;
                 var r = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
                 if (!r || r.width <= 0 || r.height <= 0) continue;
+                if (vw > 0 && (r.right <= 0 || r.left >= vw)) continue;
+                if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) continue;
                 var cs = window.getComputedStyle ? getComputedStyle(n) : null;
-                if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none')) continue;
+                if (cs && cs.opacity !== '' && parseFloat(cs.opacity) < 0.1) continue;
                 return true;
               }
               return false;
             })()
             """
         ) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
+
+
+def _probe_visible_input(surface, css_selector: str) -> bool | None:
+    """在真实浏览器 DOM 中探测指定选择器是否存在视口内可见且未禁用的输入框。
+
+    返回 True/False 表示真实 DOM 判定结果；返回 None 表示当前对象无 ``run_js``
+    或为测试替身（返回非 dict），交由调用方回退到默认元素检查。
+    """
+    if not hasattr(surface, "run_js"):
+        return None
+    js = r"""
+    return (function(selector) {
+      var nodes = [];
+      try {
+        nodes = document.querySelectorAll(selector);
+      } catch (_) {
+        return { has_visible: false };
+      }
+      var vw = window.innerWidth || 0;
+      var vh = window.innerHeight || 0;
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (!n || n.disabled) continue;
+        if ((n.getAttribute && n.getAttribute('name')) === 'hiddenPassword') continue;
+        if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') continue;
+        if (n.closest && n.closest('[aria-hidden="true"]')) continue;
+        if (!n.getClientRects || !n.getClientRects().length) continue;
+        var r = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
+        if (!r || r.width <= 0 || r.height <= 0) continue;
+        if (vw > 0 && (r.right <= 0 || r.left >= vw)) continue;
+        if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) continue;
+        var cs = window.getComputedStyle ? getComputedStyle(n) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none')) continue;
+        if (cs && cs.opacity !== '' && parseFloat(cs.opacity) < 0.1) continue;
+        return { has_visible: true };
+      }
+      return { has_visible: false };
+    })(__ACC_PROBE_SEL__);
+    """.replace("__ACC_PROBE_SEL__", json.dumps(css_selector))
+    try:
+        res = surface.run_js(js)
+    except CancelledError:
+        raise
+    except Exception:
+        return None
+    if isinstance(res, dict) and "has_visible" in res:
+        return bool(res.get("has_visible"))
+    return None
 
 
 def _has_visible_auth_input(surface) -> bool:
@@ -1101,6 +1759,8 @@ def _has_visible_auth_input(surface) -> bool:
         return False
     try:
         url = safe_url(surface).casefold()
+    except CancelledError:
+        raise
     except Exception:
         url = ""
     selector = (
@@ -1115,19 +1775,30 @@ def _has_visible_auth_input(surface) -> bool:
             f"""
             return (function() {{
               var nodes = document.querySelectorAll('{selector}');
+              var vw = window.innerWidth || 0;
+              var vh = window.innerHeight || 0;
               for (var i = 0; i < nodes.length; i++) {{
                 var n = nodes[i];
+                if (!n || n.disabled) continue;
+                if ((n.getAttribute && n.getAttribute('name')) === 'hiddenPassword') continue;
+                if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') continue;
+                if (n.closest && n.closest('[aria-hidden="true"]')) continue;
                 if (!n.getClientRects || !n.getClientRects().length) continue;
                 var r = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
                 if (!r || r.width <= 0 || r.height <= 0) continue;
+                if (vw > 0 && (r.right <= 0 || r.left >= vw)) continue;
+                if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) continue;
                 var cs = window.getComputedStyle ? getComputedStyle(n) : null;
-                if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none')) continue;
+                if (cs && cs.opacity !== '' && parseFloat(cs.opacity) < 0.1) continue;
                 return true;
               }}
               return false;
             }})()
             """
         ) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -1141,11 +1812,19 @@ def _is_payments_reauth_prompt(surface) -> bool:
     """
     try:
         url = safe_url(surface).casefold()
+    except CancelledError:
+        raise
     except Exception:
         url = ""
+    if _is_google_auth_helper_url(url):
+        return False
     if "reauthprompt" in url or "p=pay_verify" in url:
         return True
     if not hasattr(surface, "run_js"):
+        return False
+    # 『Verify it's you / 新登录窗口』引导或等待弹窗由
+    # `_click_signin_window_modal_next` 专门处理，不能走通用 reauth CTA 选择器。
+    if _is_signin_window_modal(surface):
         return False
     markers = [marker.casefold() for marker in _SETTINGS_VERIFY_MARKERS if marker]
     markers_json = json.dumps(markers)
@@ -1168,6 +1847,8 @@ def _is_payments_reauth_prompt(surface) -> bool:
     """.replace("__MARKERS__", markers_json)
     try:
         return surface.run_js(js) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -1177,8 +1858,9 @@ def _click_reauth_prompt_cta(surface) -> bool:
     if not _is_payments_reauth_prompt(surface) or not hasattr(surface, "run_js"):
         return False
     use_real_click = hasattr(surface, "ele")
+    excluded_json = json.dumps(list(_REAUTH_CTA_EXCLUDED_TOKENS), ensure_ascii=False)
     js = r"""
-    return (function(markOnly) {
+    return (function(markOnly, excludedTokens) {
       var prev = document.querySelectorAll('[data-accops-auth-cta="1"]');
       for (var p = 0; p < prev.length; p++) prev[p].removeAttribute('data-accops-auth-cta');
       function visible(el) {
@@ -1215,6 +1897,15 @@ def _click_reauth_prompt_cta(surface) -> bool:
           }
           var text = (el.textContent || '').replace(/\s+/g, ' ').trim();
           if (!text) continue;
+          var folded = text.toLowerCase();
+          var blocked = false;
+          for (var b = 0; b < excludedTokens.length; b++) {
+            if (excludedTokens[b] && folded.indexOf(excludedTokens[b]) !== -1) {
+              blocked = true;
+              break;
+            }
+          }
+          if (blocked) continue;
           return el;
         }
         return null;
@@ -1248,10 +1939,14 @@ def _click_reauth_prompt_cta(surface) -> bool:
       target.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
       target.click();
       return true;
-    })(__MARK_ONLY__)
-    """.replace("__MARK_ONLY__", "true" if use_real_click else "false")
+    })(__MARK_ONLY__, __EXCLUDED__)
+    """.replace("__MARK_ONLY__", "true" if use_real_click else "false").replace(
+        "__EXCLUDED__", excluded_json
+    )
     try:
         matched = surface.run_js(js) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
     if not matched:
@@ -1260,14 +1955,13 @@ def _click_reauth_prompt_cta(surface) -> bool:
         return True
     try:
         ele = surface.ele('css:[data-accops-auth-cta="1"]', timeout=1.5)
+    except CancelledError:
+        raise
     except Exception:
         ele = None
     if ele:
-        try:
-            ele.click()
+        if _real_click(ele):
             return True
-        except Exception:
-            pass
     try:
         return surface.run_js(
             """
@@ -1283,16 +1977,73 @@ def _click_reauth_prompt_cta(surface) -> bool:
             })()
             """
         ) is True
+    except CancelledError:
+        raise
     except Exception:
         return False
 
 
 def _click_auth_continue(page) -> bool:
-    surfaces = _surfaces(page)
+    surfaces = _prioritize_auth_surfaces(_surfaces(page))
+    has_accounts_surface = any(
+        _is_accounts_google_auth_url(_safe_url_folded(surface)) for surface in surfaces
+    )
+    has_top_level_accounts_window = any(
+        "accounts.google.com" in _safe_url_folded(surface)
+        and not _surface_is_embedded_frame(surface)
+        for surface in surfaces
+    )
+
+    # 0. Settings 页的『Verify it's you ... Next』引导弹窗：必须先点击 Next
+    # 才会打开新的登录窗口。页面内嵌的 RotateCookiesPage 等辅助 iframe 不是
+    # 真实登录页，不能因此跳过对 Settings 弹窗的处理；若已有顶层登录窗口
+    # 正在打开/跳转，则等待它加载，避免重复点击 Next 弹出多个窗口。
+    if not has_accounts_surface and not has_top_level_accounts_window:
+        for surface in surfaces:
+            surface_url = _safe_url_folded(surface)
+            if _is_accounts_google_auth_url(surface_url) or _is_google_auth_helper_url(surface_url):
+                continue
+            if _is_surface_document_loading(surface):
+                continue
+            if _click_signin_window_modal_next(surface):
+                return True
+
     for surface in surfaces:
+        surface_url = _safe_url_folded(surface)
+        if _is_google_auth_helper_url(surface_url):
+            continue
+        if has_accounts_surface and not _is_accounts_google_auth_url(surface_url):
+            continue
+        if _is_surface_document_loading(surface):
+            continue
         if _click_reauth_prompt_cta(surface):
             return True
     for surface in surfaces:
+        surface_url = _safe_url_folded(surface)
+        if _is_google_auth_helper_url(surface_url):
+            continue
+        if has_accounts_surface and not _is_accounts_google_auth_url(surface_url):
+            continue
+        if is_selection_challenge_url(surface_url) or is_switchable_challenge_url(surface_url):
+            continue
+        if any(
+            blocked in surface_url
+            for blocked in (
+                "challenge/pwd",
+                "challenge/totp",
+                "challenge/verify",
+                "challenge/recaptcha",
+                "challenge/captcha",
+                "accountchooser",
+            )
+        ):
+            continue
+        if _is_surface_document_loading(surface):
+            continue
+        # 带『Verify it's you / 新登录窗口』的 Settings 弹窗只能由 Step 0 专门点击
+        # Next（避免文案兜底误点或重复打开登录窗口）。
+        if _is_signin_window_modal(surface):
+            continue
         text = _visible_text(surface).casefold()
         if not any(marker in text for marker in _AUTH_CONTINUE_TEXT_MARKERS):
             continue
@@ -1351,33 +2102,99 @@ def _click_auth_continue(page) -> bool:
 
     # 语言无关兜底：Google 账户确认中间页（无密码/验证码输入框、非人机验证/账号选择页）
     for surface in surfaces:
-        try:
-            url = safe_url(surface).casefold()
-        except Exception:
-            url = ""
-        if "accounts.google.com" not in url:
+        url = _safe_url_folded(surface)
+        if not _is_accounts_google_auth_url(url):
             continue
-        if "recaptcha" in url or "captcha" in url or "accountchooser" in url:
+        if is_selection_challenge_url(url) or is_switchable_challenge_url(url):
+            continue
+        if any(
+            blocked in url
+            for blocked in (
+                "recaptcha",
+                "captcha",
+                "accountchooser",
+                "/identifier",
+                "challenge/pwd",
+                "challenge/totp",
+                "challenge/verify",
+            )
+        ):
+            continue
+        if _is_surface_document_loading(surface):
             continue
         if _has_visible_auth_input(surface):
             continue
         if _click_selector(
             surface,
-            '#identifierNext button, #identifierNext, '
-            '#passwordNext button, #passwordNext, '
-            '#totpNext button, #totpNext, '
             '[data-id="continue"], '
-            'main button[type="submit"], '
-            'main button[jsname="LgbsSe"], '
-            'main [role="button"][jsname="LgbsSe"]',
+            '#identifierNext button, #identifierNext, '
+            'main button[type="submit"]',
         ):
             return True
     return False
 
 
+def _click_reauth_account_chooser(surface, email: str = "") -> bool:
+    """在重验证弹窗误落到 accountchooser 时自动点击目标账号项（或唯一可见账号项）。"""
+    if not hasattr(surface, "run_js"):
+        return False
+    wanted = str(email or "").strip().casefold()
+    signed_out = json.dumps(list(_SIGNED_OUT_MARKERS), ensure_ascii=False)
+    js = r"""
+    return (function(wantedEmail, signedOutMarkers) {
+      function visible(el) {
+        if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+        var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || r.width <= 0 || r.height <= 0) return false;
+        var cs = window.getComputedStyle ? getComputedStyle(el) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none')) return false;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        return true;
+      }
+      var nodes = Array.from(document.querySelectorAll('[data-identifier]')).filter(visible);
+      var active = [];
+      var target = null;
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var ident = String(el.getAttribute('data-identifier') || '').trim().toLowerCase();
+        var rowText = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        var isSignedOut = false;
+        for (var m = 0; m < signedOutMarkers.length; m++) {
+          if (signedOutMarkers[m] && rowText.indexOf(signedOutMarkers[m]) !== -1) {
+            isSignedOut = true;
+            break;
+          }
+        }
+        if (wantedEmail && ident === wantedEmail) {
+          target = el;
+          break;
+        }
+        if (!isSignedOut) {
+          active.push(el);
+        }
+      }
+      if (!target && active.length === 1) {
+        target = active[0];
+      }
+      if (!target) return false;
+      target.scrollIntoView && target.scrollIntoView({block: 'center', inline: 'nearest'});
+      target.click();
+      return true;
+    })(__WANTED__, __SIGNED_OUT__);
+    """.replace("__WANTED__", json.dumps(wanted)).replace("__SIGNED_OUT__", signed_out)
+    try:
+        return surface.run_js(js) is True
+    except CancelledError:
+        raise
+    except Exception:
+        return False
+
+
 def _is_tel_totp_candidate_url(url_folded: str) -> bool:
     """仅在 accounts.google.com 挑战页允许回退匹配 input[type="tel"]，避开 Payments 表单。"""
-    if "accounts.google.com" not in url_folded:
+    if not _is_accounts_google_auth_url(url_folded):
+        return False
+    if is_selection_challenge_url(url_folded) or is_switchable_challenge_url(url_folded):
         return False
     return not any(
         blocked in url_folded
@@ -1393,69 +2210,265 @@ def _is_tel_totp_candidate_url(url_folded: str) -> bool:
 
 def _enter_auth_if_present(page, password: str, totp_secret: str) -> str:
     """扫描全部 tab / iframe，输入密码或 TOTP。"""
-    surfaces = _surfaces(page)
+    return _enter_auth_if_present_with_context(page, password, totp_secret, email="")
+
+
+def _enter_auth_if_present_with_context(
+    page,
+    password: str,
+    totp_secret: str,
+    *,
+    email: str = "",
+) -> str:
+    """扫描全部 tab / iframe（优先 accounts.google.com 弹窗），处理账号选择、密码与 TOTP。"""
+    surfaces = _prioritize_auth_surfaces(_surfaces(page))
+
+    # 0. 重验证弹窗落到 accountchooser 时，自动点选当前账号
     for surface in surfaces:
-        try:
-            url = safe_url(surface).casefold()
-        except Exception:
-            url = ""
+        url = _safe_url_folded(surface)
+        if not _is_accounts_google_auth_url(url) or "accountchooser" not in url:
+            continue
+        if _is_surface_document_loading(surface):
+            continue
+        _bring_auth_tab_to_front(surface, page)
+        if _click_reauth_account_chooser(surface, email=email):
+            return "accountchooser"
+
+    # 1. 密码输入：跳过明确非密码挑战页，并对隐藏/动画中的 password 输入框做严格可见性过滤
+    pwd_css = (
+        'input[name="Passwd"], '
+        'input[type="password"]:not([name="hiddenPassword"]):not([aria-hidden="true"])'
+    )
+    for surface in surfaces:
+        url = _safe_url_folded(surface)
+        if _is_google_auth_helper_url(url):
+            continue
+        if is_selection_challenge_url(url) or is_switchable_challenge_url(url):
+            continue
+        if any(
+            blocked in url
+            for blocked in (
+                "challenge/totp",
+                "challenge/recaptcha",
+                "challenge/captcha",
+                "accountchooser",
+            )
+        ):
+            continue
+        if _is_surface_document_loading(surface):
+            continue
         try:
             if surface.ele('css:input[type="password"]', timeout=0.1):
+                visible_probe = _probe_visible_input(surface, pwd_css)
+                if visible_probe is False:
+                    continue
                 if (
-                    "payments.google.com" in url
+                    visible_probe is None
+                    and "payments.google.com" in url
                     and hasattr(surface, "run_js")
                     and not _has_visible_password_input(surface)
                 ):
                     continue
-                if enter_password(surface, password, timeout=2):
+                _bring_auth_tab_to_front(surface, page)
+                if enter_password(surface, password, timeout=3):
                     return "password"
+        except CancelledError:
+            raise
         except Exception:
             pass
     if totp_secret:
         for surface in surfaces:
-            try:
-                url = safe_url(surface).casefold()
-            except Exception:
-                url = ""
-            if "challenge/selection" in url or "challenge/choose" in url:
+            url = _safe_url_folded(surface)
+            if _is_google_auth_helper_url(url):
+                continue
+            if is_selection_challenge_url(url) or is_switchable_challenge_url(url):
+                if _is_surface_document_loading(surface):
+                    continue
+                _bring_auth_tab_to_front(surface, page)
                 try:
-                    if enter_totp(surface, totp_secret, timeout=3):
+                    action = switch_challenge_to_totp(surface, totp_secret)
+                    if action == "totp_submitted":
                         return "totp"
+                    if action in {"selected_authenticator", "clicked_try_another_way"}:
+                        return action
+                except CancelledError:
+                    raise
                 except Exception:
                     pass
         for surface in surfaces:
-            try:
-                url = safe_url(surface).casefold()
-            except Exception:
-                url = ""
-            totp_locator = (
-                'css:#totpPin, input[name="totpPin"], '
+            url = _safe_url_folded(surface)
+            if _is_google_auth_helper_url(url):
+                continue
+            if _is_surface_document_loading(surface):
+                continue
+            totp_css = (
+                '#totpPin, input[name="totpPin"], '
                 'input[autocomplete="one-time-code"]'
             )
-            if "accounts.google.com" in url and (
+            if _is_accounts_google_auth_url(url) and (
                 "challenge/totp" in url or "challenge/verify" in url
             ):
-                totp_locator += ', input[type="tel"]:not(#phoneNumberId)'
+                totp_css += ', input[type="tel"]:not(#phoneNumberId)'
+            totp_locator = f"css:{totp_css}"
             try:
                 if surface.ele(totp_locator, timeout=0.1):
-                    if enter_totp(surface, totp_secret, timeout=2):
+                    if _probe_visible_input(surface, totp_css) is False:
+                        continue
+                    _bring_auth_tab_to_front(surface, page)
+                    if enter_totp(surface, totp_secret, timeout=3):
                         return "totp"
+            except CancelledError:
+                raise
             except Exception:
                 pass
         for surface in surfaces:
-            try:
-                url = safe_url(surface).casefold()
-            except Exception:
-                url = ""
+            url = _safe_url_folded(surface)
             if not _is_tel_totp_candidate_url(url):
+                continue
+            if _is_surface_document_loading(surface):
                 continue
             try:
                 if surface.ele('css:input[type="tel"]:not(#phoneNumberId)', timeout=0.1):
-                    if enter_totp(surface, totp_secret, timeout=2):
+                    if _probe_visible_input(surface, 'input[type="tel"]:not(#phoneNumberId)') is False:
+                        continue
+                    _bring_auth_tab_to_front(surface, page)
+                    if enter_totp(surface, totp_secret, timeout=3):
                         return "totp"
+            except CancelledError:
+                raise
             except Exception:
                 pass
     return ""
+
+
+def _detect_reauth_blocker(
+    page,
+    *,
+    submitted_kinds: set[str] | None = None,
+) -> tuple[str, str] | None:
+    """检测重验证弹窗中的明确阻塞态（reCAPTCHA、密码或验证码报错等），避免静默空等超时。"""
+    kinds = submitted_kinds or set()
+    for surface in _prioritize_auth_surfaces(_surfaces(page)):
+        url = _safe_url_folded(surface)
+        if not _is_accounts_google_auth_url(url):
+            continue
+        text = _visible_text(surface).casefold()
+        if any(m in url for m in _REAUTH_CAPTCHA_URL_MARKERS) or any(
+            m in text for m in _REAUTH_CAPTCHA_TEXT_MARKERS
+        ):
+            _bring_auth_tab_to_front(surface, page)
+            return (
+                "captcha",
+                "Google 重验证触发人机验证 (reCAPTCHA)，请打开远程桌面 (noVNC) 完成验证后重试",
+            )
+        if "password" in kinds and any(m in text for m in _REAUTH_WRONG_PASSWORD_MARKERS):
+            _bring_auth_tab_to_front(surface, page)
+            return ("wrong_password", "Google 重验证提示密码错误，请核对账号密码后重试")
+        if "totp" in kinds and any(m in text for m in _REAUTH_WRONG_TOTP_MARKERS):
+            _bring_auth_tab_to_front(surface, page)
+            return ("wrong_totp", "Google 重验证提示 2FA 验证码错误，请核对 TOTP 密钥或系统时间后重试")
+    return None
+
+
+def _has_open_accounts_tab(page) -> bool:
+    """判断浏览器中是否存在打开中的 accounts.google.com 重验证弹窗/标签页。"""
+    return any(
+        _is_accounts_google_auth_url(_safe_url_folded(surface))
+        for surface in _surfaces(page)
+    )
+
+
+def _has_actionable_signin_window_modal(page) -> bool:
+    """判断 Settings 页是否存在尚未点击的『Verify it's you ... Next』引导弹窗。"""
+    surfaces = _surfaces(page)
+    # 若已经有顶层 accounts.google.com 登录窗口/跳转页在打开，先等待它完成跳转，
+    # 不要重复点击 Settings 弹窗的 Next（内嵌 RotateCookiesPage 辅助 iframe 不算）。
+    for surface in surfaces:
+        if _surface_is_embedded_frame(surface):
+            continue
+        if "accounts.google.com" in _safe_url_folded(surface):
+            return False
+    return any(_signin_window_next_available(surface) for surface in surfaces)
+
+
+def _describe_reauth_state(page) -> str:
+    """汇总重验证超时时的页面/弹窗现场，输出可读诊断信息。"""
+    accounts_paths: list[str] = []
+    top_level_helpers: list[str] = []
+    embedded_helpers: list[str] = []
+    actionable_modal = False
+    waiting_modal = False
+
+    def _display(raw_url: str) -> str:
+        try:
+            parts = urlsplit(raw_url)
+            return f"{parts.netloc}{parts.path}"
+        except CancelledError:
+            raise
+        except Exception:
+            return raw_url.split("?", 1)[0]
+
+    for surface in _prioritize_auth_surfaces(_surfaces(page)):
+        raw_url = ""
+        try:
+            raw_url = str(safe_url(surface) or "").strip()
+        except CancelledError:
+            raise
+        except Exception:
+            raw_url = ""
+        folded = raw_url.casefold()
+        if _is_google_auth_helper_url(folded):
+            display = _display(raw_url)
+            if display:
+                bucket = embedded_helpers if _surface_is_embedded_frame(surface) else top_level_helpers
+                if display not in bucket:
+                    bucket.append(display)
+            continue
+        if _is_accounts_google_auth_url(folded):
+            display = _display(raw_url)
+            if display and display not in accounts_paths:
+                accounts_paths.append(display)
+            continue
+        if _is_signin_window_waiting_modal(surface):
+            waiting_modal = True
+        elif _is_signin_window_modal(surface):
+            actionable_modal = True
+    if accounts_paths:
+        return f"重验证窗口停留在 {accounts_paths[0]}"
+    if actionable_modal:
+        return "Settings 仍停留在『Verify it's you』确认弹窗（Next 按钮未成功触发新登录窗口）"
+    if waiting_modal:
+        if top_level_helpers:
+            return (
+                f"重验证窗口停留在 {top_level_helpers[0]}，"
+                "Settings 仍停留在『请在新登录窗口中验证』提示框"
+            )
+        return "Settings 仍停留在『请在新登录窗口中验证』提示框，但未检测到活动登录弹窗"
+    if top_level_helpers:
+        return f"重验证窗口停留在 {top_level_helpers[0]}"
+    if embedded_helpers:
+        return f"未检测到活动登录弹窗（页面仅含辅助 iframe {embedded_helpers[0]}）"
+    return "可能重验证失败或弹窗未正常加载"
+
+
+def _wait_after_auth_submit(
+    page,
+    *,
+    frame_pattern: str,
+    wait_seconds: float,
+    cancel_token=None,
+):
+    """提交重验证后分段等待页面切换/iframe 出现，既不抢跑也不盲等。"""
+    end = time.monotonic() + max(0.0, wait_seconds)
+    while time.monotonic() < end:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            return None
+        if frame_pattern:
+            frame = _find_frame(page, frame_pattern, timeout=0.1)
+            if frame:
+                return frame
+        _sleep_cancel(min(0.25, max(0.05, end - time.monotonic())))
+    return None
 
 
 def _authenticate_until(
@@ -1466,10 +2479,21 @@ def _authenticate_until(
     timeout: float,
     frame_pattern: str = "",
     cancel_token=None,
+    email: str = "",
 ):
     """处理密码 / TOTP / 确认弹窗，直到目标 iframe 出现。"""
-    deadline = time.monotonic() + timeout
+    start_time = time.monotonic()
+    deadline = start_time + timeout
+    max_deadline = start_time + max(timeout, 120.0)
     attempts = 0
+    submitted_kinds: set[str] = set()
+    credential_error_hits = 0
+    last_modal_next_at: float | None = None
+
+    def _extend(seconds: float = 25.0) -> None:
+        nonlocal deadline
+        deadline = min(max_deadline, max(deadline, time.monotonic() + seconds))
+
     while time.monotonic() < deadline:
         if cancel_token is not None and cancel_token.is_cancelled:
             return None
@@ -1477,16 +2501,60 @@ def _authenticate_until(
             frame = _find_frame(page, frame_pattern, timeout=0.1)
             if frame:
                 return frame
-        auth_kind = _enter_auth_if_present(page, password, totp_secret)
+
+        blocker = _detect_reauth_blocker(page, submitted_kinds=submitted_kinds)
+        if blocker:
+            kind, msg = blocker
+            if kind == "captcha":
+                raise PaymentsManualVerificationError(
+                    msg,
+                    error_code=ErrorCode.CAPTCHA_REQUIRED,
+                    current_url=_first_auth_display_url(page),
+                )
+            credential_error_hits += 1
+            if credential_error_hits >= 2:
+                raise PaymentsProtocolError(msg)
+
+        auth_kind = _enter_auth_if_present_with_context(
+            page, password, totp_secret, email=email
+        )
         if auth_kind:
             attempts += 1
+            submitted_kinds.add(auth_kind)
+            _extend(25.0)
             logger.info("[payments] 已提交重验证输入: %s (attempt=%s)", auth_kind, attempts)
-            time.sleep(2.0)
+            frame = _wait_after_auth_submit(
+                page,
+                frame_pattern=frame_pattern,
+                wait_seconds=2.5,
+                cancel_token=cancel_token,
+            )
+            if frame:
+                return frame
+            continue
+        modal_actionable = _has_actionable_signin_window_modal(page)
+        if (
+            modal_actionable
+            and last_modal_next_at is not None
+            and (time.monotonic() - last_modal_next_at) < 3.0
+        ):
+            # 刚点过引导弹窗的 Next，给新登录窗口留出加载时间，避免重复点击打开多个弹窗。
+            _sleep_cancel(0.5)
             continue
         if _click_auth_continue(page):
-            time.sleep(1.0)
+            if modal_actionable:
+                last_modal_next_at = time.monotonic()
+            _extend(20.0)
+            frame = _wait_after_auth_submit(
+                page,
+                frame_pattern=frame_pattern,
+                wait_seconds=1.5,
+                cancel_token=cancel_token,
+            )
+            if frame:
+                return frame
             continue
-        time.sleep(0.5)
+        _sleep_cancel(0.5)
     return None
 
 
@@ -1501,14 +2569,281 @@ def _current_page_urls(page) -> list[str]:
 
     try:
         add(safe_url(page))
+    except CancelledError:
+        raise
     except Exception:
         pass
     for surface in _surfaces(page):
         try:
             add(safe_url(surface))
+        except CancelledError:
+            raise
         except Exception:
             continue
     return urls
+
+
+def _first_auth_display_url(page) -> str:
+    """提取最相关的脱敏 URL（优先人机验证/accounts 重验证页），用于前端错误提示。"""
+    urls = _current_page_urls(page)
+    for url in urls:
+        low = url.casefold()
+        if "challenge/recaptcha" in low or "challenge/captcha" in low:
+            return sanitize_url_for_display(url)
+    for url in urls:
+        if "accounts.google.com" in url.casefold():
+            return sanitize_url_for_display(url)
+    return sanitize_url_for_display(urls[0]) if urls else ""
+
+
+def _is_active_payments_reauth_url(raw_url: str) -> bool:
+    """判断顶层页面 URL 是否正处于 Payments 重验证挑战现场（续跑时应保留，不可跳转冲掉）。"""
+    raw = (raw_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parts = urlsplit(raw)
+    except CancelledError:
+        raise
+    except Exception:
+        return False
+    host = (parts.hostname or "").casefold()
+    path = (parts.path or "").casefold()
+    query = parse_qs(parts.query)
+
+    if host in ("payments.google.com", "pay.google.com") and "reauthprompt" in path:
+        return True
+
+    if host != "accounts.google.com":
+        return False
+
+    challenge_markers = (
+        "/challenge/",
+        "/signin/v2/sl/pwd",
+        "/signin/identifier",
+        "/signin/confirmidentifier",
+        "/signin/reauth",
+        "/reauthprompt",
+        "/accountchooser",
+    )
+    if not any(marker in path for marker in challenge_markers):
+        return False
+
+    if "rart" in query:
+        return True
+    for key in ("continue", "rtrp", "followup", "redirect_uri"):
+        for val in query.get(key, ()):
+            decoded = unquote(val).casefold()
+            if "payments.google.com" in decoded or "pay.google.com" in decoded:
+                return True
+            # 支持嵌套 continue=https://accounts.google.com/...&continue=https://payments.google.com/...
+            try:
+                nested_q = parse_qs(urlsplit(decoded).query)
+            except CancelledError:
+                raise
+            except Exception:
+                nested_q = {}
+            for nkey in ("continue", "rtrp", "followup"):
+                for nval in nested_q.get(nkey, ()):
+                    ndecoded = unquote(nval).casefold()
+                    if "payments.google.com" in ndecoded or "pay.google.com" in ndecoded:
+                        return True
+    return False
+
+
+def _has_signin_window_modal(page) -> bool:
+    """判断 Payments Settings 页或其内嵌 iframe 是否存在『Verify it's you / 新登录窗口』弹窗。"""
+    for surface in _surfaces(page):
+        url = _safe_url_folded(surface)
+        if _is_accounts_google_auth_url(url) or _is_google_auth_helper_url(url):
+            continue
+        if _is_signin_window_modal(surface):
+            return True
+    return False
+
+
+def _has_signin_window_waiting_modal(page) -> bool:
+    """判断 Payments Settings 页或其内嵌 iframe 是否处于等待新登录窗口验证态（无 Next 按钮）。"""
+    for surface in _surfaces(page):
+        url = _safe_url_folded(surface)
+        if _is_accounts_google_auth_url(url) or _is_google_auth_helper_url(url):
+            continue
+        if _is_signin_window_waiting_modal(surface):
+            return True
+    return False
+
+
+def _has_visible_payments_modal_dialog(page) -> bool:
+    """语言无关兜底：检测 Payments Settings 页/iframe 是否存在可见的模态对话框。"""
+    js = """
+    return (function() {
+      var nodes = document.querySelectorAll('[role="dialog"], [aria-modal="true"]');
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!el || !el.getClientRects || !el.getClientRects().length) continue;
+        var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || r.width < 120 || r.height < 60) continue;
+        var cs = window.getComputedStyle ? getComputedStyle(el) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+        if (cs && cs.opacity !== '' && parseFloat(cs.opacity) < 0.1) continue;
+        return true;
+      }
+      return false;
+    })()
+    """
+    for surface in _surfaces(page):
+        url = _safe_url_folded(surface)
+        if "payments.google.com" not in url and "pay.google.com" not in url:
+            continue
+        if not hasattr(surface, "run_js"):
+            continue
+        try:
+            if surface.run_js(js) is True:
+                return True
+        except CancelledError:
+            raise
+        except Exception:
+            continue
+    return False
+
+
+def _has_open_payments_reauth_popup(page) -> bool:
+    """判断浏览器中是否存在顶层 accounts.google.com 的 Payments 重验证弹窗标签页。"""
+    for surface in _surfaces(page):
+        if surface is page or _surface_is_embedded_frame(surface):
+            continue
+        try:
+            raw_url = str(safe_url(surface) or "").strip()
+        except CancelledError:
+            raise
+        except Exception:
+            continue
+        if _is_active_payments_reauth_url(raw_url):
+            return True
+    return False
+
+
+def _has_open_accounts_auth_tab(page) -> bool:
+    """判断浏览器中是否存在除主标签页外的顶层 accounts.google.com 登录/重验证弹窗。"""
+    for surface in _surfaces(page):
+        if surface is page or _surface_is_embedded_frame(surface):
+            continue
+        if _is_accounts_google_auth_url(_safe_url_folded(surface)):
+            return True
+    return False
+
+
+def _find_open_wipeout_frame_now(page):
+    """同步探测当前页面是否已经打开 /wipeout? 关闭资料 iframe（零等待）。"""
+    for surface in _surfaces(page):
+        if "/wipeout?" in _safe_url_folded(surface):
+            return surface
+    return None
+
+
+def _detect_active_close_profile_context(page) -> str:
+    """识别当前浏览器是否已处于关闭旧 profile 的活跃续跑现场（零等待）。
+
+    返回值：
+    - ``"wipeout"``：``/wipeout?`` 关闭资料 iframe 已打开，可直接继续关闭；
+    - ``"popup_reauth"``：主页面停在 Payments Settings 且存在活跃重验证弹窗会话
+      （等待弹窗 + 打开中的 accounts 弹窗，或带 Next 的确认弹窗），绝不可刷新主页；
+    - ``""``：无活跃关闭会话。
+    """
+    if _find_open_wipeout_frame_now(page) is not None:
+        return "wipeout"
+    if not _is_on_payments_settings(page):
+        return ""
+    if _has_signin_window_modal(page) and (
+        _has_open_accounts_tab(page) or _has_actionable_signin_window_modal(page)
+    ):
+        return "popup_reauth"
+    if _has_visible_payments_modal_dialog(page) and (
+        _has_open_payments_reauth_popup(page) or _has_open_accounts_auth_tab(page)
+    ):
+        return "popup_reauth"
+    return ""
+
+
+def _close_orphaned_accounts_tabs(page) -> int:
+    """关闭与 Payments Settings 脱离关联的残留 accounts.google.com 弹窗标签页。
+
+    仅在主页面位于 Payments Settings 且不存在等待弹窗/wipeout 对话框时调用，
+    避免陈旧弹窗干扰新一轮 Close payments profile 的重验证流程。
+    """
+    if not _is_on_payments_settings(page):
+        return 0
+    if hasattr(page, "get_tabs"):
+        getter = page.get_tabs
+    elif hasattr(getattr(page, "browser", None), "get_tabs"):
+        getter = page.browser.get_tabs
+    else:
+        return 0
+    main_tab_id = str(getattr(page, "tab_id", "") or "").strip()
+    try:
+        tabs = list(getter() or [])
+    except CancelledError:
+        raise
+    except Exception:
+        return 0
+    closed = 0
+    for tab in tabs:
+        if tab is page:
+            continue
+        tab_id = str(getattr(tab, "tab_id", "") or "").strip()
+        if main_tab_id and tab_id and tab_id == main_tab_id:
+            continue
+        tab_url = _safe_url_folded(tab)
+        if not _is_accounts_google_auth_url(tab_url):
+            continue
+        if not hasattr(tab, "close"):
+            continue
+        display_url = sanitize_url_for_display(tab_url)
+        try:
+            tab.close()
+            closed += 1
+            logger.info("[payments] 已清理陈旧的重验证弹窗标签页: %s", display_url)
+        except CancelledError:
+            raise
+        except Exception:
+            continue
+    return closed
+
+
+def _extract_authuser_from_url_or_query(raw_url: str) -> str:
+    resolved = extract_authuser(raw_url)
+    if resolved:
+        return resolved
+    try:
+        au = parse_qs(urlsplit(raw_url).query).get("authuser", [""])[0].strip()
+        if au.isdigit():
+            return au
+    except CancelledError:
+        raise
+    except Exception:
+        pass
+    return ""
+
+
+def _has_active_payments_reauth_context(page) -> tuple[bool, str]:
+    """检查当前浏览器是否正处于 Payments 重验证/关闭资料续跑现场；返回 (is_active, authuser)。"""
+    try:
+        top_url = safe_url(page)
+    except CancelledError:
+        raise
+    except Exception:
+        top_url = ""
+    if _is_active_payments_reauth_url(top_url):
+        return True, _extract_authuser_from_url_or_query(top_url)
+    if _detect_active_close_profile_context(page):
+        resolved = _extract_authuser_from_url_or_query(top_url)
+        if not resolved:
+            for url in _current_page_urls(page):
+                resolved = _extract_authuser_from_url_or_query(url)
+                if resolved:
+                    break
+        return True, resolved
+    return False, ""
 
 
 def _needs_auth_handling_before_wrapper_fallback(urls: list[str]) -> bool:
@@ -1545,6 +2880,8 @@ def _is_on_payments_settings(page, current_url_folded: str = "") -> bool:
     """判断当前是否已处于 Payments Settings 页（不含 reauthprompt）。"""
     try:
         url_folded = current_url_folded or safe_url(page).casefold()
+    except CancelledError:
+        raise
     except Exception:
         url_folded = ""
     if "payments.google.com" not in url_folded or "reauthprompt" in url_folded:
@@ -1564,6 +2901,13 @@ def _navigate_payments_wrapper(page, route: str, authuser: str = "", cancel_toke
     # /gp/w/gp/w/home/settings。
     if path.startswith("gp/w/"):
         path = path[len("gp/w/"):]
+    # 用户刚在 noVNC 过完 reCAPTCHA 后往往停在 accounts.google.com 密码或 2FA 重验证页；
+    # 此时请求进入 home/settings 时保留该现场，交给 `_settings_snapshot_for` 自动续填并跳回。
+    if path == "home/settings":
+        in_reauth, resolved_au = _has_active_payments_reauth_context(page)
+        if in_reauth:
+            logger.info("[payments] 检测到当前正处于 Payments 重验证现场，保留上下文直接继续验证")
+            return resolved_au or authuser
     if authuser:
         url = with_google_hl(f"{PAYMENTS_BASE_URL}/gp/w/u/{authuser}/{path}")
     else:
@@ -1591,12 +2935,41 @@ def _navigate_payments_wrapper(page, route: str, authuser: str = "", cancel_toke
     return authuser
 
 
+def _read_existing_settings_snapshot(
+    page,
+    authuser: str = "",
+) -> tuple[PaymentsSettingsSnapshot | None, str]:
+    """在不触发导航的前提下，从当前已挂载的 Settings iframe 读取地区快照。"""
+    resolved_authuser = extract_authuser(*_current_page_urls(page)) or authuser
+    for frame in _settings_frames(page):
+        snippet = _visible_text(frame)
+        dom_snapshot = _extract_settings_dom_snapshot(frame)
+        if not (_is_settings_content(snippet) or dom_snapshot is not None):
+            continue
+        frame_au = extract_authuser(_safe_frame_url(frame))
+        if frame_au:
+            resolved_authuser = frame_au
+        snapshot = parse_settings_text(snippet)
+        if dom_snapshot is not None:
+            snapshot = PaymentsSettingsSnapshot(
+                country_code=dom_snapshot.country_code or snapshot.country_code,
+                country_name=dom_snapshot.country_name or snapshot.country_name,
+                profile_id=dom_snapshot.profile_id or snapshot.profile_id,
+                raw_text=snapshot.raw_text or snippet,
+            )
+        if snapshot.has_profile or snapshot.country_code:
+            return snapshot, resolved_authuser
+    return None, resolved_authuser
+
+
 def _settings_snapshot_for(
     page,
     password: str,
     totp_secret: str,
     authuser: str = "",
     cancel_token=None,
+    *,
+    email: str = "",
 ) -> tuple[PaymentsSettingsSnapshot, str]:
     """加载 Settings iframe 并处理可能出现的 TOTP 验证。"""
     authuser = _navigate_payments_wrapper(page, PAYMENTS_SETTINGS_PATH, authuser, cancel_token)
@@ -1633,9 +3006,11 @@ def _settings_snapshot_for(
         current_url = safe_url(page)
         current_url_folded = current_url.casefold()
         if "accounts.google.com" in current_url_folded:
-            if "challenge/recaptcha" in current_url_folded:
-                raise PaymentsProtocolError(
-                    "Google 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成登录后重试"
+            if "challenge/recaptcha" in current_url_folded or "challenge/captcha" in current_url_folded:
+                raise PaymentsManualVerificationError(
+                    "Google 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成验证后点击「继续改美区」",
+                    error_code=ErrorCode.CAPTCHA_REQUIRED,
+                    current_url=sanitize_url_for_display(current_url),
                 )
             if "accountchooser" in current_url_folded or "signin" in current_url_folded:
                 page_text = _visible_text(page).casefold()
@@ -1651,6 +3026,13 @@ def _settings_snapshot_for(
                 raise PaymentsProtocolError(
                     "Google 登录态已退出，请先重新登录该账号后再执行切换美国地区"
                 )
+        reauth_blocker = _detect_reauth_blocker(page)
+        if reauth_blocker and reauth_blocker[0] == "captcha":
+            raise PaymentsManualVerificationError(
+                reauth_blocker[1],
+                error_code=ErrorCode.CAPTCHA_REQUIRED,
+                current_url=_first_auth_display_url(page),
+            )
         now = time.monotonic()
         # 重验证提交后，先等 Google 离开 accounts.google.com 回到 payments；
         # 若落到 /home/activity（reauthprompt 默认继续路由），再显式回到 Settings。
@@ -1674,7 +3056,12 @@ def _settings_snapshot_for(
             clicked = _click_on_any(page, "Verify to see payments info")
             if _click_auth_continue(page):
                 clicked = True
-            auth_kind = _enter_auth_if_present(page, password, totp_secret)
+            if email:
+                auth_kind = _enter_auth_if_present_with_context(
+                    page, password, totp_secret, email=email
+                )
+            else:
+                auth_kind = _enter_auth_if_present(page, password, totp_secret)
             if auth_kind:
                 auth_attempts += 1
                 auth_recovery_pending = True
@@ -1688,7 +3075,7 @@ def _settings_snapshot_for(
                 # 验证完成后 continue 往往是 reauthprompt 的水位参数
                 # （例如 rtrp=/home/activity），页面会落到 Activity 而非
                 # Settings。等认证页稳定后重新进入 Settings 包装路由。
-                time.sleep(1.0)
+                _sleep_cancel(1.0)
                 frame = _find_settings_frame(
                     page, timeout=1.0, cancel_token=cancel_token
                 )
@@ -1713,7 +3100,7 @@ def _settings_snapshot_for(
             if clicked:
                 _extend_deadline(30.0)
                 next_auth_action = time.monotonic() + 2.0
-                time.sleep(0.5)
+                _sleep_cancel(0.5)
                 continue
             next_auth_action = time.monotonic() + 1.0
         frame = _find_settings_frame(page, timeout=1.0, cancel_token=cancel_token)
@@ -1736,6 +3123,8 @@ def _settings_snapshot_for(
         try:
             failed_url = urlsplit(safe_url(page))
             failed_display = f"{failed_url.netloc}{failed_url.path}"
+        except CancelledError:
+            raise
         except Exception:
             failed_display = ""
         settings_frame_count = len(_settings_frames(page))
@@ -1751,6 +3140,8 @@ def _settings_snapshot_for(
         resolved_authuser = extract_authuser(safe_url(frame))
         if resolved_authuser:
             authuser = resolved_authuser
+    except CancelledError:
+        raise
     except Exception:
         pass
 
@@ -1766,7 +3157,7 @@ def _settings_snapshot_for(
         dom_snapshot = _extract_settings_dom_snapshot(frame)
         if dom_snapshot is not None:
             break
-        time.sleep(0.75)
+        _sleep_cancel(0.75)
         refreshed = _find_settings_frame(page, timeout=1.0)
         if refreshed:
             frame = refreshed
@@ -1799,6 +3190,8 @@ def _activate_xhr_capture(frame, pattern: str) -> bool:
     js = _XHR_CAPTURE_HOOK.replace("__ACC_OPS_PATTERN__", json.dumps(pattern))
     try:
         return bool(frame.run_js(js))
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -1811,6 +3204,8 @@ def _read_seen_requests(frame) -> list[dict[str, str]]:
             "return window.__accopsPaymentsCaptureState "
             "? (window.__accopsPaymentsCaptureState.seen || []) : []"
         )
+    except CancelledError:
+        raise
     except Exception:
         return []
     if not isinstance(raw, list):
@@ -1836,6 +3231,8 @@ def _read_capture(frame) -> CapturedRequest | None:
             "return window.__accopsPaymentsCaptureState "
             "? window.__accopsPaymentsCaptureState.capture : null"
         )
+    except CancelledError:
+        raise
     except Exception:
         return None
     if not isinstance(raw, dict):
@@ -1854,6 +3251,8 @@ def _set_capture_block(frame, block: bool) -> None:
             "window.__accopsPaymentsCaptureState.capture = null; }"
             % ("true" if block else "false")
         )
+    except CancelledError:
+        raise
     except Exception:
         pass
 
@@ -1876,22 +3275,28 @@ def _wait_capture(
         captured = _read_capture(frame)
         if captured:
             return captured
-        time.sleep(0.25)
+        _sleep_cancel(0.25)
     return None
 
 
 def _payments_api(page) -> PaymentsAPI:
     try:
         records = page.cookies(all_domains=True)
+    except CancelledError:
+        raise
     except Exception:
         records = []
     try:
         user_agent = str(page.user_agent or "")
+    except CancelledError:
+        raise
     except Exception:
         user_agent = ""
     if not user_agent:
         try:
             user_agent = str(page.run_js("return navigator.userAgent") or "")
+        except CancelledError:
+            raise
         except Exception:
             user_agent = ""
     return PaymentsAPI(cookie_jar_from_records(records), user_agent=user_agent)
@@ -1900,6 +3305,8 @@ def _payments_api(page) -> PaymentsAPI:
 def _safe_frame_url(surface) -> str:
     try:
         return str(safe_url(surface) or "")
+    except CancelledError:
+        raise
     except Exception:
         return ""
 
@@ -1907,19 +3314,36 @@ def _safe_frame_url(surface) -> str:
 def _safe_frame_html(surface) -> str:
     try:
         return str(getattr(surface, "html", "") or "")
+    except CancelledError:
+        raise
     except Exception:
         return ""
 
 
+def _sleep_cancel(seconds: float, cancel_token=None) -> None:
+    """有活跃取消令牌时毫秒级唤醒休眠；无令牌时回退本模块 time.sleep 兼容单测 monkeypatch。"""
+    token = cancel_token if cancel_token is not None else get_active_cancel_token()
+    if token is not None:
+        sleep_active_cancel(seconds, token)
+        return
+    if seconds > 0:
+        time.sleep(seconds)
+
+
 def _sleep_cancellable(seconds: float, cancel_token=None, *, step: float = 0.5) -> bool:
-    """按小步休眠，若期间被取消则立即返回 False。"""
+    """按小步或事件等待休眠，若期间被取消则立即返回 False。"""
+    token = cancel_token if cancel_token is not None else get_active_cancel_token()
+    if token is not None:
+        try:
+            sleep_active_cancel(max(0.0, seconds), token)
+            return True
+        except CancelledError:
+            return False
     deadline = time.monotonic() + max(0.0, seconds)
     while time.monotonic() < deadline:
-        if cancel_token is not None and cancel_token.is_cancelled:
-            return False
         remaining = deadline - time.monotonic()
         time.sleep(min(step, max(0.0, remaining)))
-    return not (cancel_token is not None and cancel_token.is_cancelled)
+    return True
 
 
 def _choose_wipeout_reason(frame) -> None:
@@ -1929,12 +3353,12 @@ def _choose_wipeout_reason(frame) -> None:
                 frame.ele('css:.jfk-select[data-name="closureReasonSelector"]', timeout=2)
                 or frame.ele('css:[data-id="confirmationForm-1.closureReasonSelector"]', timeout=2)
             )
+        except CancelledError:
+            raise
         except Exception:
             selector = None
         if selector:
-            try:
-                selector.click()
-            except Exception:
+            if not _real_click(selector):
                 selector = None
         if not selector and hasattr(frame, "run_js"):
             try:
@@ -1954,19 +3378,20 @@ def _choose_wipeout_reason(frame) -> None:
                     })()
                     """
                 )
+            except CancelledError:
+                raise
             except Exception:
                 return
-        time.sleep(0.4)
+        _sleep_cancel(0.4)
         try:
             option = frame.ele('css:[data-value="WIPEOUT_REASON_DECLINE_TO_STATE"]', timeout=2)
+        except CancelledError:
+            raise
         except Exception:
             option = None
         if option:
-            try:
-                option.click()
+            if _real_click(option):
                 return
-            except Exception:
-                pass
     elif hasattr(frame, "run_js"):
         try:
             frame.run_js(
@@ -1984,9 +3409,11 @@ def _choose_wipeout_reason(frame) -> None:
                 })()
                 """
             )
+        except CancelledError:
+            raise
         except Exception:
             return
-        time.sleep(0.4)
+        _sleep_cancel(0.4)
     if not hasattr(frame, "run_js"):
         return
     try:
@@ -2004,6 +3431,8 @@ def _choose_wipeout_reason(frame) -> None:
             })()
             """
         )
+    except CancelledError:
+        raise
     except Exception:
         pass
 
@@ -2072,6 +3501,8 @@ def _inspect_wipeout_frame(frame) -> dict[str, Any]:
     """.replace("__MARKERS__", json.dumps(markers))
     try:
         raw = frame.run_js(js)
+    except CancelledError:
+        raise
     except Exception:
         return {**default, "status": "lost"}
     if not isinstance(raw, dict):
@@ -2146,7 +3577,7 @@ def _wait_wipeout_state(frame, *, timeout: float = 15.0, cancel_token=None) -> d
             return state
         if time.monotonic() >= deadline:
             return last_state
-        time.sleep(0.3)
+        _sleep_cancel(0.3)
 
 
 def _build_ads_settings_url(*, authuser: str = "", ocid: str = "") -> str:
@@ -2163,6 +3594,8 @@ def _extract_query_param(url: str, name: str) -> str:
     try:
         values = parse_qs(urlsplit(url or "").query).get(name) or []
         return str(values[0]).strip() if values else ""
+    except CancelledError:
+        raise
     except Exception:
         return ""
 
@@ -2292,6 +3725,8 @@ def _read_ads_status_panel(surface) -> dict[str, Any]:
     """.replace("__CONFIRM_TEXTS__", json.dumps(confirm_texts))
     try:
         raw = surface.run_js(js)
+    except CancelledError:
+        raise
     except Exception:
         return default
     if not isinstance(raw, dict):
@@ -2356,6 +3791,8 @@ def _extract_ads_selectaccount_urls(surface, *, authuser: str = "") -> list[str]
     """.replace("__MARKERS__", json.dumps(canceled_markers))
     try:
         raw = surface.run_js(js)
+    except CancelledError:
+        raise
     except Exception:
         return []
     if not isinstance(raw, list):
@@ -2432,18 +3869,20 @@ def _cancel_single_google_ads_account(
         current_url = _safe_frame_url(tab)
         folded_url = current_url.casefold()
         if "accounts.google.com" in folded_url:
-            if "challenge/recaptcha" in folded_url:
-                raise PaymentsProtocolError(
-                    "Google Ads 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成后重试"
+            if "challenge/recaptcha" in folded_url or "challenge/captcha" in folded_url:
+                raise PaymentsManualVerificationError(
+                    "Google Ads 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成后点击「继续改美区」",
+                    error_code=ErrorCode.CAPTCHA_REQUIRED,
+                    current_url=sanitize_url_for_display(current_url),
                 )
             auth_kind = _enter_auth_if_present(tab, password, totp_secret)
             if auth_kind:
                 deadline = max(deadline, time.monotonic() + 30.0)
-                time.sleep(2.0)
+                _sleep_cancel(2.0)
                 continue
             if _click_auth_continue(tab):
                 deadline = max(deadline, time.monotonic() + 20.0)
-                time.sleep(1.5)
+                _sleep_cancel(1.5)
                 continue
         elif allow_selectaccount and "selectaccount" in folded_url:
             if not _sleep_cancellable(1.5, cancel_token):
@@ -2469,13 +3908,13 @@ def _cancel_single_google_ads_account(
                 and _click_selector(tab, 'a[href*="ads.google.com/nav/login"]')
             ):
                 login_clicked = True
-                time.sleep(2.0)
+                _sleep_cancel(2.0)
                 panel = _read_ads_status_panel(tab)
                 continue
         panel = _read_ads_status_panel(tab)
         if panel["present"]:
             break
-        time.sleep(0.75)
+        _sleep_cancel(0.75)
 
     if not panel["present"]:
         current_url = _safe_frame_url(tab)
@@ -2498,7 +3937,7 @@ def _cancel_single_google_ads_account(
                 return "already_canceled"
             if panel["expanded"] and panel["btn_yes_visible"]:
                 break
-            time.sleep(0.3)
+            _sleep_cancel(0.3)
 
     if _is_ads_panel_already_canceled(panel):
         logger.info("[payments] Google Ads 账号展开后确认为已撤销状态，跳过撤销")
@@ -2520,10 +3959,10 @@ def _cancel_single_google_ads_account(
                     tab,
                     'account-status-editor .header[role="button"], account-status-editor .header',
                 )
-                time.sleep(0.6)
+                _sleep_cancel(0.6)
         if not _click_ads_cancel_trigger(tab):
             if trigger_attempt == 0:
-                time.sleep(1.0)
+                _sleep_cancel(1.0)
                 continue
             raise PaymentsProtocolError("Google Ads 账号设置页未找到「撤销我的账号」按钮")
 
@@ -2540,7 +3979,7 @@ def _cancel_single_google_ads_account(
             if "accounts.google.com" in _safe_frame_url(tab).casefold():
                 _enter_auth_if_present(tab, password, totp_secret)
                 _click_auth_continue(tab)
-            time.sleep(0.3)
+            _sleep_cancel(0.3)
         if dialog_ready:
             break
 
@@ -2561,7 +4000,7 @@ def _cancel_single_google_ads_account(
         if panel["present"] and not panel["dialog_open"] and _is_ads_panel_already_canceled(panel):
             logger.info("[payments] Google Ads 账号撤销成功: %s", panel.get("header_text") or "")
             return "canceled"
-        time.sleep(0.5)
+        _sleep_cancel(0.5)
 
     raise PaymentsProtocolError(
         "已点击「撤销账号」，但 Google Ads 账号状态仍未变为已撤销，请打开远程桌面 (noVNC) 检查"
@@ -2584,12 +4023,15 @@ def _cancel_google_ads_accounts(
         try:
             tab = page.new_tab()
             created_tab = True
+        except CancelledError:
+            raise
         except Exception as exc:
             logger.warning("[payments] 创建 Google Ads 标签页失败，改用当前标签页: %s", exc)
             tab = page
 
     canceled = 0
     already_canceled = 0
+    keep_tab_open = False
     try:
         safe_navigate(tab, start_url, min_wait=2.0, timeout=30)
         outcome = _cancel_single_google_ads_account(
@@ -2601,7 +4043,7 @@ def _cancel_google_ads_accounts(
             allow_selectaccount=True,
         )
         if outcome == "cancelled":
-            raise PaymentsProtocolError("操作已被取消")
+            raise CancelledError("操作已被用户取消")
         if outcome == "canceled":
             canceled += 1
         elif outcome == "already_canceled":
@@ -2613,7 +4055,7 @@ def _cancel_google_ads_accounts(
                 already_canceled += 1
             for account_url in account_urls[:10]:
                 if cancel_token is not None and cancel_token.is_cancelled:
-                    raise PaymentsProtocolError("操作已被取消")
+                    raise CancelledError("操作已被用户取消")
                 safe_navigate(tab, account_url, min_wait=2.0, timeout=30)
                 sub_outcome = _cancel_single_google_ads_account(
                     tab,
@@ -2624,15 +4066,21 @@ def _cancel_google_ads_accounts(
                     allow_selectaccount=False,
                 )
                 if sub_outcome == "cancelled":
-                    raise PaymentsProtocolError("操作已被取消")
+                    raise CancelledError("操作已被用户取消")
                 if sub_outcome == "canceled":
                     canceled += 1
                 elif sub_outcome == "already_canceled":
                     already_canceled += 1
+    except PaymentsManualVerificationError:
+        keep_tab_open = True
+        _bring_auth_tab_to_front(tab, page)
+        raise
     finally:
-        if created_tab:
+        if created_tab and not keep_tab_open:
             try:
                 tab.close()
+            except CancelledError:
+                raise
             except Exception:
                 pass
 
@@ -2656,6 +4104,7 @@ def _wait_and_click_close_profile_link(
     *,
     timeout: float = _CLOSE_PROFILE_LINK_TIMEOUT,
     cancel_token=None,
+    email: str = "",
 ) -> str:
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
@@ -2667,11 +4116,16 @@ def _wait_and_click_close_profile_link(
             return "clicked"
         if time.monotonic() >= deadline:
             return "not_found"
-        if _click_auth_continue(page):
-            time.sleep(0.8)
+        auth_kind = _enter_auth_if_present_with_context(
+            page, password, totp_secret, email=email
+        )
+        if auth_kind:
+            _sleep_cancel(1.5)
             continue
-        _enter_auth_if_present(page, password, totp_secret)
-        time.sleep(0.5)
+        if _click_auth_continue(page):
+            _sleep_cancel(0.8)
+            continue
+        _sleep_cancel(0.5)
 
 
 def _click_primary_action_button(frame) -> bool:
@@ -2690,50 +4144,114 @@ def _close_old_profile(
     authuser: str,
     cancel_token=None,
     tracker: StepTracker | None = None,
+    email: str = "",
 ) -> tuple[str, int | None]:
     max_attempts = 4
     ads_cancel_attempted = False
+    reauth_retried = False
 
     for attempt in range(max_attempts):
         if cancel_token is not None and cancel_token.is_cancelled:
-            raise PaymentsProtocolError("操作已被取消")
+            raise CancelledError("操作已被用户取消")
 
-        authuser = _navigate_payments_wrapper(page, PAYMENTS_SETTINGS_PATH, authuser, cancel_token)
-        link_status = _wait_and_click_close_profile_link(
-            page,
-            password,
-            totp_secret,
-            timeout=_CLOSE_PROFILE_LINK_TIMEOUT,
-            cancel_token=cancel_token,
-        )
-        if link_status == "cancelled":
-            raise PaymentsProtocolError("操作已被取消")
-        if link_status == "no_profile":
-            return authuser, None
-        if link_status != "clicked":
-            raise PaymentsProtocolError("Settings 页面未找到 Close payments profile")
+        frame = None
+        if attempt == 0:
+            active_ctx = _detect_active_close_profile_context(page)
+            if active_ctx == "wipeout":
+                frame = _find_open_wipeout_frame_now(page)
+                if frame:
+                    logger.info("[payments] 检测到已打开的 wipeout iframe，直接继续关闭旧 profile")
+            elif active_ctx == "popup_reauth":
+                logger.info("[payments] 检测到活跃的关闭资料重验证弹窗，保留现场直接续接验证")
+                frame = _authenticate_until(
+                    page,
+                    password,
+                    totp_secret,
+                    timeout=65,
+                    frame_pattern="/wipeout?",
+                    cancel_token=cancel_token,
+                    email=email,
+                )
+                if not frame:
+                    if cancel_token is not None and cancel_token.is_cancelled:
+                        raise CancelledError("操作已被用户取消")
+                    if not reauth_retried and attempt < max_attempts - 1 and not _has_open_accounts_tab(page):
+                        reauth_retried = True
+                        if tracker:
+                            tracker.step("重验证弹窗未触发关闭页，刷新重试一次", "info")
+                        continue
+                    detail = _describe_reauth_state(page)
+                    raise PaymentsProtocolError(f"关闭 profile 的 wipeout iframe 未出现（{detail}）")
 
-        frame = _authenticate_until(
-            page,
-            password,
-            totp_secret,
-            timeout=65,
-            frame_pattern="/wipeout?",
-            cancel_token=cancel_token,
-        )
-        if not frame:
-            raise PaymentsProtocolError("关闭 profile 的 wipeout iframe 未出现（可能重验证失败）")
+        if frame is None:
+            reused_settings = (
+                attempt == 0
+                and _is_on_payments_settings(page)
+                and not _has_signin_window_waiting_modal(page)
+            )
+            if not reused_settings:
+                authuser = _navigate_payments_wrapper(page, PAYMENTS_SETTINGS_PATH, authuser, cancel_token)
+            if not _has_signin_window_modal(page):
+                _close_orphaned_accounts_tabs(page)
+            link_status = _wait_and_click_close_profile_link(
+                page,
+                password,
+                totp_secret,
+                timeout=4.0 if reused_settings else _CLOSE_PROFILE_LINK_TIMEOUT,
+                cancel_token=cancel_token,
+                email=email,
+            )
+            if link_status == "not_found" and reused_settings:
+                authuser = _navigate_payments_wrapper(page, PAYMENTS_SETTINGS_PATH, authuser, cancel_token)
+                link_status = _wait_and_click_close_profile_link(
+                    page,
+                    password,
+                    totp_secret,
+                    timeout=_CLOSE_PROFILE_LINK_TIMEOUT,
+                    cancel_token=cancel_token,
+                    email=email,
+                )
+            if link_status == "cancelled":
+                raise CancelledError("操作已被用户取消")
+            if link_status == "no_profile":
+                return authuser, None
+            if link_status != "clicked":
+                raise PaymentsProtocolError("Settings 页面未找到 Close payments profile")
+
+            # 给 Google Payments 弹出独立重验证窗口与初始化 DOM 留出短暂稳定时间，避免点击瞬间抢跑
+            if not _sleep_cancellable(0.8, cancel_token):
+                raise CancelledError("操作已被用户取消")
+
+            frame = _authenticate_until(
+                page,
+                password,
+                totp_secret,
+                timeout=65,
+                frame_pattern="/wipeout?",
+                cancel_token=cancel_token,
+                email=email,
+            )
+            if not frame:
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    raise CancelledError("操作已被用户取消")
+                if not reauth_retried and attempt < max_attempts - 1 and not _has_open_accounts_tab(page):
+                    reauth_retried = True
+                    if tracker:
+                        tracker.step("重验证弹窗未触发关闭页，刷新重试一次", "info")
+                    continue
+                detail = _describe_reauth_state(page)
+                raise PaymentsProtocolError(f"关闭 profile 的 wipeout iframe 未出现（{detail}）")
 
         wipeout_state = _wait_wipeout_state(frame, timeout=15.0, cancel_token=cancel_token)
         if wipeout_state["status"] == "cancelled":
-            raise PaymentsProtocolError("操作已被取消")
+            raise CancelledError("操作已被用户取消")
         if wipeout_state["status"] == "lost":
             refreshed = _find_frame(page, "/wipeout?", timeout=3.0, cancel_token=cancel_token)
             if refreshed:
                 frame = refreshed
                 wipeout_state = _wait_wipeout_state(frame, timeout=10.0, cancel_token=cancel_token)
                 if wipeout_state["status"] == "cancelled":
-                    raise PaymentsProtocolError("操作已被取消")
+                    raise CancelledError("操作已被用户取消")
 
         if wipeout_state["status"] == "lost":
             raise PaymentsProtocolError("关闭 profile 的 wipeout iframe 已失效，请重试")
@@ -2779,7 +4297,7 @@ def _close_old_profile(
                     else:
                         tracker.step("Google Ads 账号已是撤销状态", "skip", "返回重试关闭旧 profile")
                 if not _sleep_cancellable(4.0, cancel_token):
-                    raise PaymentsProtocolError("操作已被取消")
+                    raise CancelledError("操作已被用户取消")
                 continue
 
             if attempt < max_attempts - 1:
@@ -2791,7 +4309,7 @@ def _close_old_profile(
                         f"{int(wait_seconds)} 秒后重试关闭旧 profile",
                     )
                 if not _sleep_cancellable(wait_seconds, cancel_token):
-                    raise PaymentsProtocolError("操作已被取消")
+                    raise CancelledError("操作已被用户取消")
                 continue
 
             raise PaymentsProtocolError(
@@ -2815,11 +4333,31 @@ def _close_old_profile(
             cancel_token=cancel_token,
         )
         if cancel_token is not None and cancel_token.is_cancelled:
-            raise PaymentsProtocolError("操作已被取消")
+            raise CancelledError("操作已被用户取消")
         referer = _safe_frame_url(frame) or cached_referer
         with _payments_api(page) as api:
             if captured:
-                response = api.replay(captured, referer=referer)
+                replay_body = captured.body
+                frame_html = _safe_frame_html(frame) or cached_html
+                if frame_html:
+                    try:
+                        state = parse_payments_frame_state(frame_html)
+                        replay_body = urlencode(
+                            rebuild_close_payload(captured.body, state)
+                        )
+                    except PaymentsPageStateError:
+                        # 页面在点击后立即销毁时仍允许重放浏览器已经生成的完整表单；
+                        # 若可解析动态状态，则优先用协议层字段重建提交体。
+                        logger.debug(
+                            "[payments] wipeout iframe 状态不可解析，使用已捕获表单提交"
+                        )
+                replay_request = CapturedRequest(
+                    url=captured.url,
+                    method=captured.method,
+                    body=replay_body,
+                    headers=captured.headers,
+                )
+                response = api.replay(replay_request, referer=referer)
             else:
                 frame_html = _safe_frame_html(frame) or cached_html
                 if not referer:
@@ -2855,6 +4393,8 @@ def _is_billing_address_expanded(frame) -> bool:
                 """
             )
         )
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -2877,6 +4417,8 @@ def _is_country_selector_visible(frame) -> bool:
                 """
             )
         )
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -2905,6 +4447,8 @@ def _is_address_select_visible(frame, data_name: str) -> bool:
                 """.replace("__NAME__", json.dumps(data_name))
             )
         )
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -2921,15 +4465,14 @@ def _click_billing_address_trigger(frame) -> bool:
         for selector in trigger_selectors:
             try:
                 trigger = frame.ele(selector, timeout=1.5)
+            except CancelledError:
+                raise
             except Exception:
                 trigger = None
             if not trigger:
                 continue
-            try:
-                trigger.click()
+            if _real_click(trigger):
                 return True
-            except Exception:
-                continue
 
     try:
         return bool(
@@ -2968,6 +4511,8 @@ def _click_billing_address_trigger(frame) -> bool:
                 """
             )
         )
+    except CancelledError:
+        raise
     except Exception:
         # 点击重建 iframe 时 run_js 可能丢失上下文，随后重新获取 frame。
         return False
@@ -2992,7 +4537,7 @@ def _expand_billing_address(page, frame, *, require_address_fields: bool = False
         _click_billing_address_trigger(frame)
         wait_until = time.monotonic() + 3.0
         while time.monotonic() < wait_until:
-            time.sleep(0.3)
+            _sleep_cancel(0.3)
             refreshed = _find_frame(page, "/embedded/instrument_manager", timeout=3)
             if refreshed:
                 frame = refreshed
@@ -3079,22 +4624,30 @@ def _select_visible_menu_option(page, frame, label: str) -> bool:
                         "__CODE_HINT__", json.dumps(code_hint)
                     )
                 )
+            except CancelledError:
+                raise
             except Exception:
                 marked = False
             if marked:
                 try:
                     option = frame.ele('css:[data-accops-menu-target="1"]', timeout=1.5)
+                except CancelledError:
+                    raise
                 except Exception:
                     option = None
                 if option:
                     try:
                         option.click()
                         return True
+                    except CancelledError:
+                        raise
                     except Exception:
                         pass
 
         try:
             options = frame.eles("css:[role='menuitem'], .goog-menuitem")
+        except CancelledError:
+            raise
         except Exception:
             options = []
         exact_option = None
@@ -3103,6 +4656,8 @@ def _select_visible_menu_option(page, frame, label: str) -> bool:
         for option in options:
             try:
                 text = re.sub(r"\s+", " ", option.text or "").strip().casefold()
+            except CancelledError:
+                raise
             except Exception:
                 continue
             if text == target:
@@ -3113,6 +4668,8 @@ def _select_visible_menu_option(page, frame, label: str) -> bool:
                 try:
                     if hasattr(option, "attr"):
                         data_val = str(option.attr("data-value") or "").strip().casefold()
+                except CancelledError:
+                    raise
                 except Exception:
                     data_val = ""
                 if data_option is None and data_val == code_hint:
@@ -3122,12 +4679,9 @@ def _select_visible_menu_option(page, frame, label: str) -> bool:
         for candidate in (exact_option, data_option, code_option):
             if candidate is None:
                 continue
-            try:
-                candidate.click()
+            if _real_click(candidate):
                 return True
-            except Exception:
-                continue
-        time.sleep(0.35)
+        _sleep_cancel(0.35)
     return False
 
 
@@ -3141,6 +4695,8 @@ def _country_selection(frame) -> tuple[str, str]:
             }
             """
         )
+    except CancelledError:
+        raise
     except Exception:
         return "", ""
     if not isinstance(value, dict):
@@ -3160,6 +4716,8 @@ def _plant_frame_marker(frame, token: str) -> bool:
             )
         )
         return res is True
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -3175,6 +4733,8 @@ def _read_frame_reload_state(frame, token: str) -> tuple[bool, bool]:
             "ready: document.readyState === 'complete'"
             "};".replace("__TOKEN__", json.dumps(token))
         )
+    except CancelledError:
+        raise
     except Exception:
         return False, False
     if not isinstance(res, dict):
@@ -3210,17 +4770,21 @@ def _ensure_us_country(page, frame):
                     "var el = document.querySelector('.countryselector-select');"
                     "if (el && el.scrollIntoView) el.scrollIntoView({block: 'center'});"
                 )
+            except CancelledError:
+                raise
             except Exception:
                 pass
         try:
             selector.click()
+        except CancelledError:
+            raise
         except Exception:
             if attempt < 2:
-                time.sleep(0.4)
+                _sleep_cancel(0.4)
                 frame = _expand_billing_address(page, frame, require_address_fields=False)
                 continue
             raise PaymentsProtocolError("账单国家下拉框不可点击（账单地址可能处于折叠状态）") from None
-        time.sleep(0.5)
+        _sleep_cancel(0.5)
         if _select_visible_menu_option(page, frame, "United States (US)"):
             selected = True
             break
@@ -3245,11 +4809,11 @@ def _ensure_us_country(page, frame):
                 return frame
             cleared, ready = _read_frame_reload_state(frame, switch_token)
             if cleared and ready:
-                time.sleep(0.5)
+                _sleep_cancel(0.5)
                 return _find_frame(page, "/embedded/instrument_manager", timeout=3) or frame
             if time.monotonic() - us_seen_at >= reload_grace_seconds:
                 return frame
-        time.sleep(0.35)
+        _sleep_cancel(0.35)
     raise PaymentsProtocolError("账单国家没有成功切换为 United States (US)")
 
 
@@ -3269,7 +4833,7 @@ def _select_address_option(page, frame, data_name: str, value: str, label: str):
         if not selector:
             if attempt < 3:
                 frame = _expand_billing_address(page, frame, require_address_fields=True)
-                time.sleep(0.4)
+                _sleep_cancel(0.4)
                 continue
             raise PaymentsProtocolError(f"账单地址未找到 {data_name} 下拉框")
         if hasattr(frame, "run_js"):
@@ -3284,24 +4848,28 @@ def _select_address_option(page, frame, data_name: str, value: str, label: str):
                     if (el && el.scrollIntoView) el.scrollIntoView({block: 'center'});
                     """.replace("__NAME__", data_name)
                 )
+            except CancelledError:
+                raise
             except Exception:
                 pass
         try:
             selector.click()
+        except CancelledError:
+            raise
         except Exception:
             if attempt < 3:
-                time.sleep(0.4)
+                _sleep_cancel(0.4)
                 frame = _expand_billing_address(page, frame, require_address_fields=True)
                 continue
             raise PaymentsProtocolError(
                 f"账单地址 {data_name} 下拉框不可点击（账单地址可能处于折叠状态）"
             ) from None
-        time.sleep(0.4)
+        _sleep_cancel(0.4)
         if not _select_visible_menu_option(page, frame, label):
             if attempt < 3:
                 continue
             raise PaymentsProtocolError(f"下拉框中未找到 {label} ({value})")
-        time.sleep(0.5)
+        _sleep_cancel(0.5)
         frame = _find_frame(page, "/embedded/instrument_manager", timeout=5) or frame
         if not hasattr(frame, "run_js"):
             return frame
@@ -3316,6 +4884,8 @@ def _select_address_option(page, frame, data_name: str, value: str, label: str):
                 return (el ? el.textContent : '').replace(/\\s+/g, ' ').trim();
                 """.replace("__NAME__", data_name)
             )
+        except CancelledError:
+            raise
         except Exception:
             return frame
         value_lower = (value or "").strip().casefold()
@@ -3335,6 +4905,8 @@ def _select_address_option(page, frame, data_name: str, value: str, label: str):
                 )
                 if isinstance(selected_val, str) and selected_val.strip().casefold() == value_lower:
                     return frame
+            except CancelledError:
+                raise
             except Exception:
                 pass
     raise PaymentsProtocolError(f"下拉框未能选中 {label} ({value})")
@@ -3407,6 +4979,8 @@ def _dismiss_autocomplete_overlay(frame) -> None:
             })()
             """
         )
+    except CancelledError:
+        raise
     except Exception:
         pass
 
@@ -3444,6 +5018,8 @@ def _fill_combined_expiry_if_present(frame, month: int, year: int) -> bool:
     """.replace("__VAL__", json.dumps(formatted))
     try:
         return bool(frame.run_js(js))
+    except CancelledError:
+        raise
     except Exception:
         return False
 
@@ -3513,6 +5089,8 @@ def _find_invalid_or_empty_inputs(frame, expected_values: dict[str, str]) -> lis
     """.replace("__EXPECTED__", json.dumps(expected_values))
     try:
         res = frame.run_js(js)
+    except CancelledError:
+        raise
     except Exception:
         return []
     return [str(name) for name in res] if isinstance(res, list) else []
@@ -3530,7 +5108,7 @@ def _repair_invalid_inputs(frame, expected_values: dict[str, str]) -> list[str]:
     address_field_names = {"ADDRESS_LINE_1", "ADDRESS_LINE_2", "LOCALITY", "POSTAL_CODE"}
     if any(name in address_field_names for name in bad_names) and not _is_billing_address_expanded(frame):
         _click_billing_address_trigger(frame)
-        time.sleep(0.5)
+        _sleep_cancel(0.5)
 
     for name in bad_names:
         val = str(expected_values.get(name) or "")
@@ -3561,6 +5139,8 @@ def _repair_invalid_inputs(frame, expected_values: dict[str, str]) -> list[str]:
                     """.replace("__NAME__", json.dumps(name))
                 )
             )
+        except CancelledError:
+            raise
         except Exception:
             marked = False
         if not marked:
@@ -3583,12 +5163,14 @@ def _repair_invalid_inputs(frame, expected_values: dict[str, str]) -> list[str]:
                     """
                 )
                 repaired.append(name)
-                time.sleep(0.25)
+                _sleep_cancel(0.25)
+        except CancelledError:
+            raise
         except Exception as exc:
             logger.debug("[payments] 真实输入修复字段 %s 失败: %s", name, exc)
     if repaired:
         _dismiss_autocomplete_overlay(frame)
-        time.sleep(0.35)
+        _sleep_cancel(0.35)
     return repaired
 
 
@@ -3637,6 +5219,8 @@ def _collect_form_errors(frame) -> list[str]:
     """
     try:
         res = frame.run_js(js)
+    except CancelledError:
+        raise
     except Exception:
         return []
     return [str(item) for item in res if item] if isinstance(res, list) else []
@@ -3741,6 +5325,8 @@ def _click_save_button(frame) -> tuple[str, str]:
 
     try:
         info = frame.run_js(locate_js)
+    except CancelledError:
+        raise
     except Exception:
         return "not_found", ""
     if not isinstance(info, dict):
@@ -3753,14 +5339,14 @@ def _click_save_button(frame) -> tuple[str, str]:
     # 优先使用 DrissionPage 真实点击；若失败再回退到完整 JS 鼠标事件序列。
     try:
         btn = frame.ele('css:[data-accops-save-target="1"]', timeout=1.5)
+    except CancelledError:
+        raise
     except Exception:
         btn = None
     if btn:
-        try:
-            btn.click()
+        if _real_click(btn):
             return "clicked", label
-        except Exception as exc:
-            logger.debug("[payments] 真实点击 Save 按钮失败，降级为鼠标事件序列: %s", exc)
+        logger.debug("[payments] 真实点击 Save 按钮返回 False，降级为鼠标事件序列")
 
     try:
         clicked = bool(
@@ -3779,6 +5365,8 @@ def _click_save_button(frame) -> tuple[str, str]:
                 """
             )
         )
+    except CancelledError:
+        raise
     except Exception:
         clicked = False
     return ("clicked" if clicked else "not_found"), label
@@ -3841,6 +5429,8 @@ def _fill_inputs_with_refresh(page, frame, values: dict[str, str]):
     """填表并兼容 Google 偶发的局部 iframe 刷新（自动重取 iframe 重试一次）。"""
     try:
         return frame, _fill_inputs_js(frame, values)
+    except CancelledError:
+        raise
     except Exception as exc:
         err_name = type(exc).__name__
         if err_name not in ("ElementLostError", "ContextLostError"):
@@ -3869,7 +5459,7 @@ def _fill_instrument_form(page, frame, config: dict[str, Any]):
     frame = _expand_billing_address(page, frame, require_address_fields=False)
     frame = _ensure_us_country(page, frame)
     # 选择国家后 Google 可能会收起并重建美国地址表单，必须再次确保 ADDRESS_LINE_1 可见。
-    time.sleep(0.6)
+    _sleep_cancel(0.6)
     frame = _expand_billing_address(page, frame, require_address_fields=True)
 
     # 先选州再填街道地址，避免 ADDRESS_LINE_1 的地址联想浮层遮挡 State 下拉框。
@@ -3920,13 +5510,13 @@ def _fill_instrument_form(page, frame, config: dict[str, Any]):
     if missing_fields:
         raise PaymentsProtocolError(f"付款表单缺少必填输入框: {', '.join(missing_fields)}")
 
-    time.sleep(0.4)
+    _sleep_cancel(0.4)
     _repair_invalid_inputs(frame, expected)
 
     value, caption = _country_selection(frame)
     if not _is_us_selection(value, caption):
         raise PaymentsProtocolError("提交前校验失败：账单国家不是 United States (US)")
-    time.sleep(0.6)
+    _sleep_cancel(0.6)
     return frame, full_report
 
 
@@ -3969,8 +5559,15 @@ def _open_instrument_manager(
         if attempt == 0 and already_on_signup:
             authuser = _navigate_payments_wrapper(page, "home/signup", authuser, cancel_token)
             already_on_signup = False
+        blocker = _detect_reauth_blocker(page)
+        if blocker and blocker[0] == "captcha":
+            raise PaymentsManualVerificationError(
+                blocker[1],
+                error_code=ErrorCode.CAPTCHA_REQUIRED,
+                current_url=_first_auth_display_url(page),
+            )
         _enter_auth_if_present(page, password, totp_secret)
-        time.sleep(1.0)
+        _sleep_cancel(1.0)
     raise PaymentsProtocolError("美国 Payments signup 页面未加载 instrument_manager")
 
 
@@ -3988,7 +5585,6 @@ def _save_credit_card(
     )
     frame, _ = _fill_instrument_form(page, frame, config)
     refreshed = _find_frame(page, "/embedded/instrument_manager", timeout=3)
-    had_tracked_frame = refreshed is not None
     if refreshed:
         frame = refreshed
     cached_referer = _safe_frame_url(frame)
@@ -4011,12 +5607,12 @@ def _save_credit_card(
                 errs = _collect_form_errors(target_frame)
                 if errs:
                     return None, "validation_error", errs
-            time.sleep(0.25)
+            _sleep_cancel(0.25)
         return None, "timeout", _collect_form_errors(target_frame)
 
     captured, status, errors = _attempt_blocked_capture(frame)
     if status == "cancelled":
-        raise PaymentsProtocolError("操作已被取消")
+        raise CancelledError("操作已被用户取消")
     if status == "not_found":
         raise PaymentsProtocolError("付款表单未找到 Save 按钮")
 
@@ -4026,7 +5622,7 @@ def _save_credit_card(
         if repaired:
             captured, status, errors = _attempt_blocked_capture(frame)
             if status == "cancelled":
-                raise PaymentsProtocolError("操作已被取消")
+                raise CancelledError("操作已被用户取消")
         if captured is None:
             if errors:
                 raise PaymentsProtocolError(f"付款表单校验未通过: {'; '.join(errors)}")
@@ -4040,51 +5636,33 @@ def _save_credit_card(
             captured.method,
             urlsplit(captured.url).path,
         )
+        try:
+            replay_fields = rebuild_instrument_payload(captured.body, config)
+        except PaymentsPageStateError as exc:
+            _set_capture_block(frame, False)
+            logger.warning(
+                "[payments] 无法重建绑卡协议请求: %s (%s)",
+                exc,
+                describe_captured_instrument_structure(captured.body),
+            )
+            raise PaymentsProtocolError(
+                f"浏览器已生成绑卡令牌，但无法重建协议请求: {exc}"
+            ) from exc
+        replay_request = CapturedRequest(
+            url=captured.url,
+            method=captured.method,
+            body=urlencode(replay_fields),
+            headers=captured.headers,
+        )
         with _payments_api(page) as api:
-            response = api.replay(captured, referer=referer)
+            response = api.replay(replay_request, referer=referer)
         return parse_save_response(response.text), authuser, True
 
-    # 检查页面是否已经直接显示发卡行拒绝等服务端错误码（未经过被拦截的 XHR）。
+    # 协议优先模式下，浏览器只负责生成动态令牌，不允许解除拦截后直接写 Payments。
+    _set_capture_block(frame, False)
     parsed_visible = _parse_visible_save_decline(_visible_text(frame))
     if parsed_visible is not None:
         return parsed_visible, authuser, False
-
-    # 解除拦截后再点击一次，观察浏览器原生提交结果（捕获到请求 / 弹窗关闭 / 服务端错误码）。
-    _set_capture_block(frame, False)
-    retry_status, _ = _click_save_button(frame)
-    if retry_status == "disabled":
-        errors = _collect_form_errors(frame)
-        detail = f": {'; '.join(errors)}" if errors else ""
-        raise PaymentsProtocolError(f"付款表单 Save 按钮处于禁用状态{detail}")
-
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        if cancel_token is not None and cancel_token.is_cancelled:
-            raise PaymentsProtocolError("操作已被取消")
-        captured = _read_capture(frame)
-        if captured:
-            # 浏览器已放行真实请求，稍等响应渲染，优先识别发卡行拒绝等错误码。
-            time.sleep(2.5)
-            parsed_post = _parse_visible_save_decline(_visible_text(frame))
-            if parsed_post is not None:
-                return parsed_post, authuser, False
-            return SaveInstrumentResult(
-                accepted=True,
-                payment_method_rejected=False,
-                provider_error_code="",
-                message="由浏览器页面提交，等待 Settings 最终校验",
-            ), authuser, False
-        if had_tracked_frame and _find_frame(page, "/embedded/instrument_manager", timeout=0.2) is None:
-            return SaveInstrumentResult(
-                accepted=True,
-                payment_method_rejected=False,
-                provider_error_code="",
-                message="付款弹窗已提交并关闭，等待 Settings 最终校验",
-            ), authuser, False
-        parsed_live = _parse_visible_save_decline(_visible_text(frame))
-        if parsed_live is not None:
-            return parsed_live, authuser, False
-        time.sleep(0.5)
 
     errors = _collect_form_errors(frame)
     seen = _read_seen_requests(frame)
@@ -4097,7 +5675,8 @@ def _save_credit_card(
     if errors:
         raise PaymentsProtocolError(f"付款表单校验未通过: {'; '.join(errors)}")
     raise PaymentsProtocolError(
-        "点击 Save 后未触发付款保存请求，请打开远程桌面 (noVNC) 检查表单或页面提示"
+        "点击 Save 后未触发付款保存请求，浏览器也未生成可重放的协议令牌；"
+        "已阻止浏览器直接提交，请打开远程桌面 (noVNC) 检查表单或页面提示"
     )
 
 
@@ -4124,6 +5703,8 @@ def _record_result(account_id: int | None, result: AutomationResult, extra: dict
             provider_error_code=str(extra.get("provider_error_code") or ""),
             verified_at=now if result.success else None,
         )
+    except CancelledError:
+        raise
     except Exception as exc:
         logger.warning("[payments] 保存操作结果失败: %s", exc)
 
@@ -4139,6 +5720,8 @@ def _record_result(account_id: int | None, result: AutomationResult, extra: dict
                 region_profile_id=str(extra.get("payments_profile_id") or ""),
                 verified_at=now,
             )
+        except CancelledError:
+            raise
         except Exception as exc:
             logger.warning("[payments] 同步账号地区失败: %s", exc)
 
@@ -4151,6 +5734,7 @@ def change_payments_country_sync(
     *,
     target_country: str = "US",
     account_id: int | None = None,
+    email: str = "",
     on_step=None,
     cancel_token=None,
 ) -> AutomationResult:
@@ -4198,37 +5782,65 @@ def change_payments_country_sync(
         "noop": False,
     }
 
+    check_active_cancel(cancel_token)
     authuser = ""
     try:
-        tracker.step("读取当前 Payments Settings", "info")
-        snapshot, authuser = _settings_snapshot_for(
-            page, password, totp_secret, authuser, cancel_token
-        )
-        extra["previous_country"] = snapshot.country_code
-        if snapshot.country_code == target and snapshot.has_profile:
-            extra.update(
-                country=snapshot.country_code,
-                payments_profile_id=snapshot.profile_id,
-                address_verified=_address_visible(snapshot, config),
-                noop=True,
-            )
-            result = tracker.result(
-                True,
-                f"当前已经是 {snapshot.country_name or target} ({target})，无需重复切换",
-                step="already_target",
-                extra=extra,
-            )
-            _record_result(account_id, result, extra)
-            return result
-
-        tracker.step(
-            "检查当前地区",
-            "ok",
-            f"{snapshot.country_name or snapshot.country_code or '无 profile'}",
-        )
-        if snapshot.has_profile:
-            if cancel_token is not None and cancel_token.is_cancelled:
-                return tracker.result(False, "操作已被取消", step="cancelled", extra=extra)
+        close_resume_ctx = _detect_active_close_profile_context(page)
+        if (
+            not close_resume_ctx
+            and _is_on_payments_settings(page)
+            and _has_signin_window_waiting_modal(page)
+        ):
+            # 弹窗刚完成验证关闭后的短暂过渡期内，wipeout iframe 正在挂载；
+            # 给 2.5 秒窗口避免恰好刷新冲掉即将出现的关闭资料对话框。
+            grace_deadline = time.monotonic() + 2.5
+            while time.monotonic() < grace_deadline:
+                check_active_cancel(cancel_token)
+                close_resume_ctx = _detect_active_close_profile_context(page)
+                if close_resume_ctx:
+                    break
+                _sleep_cancel(0.3)
+        if close_resume_ctx:
+            if close_resume_ctx == "popup_reauth":
+                blocker = _detect_reauth_blocker(page)
+                if blocker and blocker[0] == "captcha":
+                    raise PaymentsManualVerificationError(
+                        blocker[1],
+                        error_code=ErrorCode.CAPTCHA_REQUIRED,
+                        current_url=_first_auth_display_url(page),
+                    )
+            tracker.step("读取当前 Payments Settings", "info")
+            snapshot, authuser = _read_existing_settings_snapshot(page, authuser)
+            if snapshot is not None:
+                extra["previous_country"] = snapshot.country_code
+                if snapshot.country_code == target and snapshot.has_profile:
+                    extra.update(
+                        country=snapshot.country_code,
+                        payments_profile_id=snapshot.profile_id,
+                        address_verified=_address_visible(snapshot, config),
+                        noop=True,
+                    )
+                    result = tracker.result(
+                        True,
+                        f"当前已经是 {snapshot.country_name or target} ({target})，无需重复切换",
+                        step="already_target",
+                        extra=extra,
+                    )
+                    check_active_cancel(cancel_token)
+                    _record_result(account_id, result, extra)
+                    return result
+                tracker.step(
+                    "检查当前地区",
+                    "ok",
+                    f"{snapshot.country_name or snapshot.country_code or '无 profile'}",
+                )
+            else:
+                tracker.step(
+                    "检查当前地区",
+                    "ok",
+                    "检测到待继续的关闭付款资料会话，跳过刷新直接续跑",
+                )
+            check_active_cancel(cancel_token)
             tracker.step("关闭旧 Payments profile", "info")
             authuser, _ = _close_old_profile(
                 page,
@@ -4237,13 +5849,63 @@ def change_payments_country_sync(
                 authuser=authuser,
                 cancel_token=cancel_token,
                 tracker=tracker,
+                email=email,
             )
             tracker.step("旧 profile 已关闭", "ok")
         else:
-            tracker.step("无需关闭旧 profile", "skip", "当前没有可关闭的 profile")
+            if (
+                _is_on_payments_settings(page)
+                and not _has_signin_window_modal(page)
+                and not _has_visible_payments_modal_dialog(page)
+            ):
+                _close_orphaned_accounts_tabs(page)
+            tracker.step("读取当前 Payments Settings", "info")
+            snapshot, authuser = _settings_snapshot_for(
+                page, password, totp_secret, authuser, cancel_token, email=email
+            )
+            extra["previous_country"] = snapshot.country_code
+            if snapshot.country_code == target and snapshot.has_profile:
+                extra.update(
+                    country=snapshot.country_code,
+                    payments_profile_id=snapshot.profile_id,
+                    address_verified=_address_visible(snapshot, config),
+                    noop=True,
+                )
+                result = tracker.result(
+                    True,
+                    f"当前已经是 {snapshot.country_name or target} ({target})，无需重复切换",
+                    step="already_target",
+                    extra=extra,
+                )
+                check_active_cancel(cancel_token)
+                _record_result(account_id, result, extra)
+                return result
+
+            tracker.step(
+                "检查当前地区",
+                "ok",
+                f"{snapshot.country_name or snapshot.country_code or '无 profile'}",
+            )
+            if snapshot.has_profile:
+                check_active_cancel(cancel_token)
+                tracker.step("关闭旧 Payments profile", "info")
+                authuser, _ = _close_old_profile(
+                    page,
+                    password,
+                    totp_secret,
+                    authuser=authuser,
+                    cancel_token=cancel_token,
+                    tracker=tracker,
+                    email=email,
+                )
+                tracker.step("旧 profile 已关闭", "ok")
+            else:
+                tracker.step("无需关闭旧 profile", "skip", "当前没有可关闭的 profile")
 
         try:
             current_url = safe_url(page)
+        except CancelledError:
+            raise
         except Exception:
             current_url = ""
         authuser = extract_authuser(current_url) or authuser
@@ -4273,7 +5935,7 @@ def change_payments_country_sync(
 
         tracker.step("验证 Settings 最终地区", "info")
         final, authuser = _settings_snapshot_for(
-            page, password, totp_secret, authuser, cancel_token
+            page, password, totp_secret, authuser, cancel_token, email=email
         )
         extra.update(
             country=final.country_code,
@@ -4288,6 +5950,7 @@ def change_payments_country_sync(
                 step="verify_failed",
                 extra=extra,
             )
+            check_active_cancel(cancel_token)
             _record_result(account_id, result, extra)
             return result
 
@@ -4300,19 +5963,42 @@ def change_payments_country_sync(
             message = f"Payments 地区已切换为 {final.country_name or target} ({target})"
         tracker.step("最终地区验证通过", "ok", f"{final.country_name} ({target})")
         result = tracker.result(True, message, step="verified", extra=extra)
+        check_active_cancel(cancel_token)
         _record_result(account_id, result, extra)
         return result
+    except CancelledError:
+        raise
     except PaymentsPageStateError as exc:
         result = tracker.result(False, str(exc), step="page_state", extra=extra)
+        check_active_cancel(cancel_token)
+        _record_result(account_id, result, extra)
+        return result
+    except PaymentsManualVerificationError as exc:
+        current_url = exc.current_url or _first_auth_display_url(page)
+        extra.update(
+            needs_manual=True,
+            current_url=current_url,
+            resume_action="payments-country",
+        )
+        result = tracker.result(
+            False,
+            str(exc),
+            step="captcha",
+            extra=extra,
+            error_code=exc.error_code,
+        )
+        check_active_cancel(cancel_token)
         _record_result(account_id, result, extra)
         return result
     except PaymentsProtocolError as exc:
         result = tracker.result(False, str(exc), step="protocol", extra=extra)
+        check_active_cancel(cancel_token)
         _record_result(account_id, result, extra)
         return result
     except Exception as exc:
         logger.exception("[payments] 地区切换异常")
         result = tracker.result(False, f"Payments 地区切换异常: {exc}", step="error", extra=extra)
+        check_active_cancel(cancel_token)
         _record_result(account_id, result, extra)
         return result
 

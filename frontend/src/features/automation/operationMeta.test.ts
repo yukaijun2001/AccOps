@@ -17,7 +17,7 @@ describe('getVisibleAutomationOperations', () => {
     ])
   })
 
-  it('允许管理员看到同步、邀请、移除和换号', () => {
+  it('允许管理员看到同步、邀请、移除、换号和共享 Google One', () => {
     const operations = getVisibleAutomationOperations({
       family_group_id: 12,
       is_family_owner: true,
@@ -29,8 +29,16 @@ describe('getVisibleAutomationOperations', () => {
       'family-invite',
       'family-remove',
       'family-swap',
+      'family-share-one',
       'payments-country',
     ])
+
+    const shareOp = operations.find((operation) => operation.key === 'family-share-one')
+    expect(shareOp).toMatchObject({
+      key: 'family-share-one',
+      needBrowser: false,
+      role: 'owner',
+    })
   })
 
   it('手动建组但尚未在 Google 建组时（member_count 为 0）向主号展示建组按钮', () => {
@@ -46,6 +54,7 @@ describe('getVisibleAutomationOperations', () => {
       'family-invite',
       'family-remove',
       'family-swap',
+      'family-share-one',
       'payments-country',
     ])
   })

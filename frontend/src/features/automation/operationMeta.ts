@@ -13,6 +13,7 @@ export interface AutomationOperationDefinition {
     | 'family-accept'
     | 'family-remove'
     | 'family-swap'
+    | 'family-share-one'
     | 'payments-country'
   label: string
   color: string
@@ -82,6 +83,13 @@ export const FAMILY_AUTOMATION_OPERATIONS: AutomationOperationDefinition[] = [
     color: '#eb2f96',
     needBrowser: false,
     danger: true,
+    role: 'owner',
+  },
+  {
+    key: 'family-share-one',
+    label: '共享 Google One',
+    color: '#52c41a',
+    needBrowser: false,
     role: 'owner',
   },
   PAYMENTS_COUNTRY_OPERATION,

@@ -1,5 +1,6 @@
 /** 仪表盘纯函数工具（时间解析、任务动作映射、耗时与容量计算） */
 
+import type { ContainerMemorySnapshot } from '@/api/browser';
 import { getAccountRegionMeta } from '@/features/region/regionUtils';
 
 /** 部署后仪表盘默认开启自动刷新 */
@@ -89,6 +90,7 @@ export interface ActionMeta {
 
 const ACTION_META_MAP: Record<string, ActionMeta> = {
   login: { label: '自动登录', color: 'blue' },
+  'change-password': { label: '修改密码', color: 'purple' },
   'payments-country': { label: '切换美区', color: 'cyan' },
   'family-discover': { label: '同步家庭组', color: 'geekblue' },
   'family-create': { label: '创建家庭组', color: 'purple' },
@@ -98,6 +100,7 @@ const ACTION_META_MAP: Record<string, ActionMeta> = {
   'family-remove': { label: '移除成员', color: 'volcano' },
   'family-batch-remove': { label: '批量移除', color: 'volcano' },
   'family-swap': { label: '家庭组换号', color: 'gold' },
+  'family-share-one': { label: '开启 Google One 共享', color: 'green' },
   'family-leave': { label: '退出家庭组', color: 'orange' },
   oauth: { label: 'OAuth 凭证', color: 'magenta' },
   'phone-verify': { label: '手机验证', color: 'lime' },
@@ -122,11 +125,13 @@ export function getAutomationActionMeta(actionOrOpKey: string | null | undefined
 export interface JobStatusMeta {
   label: string;
   color: string;
-  badgeStatus: 'processing' | 'success' | 'error' | 'default';
+  badgeStatus: 'processing' | 'success' | 'error' | 'default' | 'warning';
 }
 
 export function getJobStatusMeta(status: string | null | undefined): JobStatusMeta {
   switch ((status ?? '').toLowerCase()) {
+    case 'queued':
+      return { label: '排队中', color: 'gold', badgeStatus: 'warning' };
     case 'running':
       return { label: '运行中', color: 'processing', badgeStatus: 'processing' };
     case 'completed':
@@ -138,6 +143,88 @@ export function getJobStatusMeta(status: string | null | undefined): JobStatusMe
     default:
       return { label: status || '未知', color: 'default', badgeStatus: 'default' };
   }
+}
+
+export interface MemoryPressureMeta {
+  label: string;
+  color: 'success' | 'gold' | 'orange' | 'error' | 'default';
+  tone: 'normal' | 'elevated' | 'high' | 'critical';
+}
+
+/** 映射容器内存压力等级到中文标签与语义色 */
+export function getMemoryPressureMeta(
+  pressureLevel: string | null | undefined,
+): MemoryPressureMeta {
+  switch ((pressureLevel ?? '').trim().toLowerCase()) {
+    case 'elevated':
+      return { label: '偏高', color: 'gold', tone: 'elevated' };
+    case 'high':
+      return { label: '高负载', color: 'orange', tone: 'high' };
+    case 'critical':
+      return { label: '告急', color: 'error', tone: 'critical' };
+    case 'normal':
+      return { label: '正常', color: 'success', tone: 'normal' };
+    default:
+      return { label: '正常', color: 'default', tone: 'normal' };
+  }
+}
+
+export interface BrowserStateMeta {
+  label: string;
+  color: 'processing' | 'warning' | 'default';
+}
+
+/** 映射浏览器实例运行态（忙碌 / 待人工验证 / 空闲） */
+export function getBrowserStateMeta(state: string | null | undefined): BrowserStateMeta {
+  switch ((state ?? '').trim().toLowerCase()) {
+    case 'busy':
+      return { label: '忙碌', color: 'processing' };
+    case 'waiting_manual':
+      return { label: '待人工验证', color: 'warning' };
+    case 'idle':
+      return { label: '空闲', color: 'default' };
+    default:
+      return { label: state || '运行中', color: 'default' };
+  }
+}
+
+/** 格式化 MB 数值 */
+export function formatMb(mb: number | null | undefined): string {
+  if (mb == null || !Number.isFinite(mb) || mb < 0) {
+    return '-';
+  }
+  return `${Math.round(mb)} MB`;
+}
+
+/** 格式化容器内存水位摘要（如：内存 1200 MB / 4096 MB (29%)） */
+export function formatMemoryUsageSummary(
+  memory: Partial<ContainerMemorySnapshot> | null | undefined,
+): string | null {
+  if (!memory?.available || !memory.limit_mb || memory.limit_mb <= 0) {
+    return null;
+  }
+  const used = Math.round(Math.max(0, memory.used_mb ?? 0));
+  const limit = Math.round(memory.limit_mb);
+  const pct = Math.min(100, Math.max(0, Math.round(memory.usage_percent ?? 0)));
+  return `内存 ${used} MB / ${limit} MB (${pct}%)`;
+}
+
+/** 格式化空闲时长（秒） */
+export function formatIdleDuration(idleSeconds: number | null | undefined): string {
+  if (idleSeconds == null || !Number.isFinite(idleSeconds) || idleSeconds < 0) {
+    return '-';
+  }
+  const secs = Math.floor(idleSeconds);
+  if (secs < 60) {
+    return `${secs}s`;
+  }
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) {
+    return `${mins}m`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
 }
 
 export interface SeatUsageMeta {

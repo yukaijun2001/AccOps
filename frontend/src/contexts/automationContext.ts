@@ -27,6 +27,7 @@ export interface AutomationControlValue {
   subscribe: (handlers: AutomationEventHandlers) => () => void
   setOpState: (accountId: number, patch: Partial<AccountOpState>) => void
   resetOpState: (accountId: number, runningOpKey: string) => void
+  clearOpState: (accountId: number) => void
 }
 
 /**

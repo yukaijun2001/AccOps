@@ -29,6 +29,7 @@ import {
 import { getSettings, updateSettings, getSmsProviders, type Settings } from '@/api';
 import { getCliproxyStatus } from '@/api/cliproxy';
 import type { SmsProviderConfig } from '@/api/sms';
+import BrowserPoolCard from '@/features/settings/BrowserPoolCard';
 import StorageStatsCard from '@/features/settings/StorageStatsCard';
 
 const { Text, Paragraph } = Typography;
@@ -209,6 +210,12 @@ function SettingsPage() {
           />
         )}
       </Card>
+
+      {/* 浏览器并发与内存保护 */}
+      <BrowserPoolCard
+        settings={settings}
+        onSettingsUpdated={(updated) => setSettings(updated)}
+      />
 
       {/* 默认接码提供商 */}
       <Card

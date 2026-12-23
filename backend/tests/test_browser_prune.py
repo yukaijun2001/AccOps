@@ -13,7 +13,6 @@ import pytest
 
 from services.browser import BrowserInstance, BrowserManager
 
-
 # 不存在的 PID, 用于模拟死亡进程探活返回 False
 _FAKE_DEAD_PID = 999_999_999
 
@@ -142,6 +141,30 @@ def test_process_alive_current_process() -> None:
 def test_process_alive_nonexistent_pid() -> None:
     # 极大 pid 在 macOS/Linux 一般不存在
     assert BrowserManager._process_alive(999_999_999) is False
+
+
+def test_process_alive_treats_zombie_as_dead(
+    manager: BrowserManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Linux 上僵尸进程 (<defunct>) 经 os.kill(pid, 0) 会误报存活，必须判为死亡并清理实例。"""
+    from services import system_resources as sysres
+
+    pid = os.getpid()
+    reaped: list[int] = []
+    monkeypatch.setattr(sysres, "is_proc_zombie", lambda p, **kw: p == pid)
+    monkeypatch.setattr(sysres, "reap_child_pid", lambda p: reaped.append(p) or True)
+
+    assert BrowserManager._process_alive(pid) is False
+    assert reaped == [pid]
+
+    manager._instances[88] = BrowserInstance(
+        profile_id=88,
+        page=_AlivePage(process_id=pid),
+        data_dir="",
+    )
+    assert manager.is_running(88) is False
+    assert 88 not in manager._instances
 
 
 def test_prune_does_not_call_quit_on_dead_page(manager: BrowserManager) -> None:

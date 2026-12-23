@@ -3,10 +3,12 @@ import asyncio
 import json
 import logging
 import queue
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from core.constants import (
+    ACTION_CHANGE_PASSWORD,
     ACTION_FAMILY_ACCEPT,
     ACTION_FAMILY_BATCH_INVITE,
     ACTION_FAMILY_BATCH_REMOVE,
@@ -15,6 +17,7 @@ from core.constants import (
     ACTION_FAMILY_INVITE,
     ACTION_FAMILY_LEAVE,
     ACTION_FAMILY_REMOVE,
+    ACTION_FAMILY_SHARE_ONE,
     ACTION_FAMILY_SWAP,
     ACTION_LOGIN,
     ACTION_OAUTH,
@@ -23,14 +26,18 @@ from core.constants import (
 )
 from models.database import get_db_session
 from models.orm import Account, BrowserProfile
+from services.account import update_account_fields
 from services.automation import (
     CancellationToken,
     CancelledError,
-    discover_family_by_cookies,
+    ErrorCode,
     run_accept_family_invite,
     run_auto_login,
+    run_change_password,
     run_change_payments_country,
     run_create_family_group,
+    run_discover_family,
+    run_enable_google_one_family_sharing,
     run_leave_family_group,
     run_oauth,
     run_phone_verify,
@@ -57,6 +64,7 @@ from services.automation.ws_helpers import (
 )
 from services.browser import browser_manager
 from services.group_sync import sync_group_after_action, sync_group_from_discover
+from services.password_generator import PASSWORD_DEFAULT_LENGTH, resolve_target_password
 from services.payment_profile import (
     get_payment_profile,
     is_profile_configured,
@@ -86,6 +94,13 @@ async def _run_batch_operation(
 
     for index, item in enumerate(items):
         if cancel_token.is_cancelled:
+            await sink.send_json({
+                "type": "result",
+                "success": False,
+                "message": "操作已取消",
+                "error_code": ErrorCode.CANCELLED.value,
+                "duration_ms": 0,
+            })
             return False
         on_step = create_step_handler(msg_queue, index * 100)
         on_step({
@@ -96,7 +111,15 @@ async def _run_batch_operation(
         })
 
         task = asyncio.ensure_future(task_factory(item, on_step))
-        if not await drain_task_queue(sink, msg_queue, task, cancel_token):
+        drained = await drain_task_queue(sink, msg_queue, task, cancel_token)
+        if not drained or cancel_token.is_cancelled:
+            await sink.send_json({
+                "type": "result",
+                "success": False,
+                "message": "操作已取消",
+                "error_code": ErrorCode.CANCELLED.value,
+                "duration_ms": 0,
+            })
             return False
 
         result, error_message = get_task_result(task)
@@ -151,6 +174,7 @@ def _prepare_job_context(account_id: int, action: str, data: dict) -> tuple[dict
 
     supported_actions = {
         ACTION_LOGIN,
+        ACTION_CHANGE_PASSWORD,
         ACTION_FAMILY_CREATE,
         ACTION_FAMILY_INVITE,
         ACTION_FAMILY_BATCH_INVITE,
@@ -159,6 +183,7 @@ def _prepare_job_context(account_id: int, action: str, data: dict) -> tuple[dict
         ACTION_FAMILY_BATCH_REMOVE,
         ACTION_FAMILY_LEAVE,
         ACTION_FAMILY_DISCOVER,
+        ACTION_FAMILY_SHARE_ONE,
         ACTION_OAUTH,
         ACTION_PHONE_VERIFY,
         ACTION_PAYMENTS_COUNTRY,
@@ -185,7 +210,7 @@ def _prepare_job_context(account_id: int, action: str, data: dict) -> tuple[dict
         if not profile and profiles:
             profile = profiles[-1]
 
-        if action in (ACTION_FAMILY_DISCOVER, ACTION_FAMILY_SWAP, "login"):
+        if action in (ACTION_FAMILY_DISCOVER, ACTION_FAMILY_SWAP, ACTION_FAMILY_SHARE_ONE, "login"):
             profile_id = profile.id if profile else None
         elif not profile or not browser_manager.is_running(profile.id):
             return None, f"浏览器未启动 (action={action})"
@@ -199,23 +224,109 @@ def _prepare_job_context(account_id: int, action: str, data: dict) -> tuple[dict
                 return None, "请先配置美国账单地址和银行卡"
             payment_config = profile_to_runtime_config(payment_profile)
 
+        current_password = decrypt_field(account.password)
+        target_password = ""
+        if action == ACTION_CHANGE_PASSWORD:
+            pw_mode = str(data.get("mode") or ("custom" if data.get("new_password") else "random_each"))
+            raw_len = data.get("length", PASSWORD_DEFAULT_LENGTH)
+            try:
+                pw_len = int(raw_len)
+            except (TypeError, ValueError):
+                return None, "密码位数必须为整数"
+            try:
+                target_password = resolve_target_password(
+                    pw_mode,
+                    length=pw_len,
+                    new_password=str(data.get("new_password") or ""),
+                    current_password=current_password,
+                )
+            except ValueError as exc:
+                return None, str(exc)
+
         from services.verification import extract_verification_link
 
         return {
             "account_id": account_id,
             "profile_id": profile_id,
             "email": account.email,
-            "password": decrypt_field(account.password),
+            "password": current_password,
+            "target_password": target_password,
             "totp_secret": decrypt_field(account.totp_secret) or "",
             "recovery_email": decrypt_field(account.recovery_email) or "",
+            "saved_cookies": getattr(account, "cookies_json", "") or "",
             "payment_config": payment_config,
             "verification_url": extract_verification_link(account.notes or "") or "",
             "data": dict(data),
         }, None
 
 
+def _slot_type_for_action(action: str) -> str:
+    """纯 HTTP 协议优先的动作走独立 http 槽位，不被重型浏览器并发队列阻塞。"""
+    if action in (ACTION_FAMILY_DISCOVER, ACTION_FAMILY_SHARE_ONE):
+        return "http"
+    return "browser"
+
+
 async def _execute_automation_job(job: AutomationJob, action: str, ctx: dict) -> None:
     """在独立后台任务中执行完整自动化流程与结果落库（不依赖前端 WS 存活）。"""
+    profile_id = ctx["profile_id"]
+    msg_queue: queue.Queue = queue.Queue()
+    cancel_token = job.cancel_token
+    on_step = create_step_handler(msg_queue)
+
+    # 非 swap 的浏览器动作标记实例为 busy，防止并发淘汰或空闲回收误杀；
+    # swap 内部会按阶段自行管理主号与子号浏览器生命周期。
+    track_browser_activity = bool(profile_id and action != ACTION_FAMILY_SWAP)
+    if track_browser_activity:
+        acquire_act = getattr(browser_manager, "acquire_activity", None)
+        if callable(acquire_act):
+            try:
+                acquire_act(profile_id, action=action)
+            except TypeError:
+                acquire_act(profile_id)
+
+    try:
+        await _execute_automation_job_body(
+            job=job,
+            action=action,
+            ctx=ctx,
+            msg_queue=msg_queue,
+            cancel_token=cancel_token,
+            on_step=on_step,
+        )
+    finally:
+        if track_browser_activity:
+            needs_manual_after = False
+            manual_reason_after = ""
+            job_result = job.result or {}
+            res_extra = job_result.get("extra") if isinstance(job_result, dict) else None
+            if (
+                isinstance(job_result, dict)
+                and job_result.get("success") is False
+                and isinstance(res_extra, dict)
+                and res_extra.get("needs_manual")
+            ):
+                needs_manual_after = True
+                manual_reason_after = str(job_result.get("message") or "")
+            release_act = getattr(browser_manager, "release_activity", None)
+            if callable(release_act):
+                release_act(
+                    profile_id,
+                    needs_manual=needs_manual_after,
+                    manual_reason=manual_reason_after,
+                )
+
+
+async def _execute_automation_job_body(
+    *,
+    job: AutomationJob,
+    action: str,
+    ctx: dict,
+    msg_queue: queue.Queue,
+    cancel_token: CancellationToken,
+    on_step,
+) -> None:
+    """执行托管自动化任务主体逻辑。"""
     account_id = ctx["account_id"]
     profile_id = ctx["profile_id"]
     email = ctx["email"]
@@ -225,10 +336,6 @@ async def _execute_automation_job(job: AutomationJob, action: str, ctx: dict) ->
     payment_config = ctx["payment_config"]
     verification_url = ctx["verification_url"]
     data = ctx["data"]
-
-    msg_queue: queue.Queue = queue.Queue()
-    cancel_token = job.cancel_token
-    on_step = create_step_handler(msg_queue)
 
     task = None
     if action == ACTION_LOGIN:
@@ -348,22 +455,54 @@ async def _execute_automation_job(job: AutomationJob, action: str, ctx: dict) ->
             saved_cookies = acc_d.cookies_json if acc_d else ""
 
         loop = asyncio.get_running_loop()
-        dr = await loop.run_in_executor(
-            None,
-            discover_family_by_cookies,
-            account_id,
-            saved_cookies or "",
-            profile_id,
-            email,
-            password,
-            totp_secret,
-            recovery_email,
+        discover_task = asyncio.ensure_future(
+            run_discover_family(
+                account_id,
+                saved_cookies or "",
+                profile_id,
+                email,
+                password,
+                totp_secret,
+                recovery_email,
+                cancel_token=cancel_token,
+            )
         )
+        drained = await drain_task_queue(job, msg_queue, discover_task, cancel_token)
+        if not drained or cancel_token.is_cancelled:
+            await job.send_json({
+                "type": "result",
+                "success": False,
+                "message": "操作已取消",
+                "error_code": ErrorCode.CANCELLED.value,
+                "duration_ms": 0,
+            })
+            return
+
+        dr, error_message = get_task_result(discover_task)
+        if dr is None:
+            exc = discover_task.exception() if (discover_task.done() and not discover_task.cancelled()) else None
+            if isinstance(exc, CancelledError) or cancel_token.is_cancelled:
+                await job.send_json({
+                    "type": "result",
+                    "success": False,
+                    "message": "操作已取消",
+                    "error_code": ErrorCode.CANCELLED.value,
+                    "duration_ms": 0,
+                })
+            else:
+                await job.send_json({
+                    "type": "result",
+                    "success": False,
+                    "message": f"操作异常: {error_message or '未知错误'}",
+                    "duration_ms": 0,
+                })
+            return
 
         if dr and dr.success:
             sync_group_from_discover(account_id, dr)
             save_subscription_status(account_id, dr.subscription_status, dr.subscription_expiry)
-            await loop.run_in_executor(None, probe_region_after_cookies_saved, account_id)
+            if not cancel_token.is_cancelled:
+                await loop.run_in_executor(None, probe_region_after_cookies_saved, account_id)
         await job.send_json({
             "type": "result",
             "success": dr.success if dr else False,
@@ -389,6 +528,35 @@ async def _execute_automation_job(job: AutomationJob, action: str, ctx: dict) ->
                 password,
                 totp_secret,
                 target_country=(payment_config or {}).get("country", "US"),
+                email=email,
+                on_step=on_step,
+                cancel_token=cancel_token,
+            )
+        )
+    elif action == ACTION_CHANGE_PASSWORD:
+        target_password = ctx.get("target_password") or ""
+        task = asyncio.ensure_future(
+            run_change_password(
+                profile_id,
+                email,
+                password,
+                target_password,
+                totp_secret,
+                recovery_email,
+                on_step=on_step,
+                cancel_token=cancel_token,
+            )
+        )
+    elif action == ACTION_FAMILY_SHARE_ONE:
+        task = asyncio.ensure_future(
+            run_enable_google_one_family_sharing(
+                account_id=account_id,
+                saved_cookies_json=ctx.get("saved_cookies", ""),
+                profile_id=profile_id,
+                email=email,
+                password=password,
+                totp_secret=totp_secret,
+                recovery_email=recovery_email,
                 on_step=on_step,
                 cancel_token=cancel_token,
             )
@@ -414,16 +582,26 @@ async def _execute_automation_job(job: AutomationJob, action: str, ctx: dict) ->
     if task is None:
         return
 
-    await drain_task_queue(job, msg_queue, task, cancel_token)
+    drained = await drain_task_queue(job, msg_queue, task, cancel_token)
+    if not drained or cancel_token.is_cancelled:
+        await job.send_json({
+            "type": "result",
+            "success": False,
+            "message": "操作已取消",
+            "error_code": ErrorCode.CANCELLED.value,
+            "duration_ms": 0,
+        })
+        return
 
     result, error_message = get_task_result(task)
     if not result:
-        exc = task.exception()
+        exc = task.exception() if (task.done() and not task.cancelled()) else None
         if isinstance(exc, CancelledError) or cancel_token.is_cancelled:
             await job.send_json({
                 "type": "result",
                 "success": False,
                 "message": "操作已取消",
+                "error_code": ErrorCode.CANCELLED.value,
                 "duration_ms": 0,
             })
         else:
@@ -446,7 +624,18 @@ async def _execute_automation_job(job: AutomationJob, action: str, ctx: dict) ->
                 recovery_email,
             )
         else:
-            save_browser_cookies(account_id, profile_id)
+            if action == ACTION_CHANGE_PASSWORD:
+                new_pw = ctx.get("target_password") or ""
+                if new_pw:
+                    update_account_fields(
+                        account_id,
+                        password=new_pw,
+                        password_changed_at=datetime.now(UTC),
+                    )
+            if profile_id is not None and (
+                action != ACTION_FAMILY_SHARE_ONE or browser_manager.is_running(profile_id)
+            ):
+                save_browser_cookies(account_id, profile_id)
         if action == ACTION_OAUTH and hasattr(result, "extra") and result.extra and result.extra.get("credential"):
             save_oauth_credential(account_id, result.extra["credential"])
     if action in (
@@ -506,7 +695,7 @@ async def _stream_job_to_ws(
     try:
         if send_snapshot:
             await ws.send_json({"type": "snapshot", **snapshot})
-            if snapshot.get("status") != "running":
+            if snapshot.get("status") not in ("queued", "running"):
                 return True
         else:
             for step in snapshot.get("steps") or []:
@@ -514,7 +703,7 @@ async def _stream_job_to_ws(
             if snapshot.get("result") is not None:
                 await ws.send_json(snapshot["result"])
                 return True
-            if snapshot.get("status") != "running":
+            if snapshot.get("status") not in ("queued", "running"):
                 return True
 
         while True:
@@ -652,6 +841,7 @@ async def automation_websocket(ws: WebSocket):
                     account_id=account_id,
                     action=action,
                     op_key=op_key,
+                    slot_type=_slot_type_for_action(action),
                     runner=lambda active_job, _action=action, _ctx=ctx: _execute_automation_job(
                         active_job, _action, _ctx
                     ),

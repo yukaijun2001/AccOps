@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 class ConfigKey:
     key: str
     default: str
-    type: type  # bool / str
+    type: type  # bool / str / int
 
 
 # 单一配置清单（与 routers/settings.py 的 DEFAULTS / Pydantic 模型对齐）
@@ -37,6 +37,10 @@ KEYS: dict[str, ConfigKey] = {
     "cliproxy_api_key": ConfigKey("cliproxy_api_key", "", str),
     "onboarding_dismissed": ConfigKey("onboarding_dismissed", "false", bool),
     "onboarding_env_verified_at": ConfigKey("onboarding_env_verified_at", "", str),
+    "max_concurrent_browsers": ConfigKey("max_concurrent_browsers", "3", int),
+    "browser_idle_timeout_minutes": ConfigKey("browser_idle_timeout_minutes", "10", int),
+    "browser_manual_wait_minutes": ConfigKey("browser_manual_wait_minutes", "20", int),
+    "browser_max_rss_mb": ConfigKey("browser_max_rss_mb", "1200", int),
 }
 
 _CACHE_TTL_SECONDS = 30.0
@@ -91,6 +95,28 @@ def get_str(key: str) -> str:
 def get_bool(key: str) -> bool:
     """获取布尔配置值（"true" → True，其他 → False）。"""
     return _get_cached(key) == "true"
+
+
+def get_int(
+    key: str,
+    *,
+    default: int | None = None,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """获取整数配置值（非法字符串安全回退到默认值，并按边界钳位）。"""
+    spec = KEYS.get(key)
+    fallback = default if default is not None else (int(spec.default) if spec else 0)
+    raw = _get_cached(key).strip()
+    try:
+        val = int(raw) if raw else fallback
+    except ValueError:
+        val = fallback
+    if min_value is not None:
+        val = max(min_value, val)
+    if max_value is not None:
+        val = min(max_value, val)
+    return val
 
 
 def set_value(key: str, value: str) -> None:

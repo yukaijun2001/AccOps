@@ -74,6 +74,7 @@ class Account(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     email = Column(String, nullable=False)
     password = Column(Text, default="")
+    password_changed_at = Column(TIMESTAMP(timezone=True), nullable=True)  # 最近一次改密成功时间
     recovery_email = Column(Text, default="")
     totp_secret = Column(Text, default="")
     family_group_id = Column(Integer, ForeignKey("family_groups.id", ondelete="SET NULL"), nullable=True)

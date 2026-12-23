@@ -2,15 +2,18 @@ import type { Account } from '@/types';
 
 const SEPARATOR = '----';
 
-export function formatAccountLine(account: Account): string {
+export type ExportableAccount = Pick<Account, 'email' | 'password' | 'totp_secret'>;
+export type ExportAccountScope = 'all' | 'selected' | 'filtered' | 'single';
+
+export function formatAccountLine(account: ExportableAccount): string {
   return [
-    account.email ?? '',
+    (account.email ?? '').trim(),
     account.password ?? '',
     account.totp_secret ?? '',
   ].join(SEPARATOR);
 }
 
-export function buildAccountsText(accounts: ReadonlyArray<Account>): string {
+export function buildAccountsText(accounts: ReadonlyArray<ExportableAccount>): string {
   return accounts.map(formatAccountLine).join('\n');
 }
 
@@ -34,18 +37,31 @@ function sanitizeFilenamePart(value: string): string {
   return value.replace(/[\\/:*?"<>|]/g, '_').slice(0, MAX_EMAIL_IN_FILENAME);
 }
 
-export function downloadAccountsTxt(accounts: ReadonlyArray<Account>): void {
+export function buildExportFilename(
+  accounts: ReadonlyArray<ExportableAccount>,
+  scope: ExportAccountScope = 'selected',
+  timestamp: string = buildTimestamp(),
+): string {
+  if (scope === 'all') {
+    return `accounts-all-${accounts.length}-${timestamp}.txt`;
+  }
+  if (accounts.length === 1 && (scope === 'single' || scope === 'selected')) {
+    return `account-${sanitizeFilenamePart(accounts[0].email)}-${timestamp}.txt`;
+  }
+  return `accounts-${accounts.length}-${timestamp}.txt`;
+}
+
+export function downloadAccountsTxt(
+  accounts: ReadonlyArray<ExportableAccount>,
+  options?: { scope?: ExportAccountScope },
+): void {
   if (accounts.length === 0) {
     return;
   }
   const text = buildAccountsText(accounts);
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
   const url = URL.createObjectURL(blob);
-  const ts = buildTimestamp();
-  const filename =
-    accounts.length === 1
-      ? `account-${sanitizeFilenamePart(accounts[0].email)}-${ts}.txt`
-      : `accounts-${accounts.length}-${ts}.txt`;
+  const filename = buildExportFilename(accounts, options?.scope);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;

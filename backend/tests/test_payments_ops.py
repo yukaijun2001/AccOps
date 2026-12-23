@@ -1,11 +1,16 @@
+import json
+from urllib.parse import parse_qsl, urlencode
+
 import pytest
 
 from services.automation.core import payments_ops
 from services.payments_api import (
     CapturedRequest,
+    PaymentsFrameState,
     PaymentsProtocolError,
     PaymentsSettingsSnapshot,
     SaveInstrumentResult,
+    build_instrument_payload,
 )
 
 CONFIG = {
@@ -21,6 +26,23 @@ CONFIG = {
     "expiry_month": 11,
     "expiry_year": 2029,
 }
+
+
+def _dynamic_instrument_body(config: dict | None = None) -> str:
+    """模拟 Payments iframe 生成的动态令牌 + 完整绑卡请求体。"""
+    state = PaymentsFrameState(
+        response_context=[182, "dynamic-context"],
+        xsrf="dynamic-xsrf",
+        data_tokens={"creditCardForm-1": "dynamic-secure-field"},
+        session_data="dynamic-session",
+    )
+    fields = build_instrument_payload(
+        state,
+        CONFIG if config is None else config,
+        widget_token="!dynamic-botguard-token",
+        telemetry="dynamic-telemetry",
+    )
+    return urlencode(fields)
 
 
 class _FakeSettingsFrame:
@@ -655,7 +677,7 @@ def test_save_credit_card_repairs_invalid_inputs_and_replays_capture(monkeypatch
         if state["attempt"] >= 2:
             return CapturedRequest(
                 url="https://payments.google.com/payments/u/0/embedded/instrument_manager_save_page",
-                body="xsrf=1",
+                body=_dynamic_instrument_body(),
             )
         return None
 
@@ -685,12 +707,23 @@ def test_save_credit_card_repairs_invalid_inputs_and_replays_capture(monkeypatch
 
 def test_save_credit_card_raises_when_save_never_triggers_request(monkeypatch):
     frame = object()
+    click_calls = {"count": 0}
+    capture_block_calls: list[bool] = []
+
+    def fake_click_save(*args, **kwargs):
+        click_calls["count"] += 1
+        return ("clicked", "Save")
+
     monkeypatch.setattr(payments_ops, "_open_instrument_manager", lambda *a, **kw: (frame, "0"))
     monkeypatch.setattr(payments_ops, "_fill_instrument_form", lambda *a, **kw: (frame, {}))
     monkeypatch.setattr(payments_ops, "_find_frame", lambda *a, **kw: frame)
     monkeypatch.setattr(payments_ops, "_activate_xhr_capture", lambda *a, **kw: True)
-    monkeypatch.setattr(payments_ops, "_set_capture_block", lambda *a, **kw: None)
-    monkeypatch.setattr(payments_ops, "_click_save_button", lambda *a, **kw: ("clicked", "Save"))
+    monkeypatch.setattr(
+        payments_ops,
+        "_set_capture_block",
+        lambda frame, block: capture_block_calls.append(block),
+    )
+    monkeypatch.setattr(payments_ops, "_click_save_button", fake_click_save)
     monkeypatch.setattr(payments_ops, "_read_capture", lambda *a, **kw: None)
     monkeypatch.setattr(payments_ops, "_collect_form_errors", lambda *a, **kw: [])
     monkeypatch.setattr(payments_ops, "_visible_text", lambda *a, **kw: "Add credit or debit card")
@@ -710,6 +743,9 @@ def test_save_credit_card_raises_when_save_never_triggers_request(monkeypatch):
         payments_ops._save_credit_card(
             object(), CONFIG, authuser="0", password="pwd", totp_secret=""
         )
+
+    assert click_calls["count"] == 1
+    assert capture_block_calls[-1] is False
 
 
 def test_settings_snapshot_fast_fails_when_account_is_signed_out(monkeypatch):
@@ -1854,8 +1890,84 @@ def test_close_old_profile_survives_frame_lost_after_submit_using_cached_referer
     assert replayed[0][2] == "https://payments.google.com/payments/u/0/wipeout?hl=en"
 
 
+def test_close_old_profile_rebuilds_submit_body_when_iframe_state_is_available(monkeypatch):
+    replayed: list[CapturedRequest] = []
+
+    class _Frame:
+        url = "https://payments.google.com/payments/u/0/wipeout?hl=en"
+        html = (
+            '<div data-response-context="[124,&quot;fresh-context&quot;]" '
+            'data-session-data="fresh-session">'
+            '<div id="confirmationForm-1" data-data-token="fresh-form-token"></div>'
+            '<input name="xsrf" value="fresh-xsrf">'
+            "</div>"
+        )
+
+    class _FakeResp:
+        url = "https://payments.google.com/payments/u/0/wipeout/submit"
+        status_code = 200
+
+    class _FakeAPI:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def replay(self, captured, *, referer: str):
+            replayed.append(captured)
+            return _FakeResp()
+
+    monkeypatch.setattr(payments_ops, "_navigate_payments_wrapper", lambda *a, **kw: "0")
+    monkeypatch.setattr(payments_ops, "_wait_and_click_close_profile_link", lambda *a, **kw: "clicked")
+    monkeypatch.setattr(payments_ops, "_authenticate_until", lambda *a, **kw: _Frame())
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_wipeout_state",
+        lambda *a, **kw: {
+            "status": "ready",
+            "has_google_ads": False,
+            "services": [],
+            "non_ads_services": [],
+            "text": "",
+            "links": [],
+        },
+    )
+    monkeypatch.setattr(payments_ops, "_choose_wipeout_reason", lambda frame: None)
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_capture",
+        lambda *a, **kw: CapturedRequest(
+            url="https://payments.google.com/payments/u/0/wipeout/submit?signed=1",
+            body="xsrf=browser-xsrf&msg=[]&compat-field=keep-me",
+            headers={"x-browser-token": "dynamic"},
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_payments_api", lambda page: _FakeAPI())
+    monkeypatch.setattr(payments_ops, "safe_url", lambda surface: surface.url)
+
+    authuser, status_code = payments_ops._close_old_profile(
+        object(),
+        "pwd",
+        "",
+        authuser="0",
+    )
+
+    assert authuser == "0"
+    assert status_code == 200
+    assert len(replayed) == 1
+    assert replayed[0].url.endswith("?signed=1")
+    assert replayed[0].headers == {"x-browser-token": "dynamic"}
+    fields = dict(parse_qsl(replayed[0].body, keep_blank_values=True))
+    assert fields["xsrf"] == "fresh-xsrf"
+    assert fields["compat-field"] == "keep-me"
+    msg = json.loads(fields["msg"])
+    assert msg[0][1] == "fresh-context"
+    assert msg[1][1][0][1] == "fresh-form-token"
+
+
 def test_save_credit_card_survives_frame_lost_after_capture_using_cached_referer(monkeypatch):
-    replayed: list[tuple[str, str]] = []
+    replayed: list[tuple[str, str, str]] = []
 
     class _DetachingInstrumentFrame:
         def __init__(self):
@@ -1880,14 +1992,20 @@ def test_save_credit_card_survives_frame_lost_after_capture_using_cached_referer
             return False
 
         def replay(self, captured, *, referer: str):
-            replayed.append((captured.url, referer))
+            replayed.append((captured.url, referer, captured.body))
             return _FakeResp()
 
     def fake_read_capture(target_frame):
         target_frame.detached = True
+        browser_config = {
+            **CONFIG,
+            "cardholder_name": "Browser Stale Name",
+            "address_line1": "Old Browser Address",
+            "card_number": "4000000000000002",
+        }
         return CapturedRequest(
             url="https://payments.google.com/payments/u/0/embedded/instrument_manager/save",
-            body="card=1",
+            body=_dynamic_instrument_body(browser_config),
         )
 
     monkeypatch.setattr(payments_ops, "_open_instrument_manager", lambda *a, **kw: (frame, "0"))
@@ -1920,9 +2038,1241 @@ def test_save_credit_card_survives_frame_lost_after_capture_using_cached_referer
     assert result.accepted is True
     assert authuser == "0"
     assert replayed_flag is True
-    assert replayed == [
-        (
-            "https://payments.google.com/payments/u/0/embedded/instrument_manager/save",
-            "https://payments.google.com/payments/u/0/embedded/instrument_manager?hl=en",
+    assert len(replayed) == 1
+    replay_url, replay_referer, replay_body = replayed[0]
+    assert replay_url.endswith("/embedded/instrument_manager/save")
+    assert replay_referer.endswith("/embedded/instrument_manager?hl=en")
+    fields = dict(parse_qsl(replay_body, keep_blank_values=True))
+    msg = json.loads(fields["msg"])
+    card = msg[3][1][0]
+    assert fields["xsrf"] == "dynamic-xsrf"
+    assert fields["3.1.0.0"] == CONFIG["card_number"]
+    assert msg[0][3][1][3][0] == "!dynamic-botguard-token"
+    assert card[8] == CONFIG["cardholder_name"]
+    assert card[9][0][13] == [CONFIG["address_line1"]]
+
+
+def test_save_credit_card_unblocks_capture_and_logs_redacted_structure_on_rebuild_error(
+    monkeypatch, caplog
+):
+    frame = object()
+    capture_block_calls: list[bool] = []
+    bad_body = urlencode(
+        {
+            "xsrf": "secret-xsrf-999",
+            "3.1.0.0": "4000000000000002",
+            "3.1.0.1": "999",
+            "msg": json.dumps(
+                [
+                    [None, "s", None, [None, [None, None, None, ["!secret-bg"]]]],
+                    None,
+                    None,
+                    [
+                        None,
+                        [
+                            [
+                                "__secure_field__4fa1d0a7",
+                                "__secure_field__4fa1d0a7",
+                                1,
+                                2028,
+                                None,
+                                "0002",
+                                None,
+                                "__s7e_data__61bb463a",
+                                "Secret Name",
+                                None,
+                                "tok",
+                                "0.buyertos/US/6/22/en",
+                                "creditCardForm-1",
+                            ]
+                        ],
+                    ],
+                ]
+            ),
+        }
+    )
+
+    monkeypatch.setattr(payments_ops, "_open_instrument_manager", lambda *a, **kw: (frame, "0"))
+    monkeypatch.setattr(payments_ops, "_fill_instrument_form", lambda page, f, cfg: (f, {}))
+    monkeypatch.setattr(payments_ops, "_find_frame", lambda *a, **kw: frame)
+    monkeypatch.setattr(payments_ops, "_activate_xhr_capture", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_set_capture_block",
+        lambda target_frame, block: capture_block_calls.append(block),
+    )
+    monkeypatch.setattr(payments_ops, "_click_save_button", lambda f: ("clicked", "Save"))
+    monkeypatch.setattr(
+        payments_ops,
+        "_read_capture",
+        lambda f: CapturedRequest(
+            url="https://payments.google.com/efe/payments/u/0/instrument_manager_save_page",
+            body=bad_body,
+        ),
+    )
+    monkeypatch.setattr(
+        payments_ops, "safe_url", lambda *a: "https://payments.google.com/embedded/instrument_manager"
+    )
+
+    with caplog.at_level("WARNING"), pytest.raises(
+        PaymentsProtocolError, match="捕获的绑卡请求缺少账单地址结构"
+    ):
+        payments_ops._save_credit_card(
+            object(), CONFIG, authuser="0", password="pwd", totp_secret=""
         )
-    ]
+
+    assert capture_block_calls == [False]
+    warning_text = "\n".join(caplog.messages)
+    assert "无法重建绑卡协议请求" in warning_text
+    assert "keys=['3.1.0.0', '3.1.0.1', 'msg', 'xsrf']" in warning_text
+    for secret in ("secret-xsrf-999", "4000000000000002", "!secret-bg", "Secret Name"):
+        assert secret not in warning_text
+
+
+def test_enter_auth_if_present_switches_dp_to_2fa_and_skips_auth_continue_on_pk(monkeypatch):
+    """Payments 重验证遇 challenge/dp 时走 switch_challenge_to_totp，且 _click_auth_continue 不误点 Passkey。"""
+    class _ChallengeSurface:
+        def __init__(self, url: str):
+            self.url = url
+
+        def ele(self, selector: str, timeout: float = 0):
+            return None
+
+    dp_surface = _ChallengeSurface("https://accounts.google.com/v3/signin/challenge/dp?TL=pay1")
+    sel_surface = _ChallengeSurface("https://accounts.google.com/v3/signin/challenge/selection?TL=pay1")
+    pk_surface = _ChallengeSurface("https://accounts.google.com/v3/signin/challenge/pk?TL=pay1")
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: s.url)
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [page])
+
+    called: list[str] = []
+
+    def fake_switch(surface, secret):
+        called.append(surface.url)
+        if "challenge/dp" in surface.url:
+            return "clicked_try_another_way"
+        if "challenge/selection" in surface.url:
+            return "totp_submitted"
+        return ""
+
+    monkeypatch.setattr(payments_ops, "switch_challenge_to_totp", fake_switch)
+    assert payments_ops._enter_auth_if_present(dp_surface, "pwd", "JBSWY3DPEHPK3PXP") == "clicked_try_another_way"
+    assert payments_ops._enter_auth_if_present(sel_surface, "pwd", "JBSWY3DPEHPK3PXP") == "totp"
+    assert len(called) == 2
+
+    # _click_auth_continue 不得在 challenge/pk 上点击 Continue
+    clicked_texts: list[str] = []
+    monkeypatch.setattr(payments_ops, "_click_reauth_prompt_cta", lambda s: False)
+    monkeypatch.setattr(payments_ops, "_visible_text", lambda s: "Verify it's you Continue")
+    monkeypatch.setattr(payments_ops, "_has_visible_auth_input", lambda s: False)
+    monkeypatch.setattr(payments_ops, "_click_text", lambda s, label, **kw: clicked_texts.append(label) or True)
+    assert payments_ops._click_auth_continue(pk_surface) is False
+    assert clicked_texts == []
+
+
+def test_signin_window_waiting_modal_never_triggers_reauth_cta_or_cancel(monkeypatch):
+    """Settings 出现『Please verify it's you in the new sign-in window / Cancel verification』等待框时，不得误点任何按钮。"""
+    clicked: list[str] = []
+
+    class _WaitingSettingsTab:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+
+        def run_js(self, script: str):
+            if "document.readyState" in script:
+                return "complete"
+            if "document.body.innerText" in script:
+                return (
+                    "Verify it’s you\n"
+                    "Please verify it’s you in the new sign-in window. "
+                    "If you don’t want to verify now, you can cancel verification.\n"
+                    "Cancel verification"
+                )
+            if "data-accops-auth-cta" in script or "data-accops-click-target" in script:
+                clicked.append("clicked")
+                return True
+            return False
+
+    surface = _WaitingSettingsTab()
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [surface])
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: s.url)
+
+    assert payments_ops._is_signin_window_waiting_modal(surface) is True
+    assert payments_ops._is_payments_reauth_prompt(surface) is False
+    assert payments_ops._click_auth_continue(object()) is False
+    assert clicked == []
+
+
+def test_click_auth_continue_skips_animating_pwd_totp_and_loading_popup(monkeypatch):
+    """challenge/pwd 与 challenge/totp 在输入框滑入前（不可见时），绝不能触发兜底点击 Next/Forgot password。"""
+    clicked: list[str] = []
+
+    class _AnimatingPopup:
+        def __init__(self, url: str, ready_state: str = "complete"):
+            self.url = url
+            self.ready_state = ready_state
+
+        def run_js(self, script: str):
+            if "document.readyState" in script:
+                return self.ready_state
+            if "document.body.innerText" in script:
+                return "Verify it's you\nNext"
+            if "data-accops-sel-target" in script or "data-accops-click-target" in script:
+                clicked.append(self.url)
+                return True
+            return False
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: s.url)
+
+    for url, state in (
+        ("https://accounts.google.com/v3/signin/challenge/pwd?TL=1", "complete"),
+        ("https://accounts.google.com/v3/signin/challenge/totp?TL=1", "complete"),
+        ("https://accounts.google.com/v3/signin/reauthprompt?TL=1", "loading"),
+    ):
+        popup = _AnimatingPopup(url, state)
+        monkeypatch.setattr(payments_ops, "_surfaces", lambda page, p=popup: [p])
+        assert payments_ops._click_auth_continue(object()) is False
+
+    assert clicked == []
+
+
+def test_enter_auth_ignores_hidden_password_on_accounts_totp_and_prioritizes_popup(monkeypatch):
+    """accounts.google.com 弹窗里的隐藏 hiddenPassword 不得抢占密码分支或饿死 TOTP，且弹窗优先于主 Settings 页。"""
+    actions: list[str] = []
+    brought_to_front: list[str] = []
+
+    class _MainSettingsPage:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+
+        def ele(self, selector: str, timeout: float = 0):
+            return None
+
+    class _TotpPopupWithHiddenPassword:
+        url = "https://accounts.google.com/v3/signin/challenge/totp?TL=1"
+
+        def run_cdp(self, cmd: str):
+            brought_to_front.append(cmd)
+
+        def ele(self, selector: str, timeout: float = 0):
+            # 模拟 Google 登录页中同时存在的隐藏 hiddenPassword 和真实 totpPin
+            if 'input[type="password"]' in selector or "#totpPin" in selector:
+                return self
+            return None
+
+        def run_js(self, script: str):
+            if "document.readyState" in script:
+                return "complete"
+            if "has_visible" in script:
+                if "#totpPin" in script:
+                    return {"has_visible": True}
+                return {"has_visible": False}
+            return False
+
+    main = _MainSettingsPage()
+    popup = _TotpPopupWithHiddenPassword()
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [main, popup])
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: s.url)
+    monkeypatch.setattr(
+        payments_ops,
+        "enter_password",
+        lambda *a, **kw: actions.append("password") or True,
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "enter_totp",
+        lambda surface, secret, timeout=0: actions.append(f"totp:{surface.url}") or True,
+    )
+
+    assert payments_ops._enter_auth_if_present(main, "pwd", "SECRET123") == "totp"
+    assert actions == [f"totp:{popup.url}"]
+    assert brought_to_front == ["Page.bringToFront"]
+
+
+def test_enter_auth_handles_hidden_password_on_challenge_pwd_mid_animation(monkeypatch):
+    """challenge/pwd 动画过渡期仅有隐藏 hiddenPassword 时跳过，等可见后再输入。"""
+    called: list[str] = []
+    visible_flag = {"ready": False}
+
+    class _PwdPopup:
+        url = "https://accounts.google.com/v3/signin/challenge/pwd?TL=1"
+
+        def ele(self, selector: str, timeout: float = 0):
+            if 'input[type="password"]' in selector:
+                return self
+            return None
+
+        def run_js(self, script: str):
+            if "document.readyState" in script:
+                return "complete"
+            if "has_visible" in script:
+                return {"has_visible": visible_flag["ready"]}
+            return False
+
+    popup = _PwdPopup()
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [popup])
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: s.url)
+    monkeypatch.setattr(
+        payments_ops,
+        "enter_password",
+        lambda *a, **kw: called.append("password") or True,
+    )
+
+    assert payments_ops._enter_auth_if_present(object(), "pwd", "") == ""
+    assert called == []
+
+    visible_flag["ready"] = True
+    assert payments_ops._enter_auth_if_present(object(), "pwd", "") == "password"
+    assert called == ["password"]
+
+
+def test_enter_auth_handles_accountchooser_in_reauth_popup(monkeypatch):
+    """重验证弹窗落到 accountchooser 时自动点击目标账号项。"""
+    js_calls: list[str] = []
+
+    class _ChooserPopup:
+        url = "https://accounts.google.com/v3/signin/accountchooser?flowName=GlifWebSignIn"
+
+        def run_js(self, script: str):
+            if "document.readyState" in script:
+                return "complete"
+            if "[data-identifier]" in script:
+                js_calls.append(script)
+                return True
+            return False
+
+    popup = _ChooserPopup()
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [popup])
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: s.url)
+
+    result = payments_ops._enter_auth_if_present_with_context(
+        object(), "pwd", "", email="target@gmail.com"
+    )
+    assert result == "accountchooser"
+    assert js_calls and "target@gmail.com" in js_calls[0]
+
+
+def test_authenticate_until_fast_fails_on_popup_recaptcha(monkeypatch):
+    """重验证弹窗触发 reCAPTCHA 时立即报错并置顶弹窗，不空等 65 秒。"""
+    cdp_cmds: list[str] = []
+
+    class _CaptchaPopup:
+        url = "https://accounts.google.com/v3/signin/challenge/recaptcha?TL=1"
+
+        def run_cdp(self, cmd: str):
+            cdp_cmds.append(cmd)
+
+        def run_js(self, script: str):
+            if "document.body.innerText" in script:
+                return "Confirm you're not a robot"
+            return ""
+
+    popup = _CaptchaPopup()
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [popup])
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: s.url)
+    monkeypatch.setattr(payments_ops, "_find_frame", lambda *a, **kw: None)
+
+    with pytest.raises(PaymentsProtocolError, match="reCAPTCHA"):
+        payments_ops._authenticate_until(
+            object(), "pwd", "", timeout=65, frame_pattern="/wipeout?"
+        )
+    assert cdp_cmds == ["Page.bringToFront"]
+
+
+def test_click_text_falls_back_to_js_when_real_click_returns_false():
+    """DrissionPage ele.click() 返回 False 时必须继续走 JS 点击兜底，而不是误报成功。"""
+    events: list[str] = []
+
+    class _FailingBtn:
+        def click(self):
+            events.append("real_click_false")
+            return False
+
+    class _Surface:
+        def run_js(self, script: str):
+            if "data-accops-click-target" in script and "markOnly" in script:
+                events.append("mark")
+                return True
+            if "document.querySelector('[data-accops-click-target=\"1\"]')" in script:
+                events.append("js_fallback")
+                return True
+            return False
+
+        def ele(self, selector: str, timeout: float = 0):
+            return _FailingBtn()
+
+    assert payments_ops._click_text(_Surface(), "Close payments profile") is True
+    assert events == ["mark", "real_click_false", "js_fallback"]
+
+
+def test_close_old_profile_retries_once_when_waiting_modal_has_no_popup(monkeypatch):
+    """首次点击后若无活动弹窗且未出 wipeout，自动刷新重试一次；第二次成功则正常返回。"""
+    auth_calls = {"count": 0}
+    nav_calls = {"count": 0}
+
+    class _WipeoutFrame:
+        url = "https://payments.google.com/payments/u/0/wipeout?hl=en"
+        html = ""
+
+    class _FakeResp:
+        url = "https://payments.google.com/payments/u/0/wipeout?submit=1"
+        status_code = 200
+
+    class _FakeAPI:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def replay(self, captured, *, referer: str):
+            return _FakeResp()
+
+    def fake_auth(*a, **kw):
+        auth_calls["count"] += 1
+        return None if auth_calls["count"] == 1 else _WipeoutFrame()
+
+    monkeypatch.setattr(
+        payments_ops,
+        "_navigate_payments_wrapper",
+        lambda *a, **kw: nav_calls.__setitem__("count", nav_calls["count"] + 1) or "0",
+    )
+    monkeypatch.setattr(payments_ops, "_wait_and_click_close_profile_link", lambda *a, **kw: "clicked")
+    monkeypatch.setattr(payments_ops, "_authenticate_until", fake_auth)
+    monkeypatch.setattr(payments_ops, "_has_open_accounts_tab", lambda page: False)
+    monkeypatch.setattr(payments_ops, "_sleep_cancellable", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_wipeout_state",
+        lambda *a, **kw: {"status": "ready", "has_google_ads": False, "services": [], "non_ads_services": []},
+    )
+    monkeypatch.setattr(payments_ops, "_choose_wipeout_reason", lambda frame: None)
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_capture",
+        lambda *a, **kw: CapturedRequest(
+            url="https://payments.google.com/payments/u/0/wipeout/submit",
+            body="s7e_1=ok",
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_payments_api", lambda page: _FakeAPI())
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: getattr(s, "url", ""))
+
+    authuser, status = payments_ops._close_old_profile(object(), "pwd", "", authuser="0")
+    assert authuser == "0"
+    assert status == 200
+    assert auth_calls["count"] == 2
+    assert nav_calls["count"] == 2
+
+
+def test_click_auth_continue_clicks_signin_window_modal_next_with_rotate_cookies_iframe(monkeypatch):
+    """Settings 弹窗带 Next 时必须点击；页面内嵌 RotateCookiesPage 辅助 iframe 不得干扰或误报。"""
+    events: list[str] = []
+
+    class _RotateCookiesFrame:
+        url = (
+            "https://accounts.google.com/RotateCookiesPage"
+            "?origin=https%3A%2F%2Fpayments.google.com"
+        )
+        is_frame = True
+
+        def run_js(self, script: str):
+            return ""
+
+    class _NextButton:
+        def __init__(self, tab):
+            self.tab = tab
+
+        def click(self):
+            events.append("modal_next")
+            self.tab.state = "waiting"
+
+    class _SettingsModalTab:
+        url = "https://payments.google.com/gp/w/home/settings?hl=en"
+
+        def __init__(self):
+            self.state = "intro"
+
+        def run_js(self, script: str):
+            if script.strip() == "return document.readyState":
+                return "complete"
+            if "document.body ? document.body.innerText" in script:
+                if self.state == "intro":
+                    return (
+                        "Verify it’s you\n"
+                        "To continue, please verify it’s you. A new window will appear for you to sign in. "
+                        "You may need to turn off any pop-up blockers to see the new sign-in window.\n"
+                        "Cancel verification\nNext"
+                    )
+                return (
+                    "Verify it’s you\n"
+                    "Please verify it’s you in the new sign-in window. If you don’t want to verify now, "
+                    "you can cancel verification.\nCancel verification"
+                )
+            if "data-accops-signin-next" in script:
+                return self.state == "intro"
+            return False
+
+        def ele(self, selector: str, timeout: float = 0):
+            if "data-accops-signin-next" in selector and self.state == "intro":
+                return _NextButton(self)
+            return None
+
+    tab = _SettingsModalTab()
+    helper = _RotateCookiesFrame()
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [tab, helper])
+    monkeypatch.setattr(payments_ops, "safe_url", lambda surface: getattr(surface, "url", ""))
+
+    assert payments_ops._is_accounts_google_auth_url(helper.url.casefold()) is False
+    assert payments_ops._has_open_accounts_tab(object()) is False
+    assert payments_ops._is_signin_window_waiting_modal(tab) is False
+    assert "RotateCookiesPage" not in payments_ops._describe_reauth_state(object())
+    assert "Verify it's you" in payments_ops._describe_reauth_state(object())
+
+    assert payments_ops._click_auth_continue(object()) is True
+    assert events == ["modal_next"]
+    assert tab.state == "waiting"
+    assert payments_ops._is_signin_window_waiting_modal(tab) is True
+
+    # 点击后弹窗进入等待态，不能重复点击，也不能误点 Cancel verification。
+    assert payments_ops._click_auth_continue(object()) is False
+    assert events == ["modal_next"]
+    assert payments_ops._describe_reauth_state(object()) == (
+        "Settings 仍停留在『请在新登录窗口中验证』提示框，但未检测到活动登录弹窗"
+    )
+
+
+def test_authenticate_until_clicks_signin_modal_next_then_enters_password(monkeypatch):
+    """完整重验证链路：点击 Settings 弹窗 Next -> 新窗口输入密码 -> 出现 wipeout iframe。"""
+    events: list[str] = []
+
+    class _WipeoutFrame:
+        url = "https://payments.google.com/payments/u/0/wipeout?hl=en"
+        html = ""
+
+    class _RotateCookiesFrame:
+        url = "https://accounts.google.com/RotateCookiesPage?origin=https%3A%2F%2Fpayments.google.com"
+        is_frame = True
+
+        def run_js(self, script: str):
+            return ""
+
+    class _PopupTab:
+        url = "https://accounts.google.com/v3/signin/challenge/pwd?TL=pay1"
+
+        def run_cdp(self, cmd: str):
+            events.append(f"cdp:{cmd}")
+
+        def run_js(self, script: str):
+            if script.strip() == "return document.readyState":
+                return "complete"
+            if "document.body ? document.body.innerText" in script:
+                return "Enter your password"
+            if "has_visible" in script:
+                return {"has_visible": True}
+            return False
+
+        def ele(self, selector: str, timeout: float = 0):
+            if 'input[type="password"]' in selector:
+                return self
+            return None
+
+        def get_frames(self, timeout: float = 0):
+            return []
+
+    class _ModalNextButton:
+        def __init__(self, page):
+            self.page = page
+
+        def click(self):
+            events.append("modal_next")
+            self.page.modal_state = "waiting"
+            self.page.popup_open = True
+
+    class _CloseFlowPage:
+        url = "https://payments.google.com/gp/w/home/settings?hl=en"
+
+        def __init__(self):
+            self.modal_state = "intro"
+            self.popup_open = False
+            self.password_entered = False
+            self.popup = _PopupTab()
+            self.rotate = _RotateCookiesFrame()
+            self.wipeout = _WipeoutFrame()
+
+        def run_js(self, script: str):
+            if script.strip() == "return document.readyState":
+                return "complete"
+            if "document.body ? document.body.innerText" in script:
+                if self.modal_state == "intro":
+                    return (
+                        "Verify it’s you\n"
+                        "To continue, please verify it’s you. A new window will appear for you to sign in. "
+                        "You may need to turn off any pop-up blockers to see the new sign-in window.\n"
+                        "Cancel verification\nNext"
+                    )
+                return (
+                    "Verify it’s you\n"
+                    "Please verify it’s you in the new sign-in window. "
+                    "If you don’t want to verify now, you can cancel verification.\n"
+                    "Cancel verification"
+                )
+            if "data-accops-signin-next" in script:
+                return self.modal_state == "intro"
+            return False
+
+        def ele(self, selector: str, timeout: float = 0):
+            if "data-accops-signin-next" in selector and self.modal_state == "intro":
+                return _ModalNextButton(self)
+            return None
+
+        def get_tabs(self):
+            tabs = [self]
+            if self.popup_open:
+                tabs.append(self.popup)
+            return tabs
+
+        def get_frames(self, timeout: float = 0):
+            return [self.rotate]
+
+    page = _CloseFlowPage()
+    monkeypatch.setattr(payments_ops, "safe_url", lambda surface: getattr(surface, "url", ""))
+    monkeypatch.setattr(payments_ops.time, "sleep", lambda *args, **kwargs: None)
+
+    def fake_enter_password(surface, pwd, timeout=3):
+        events.append("password")
+        page.password_entered = True
+        return True
+
+    monkeypatch.setattr(payments_ops, "enter_password", fake_enter_password)
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_after_auth_submit",
+        lambda p, **kwargs: page.wipeout if page.password_entered else None,
+    )
+
+    frame = payments_ops._authenticate_until(
+        page, "secret", "", timeout=5, frame_pattern="/wipeout?"
+    )
+    assert frame is page.wipeout
+    assert events == ["modal_next", "cdp:Page.bringToFront", "password"]
+
+
+def test_click_auth_continue_waits_when_top_level_accounts_tab_is_loading(monkeypatch):
+    """已有顶层 accounts.google.com 窗口正在跳转时，不应重复点击 Settings 弹窗 Next。"""
+    events: list[str] = []
+
+    class _LoadingPopup:
+        url = "https://accounts.google.com/RotateCookiesPage?origin=https%3A%2F%2Fpayments.google.com"
+
+        def run_js(self, script: str):
+            if script.strip() == "return document.readyState":
+                return "loading"
+            if "document.body ? document.body.innerText" in script:
+                return ""
+            return False
+
+    class _SettingsModal:
+        url = "https://payments.google.com/gp/w/home/settings?hl=en"
+
+        def run_js(self, script: str):
+            if script.strip() == "return document.readyState":
+                return "complete"
+            if "document.body ? document.body.innerText" in script:
+                return (
+                    "Verify it’s you\n"
+                    "To continue, please verify it’s you. A new window will appear for you to sign in. "
+                    "You may need to turn off any pop-up blockers to see the new sign-in window.\n"
+                    "Cancel verification\nNext"
+                )
+            return "data-accops-signin-next" in script
+
+        def ele(self, selector: str, timeout: float = 0):
+            events.append("unexpected_click")
+            return None
+
+    settings = _SettingsModal()
+    popup = _LoadingPopup()
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [settings, popup])
+    monkeypatch.setattr(payments_ops, "safe_url", lambda surface: getattr(surface, "url", ""))
+
+    assert payments_ops._has_actionable_signin_window_modal(object()) is False
+    assert payments_ops._click_auth_continue(object()) is False
+    assert events == []
+
+
+def test_surfaces_skips_accounts_tab_frames_and_deduplicates_main_tab(monkeypatch):
+    """扫描 surface 时不得对 accounts.google.com 弹窗调用 get_frames（避免 CDP 附着 reCAPTCHA iframe）。"""
+    calls: list[str] = []
+
+    class _SettingsFrame:
+        url = "https://payments.google.com/payments/u/0/embedded_settings?profile"
+        is_frame = True
+        tab_id = "tab-main"
+
+    class _AccountsPopup:
+        url = "https://accounts.google.com/v3/signin/challenge/recaptcha?TL=abc"
+        tab_id = "tab-auth"
+
+        def get_frames(self, timeout: float = 0):
+            calls.append("accounts_get_frames")
+            raise AssertionError("不得调用 accounts.google.com 标签页的 get_frames")
+
+    settings_frame = _SettingsFrame()
+    popup = _AccountsPopup()
+
+    class _MainWrapper:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+        tab_id = "tab-main"
+
+        def get_frames(self, timeout: float = 0):
+            calls.append("main_wrapper_get_frames")
+            return [settings_frame]
+
+    class _MainPage:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+        tab_id = "tab-main"
+
+        def get_tabs(self):
+            return [_MainWrapper(), popup]
+
+        def get_frames(self, timeout: float = 0):
+            calls.append("main_page_get_frames")
+            return [settings_frame]
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: getattr(s, "url", ""))
+    surfaces = payments_ops._surfaces(_MainPage())
+
+    assert popup in surfaces
+    assert settings_frame in surfaces
+    assert "accounts_get_frames" not in calls
+    assert len(calls) == 1
+
+
+def test_resume_change_country_preserves_close_profile_popup_without_reload(monkeypatch):
+    """过完 reCAPTCHA 停在弹窗密码页后点「继续改美区」，绝不刷新 Settings 主页，直接填密码出 wipeout。"""
+    events: list[str] = []
+
+    class _SettingsFrame:
+        url = "https://payments.google.com/payments/u/0/embedded_settings?profile"
+        is_frame = True
+
+        def run_js(self, script: str):
+            if "document.body ? document.body.innerText" in script:
+                return "PAYMENTS PROFILE ID 1234-5678-9012 COUNTRY/REGION United Kingdom (GB)"
+            return None
+
+    class _WipeoutFrame:
+        url = "https://payments.google.com/payments/u/0/wipeout?hl=en"
+        html = ""
+        is_frame = True
+
+    class _PwdPopup:
+        url = (
+            "https://accounts.google.com/v3/signin/challenge/pwd"
+            "?TL=abc&authuser=0&continue=https%3A%2F%2Fpayments.google.com%2Fgp%2Fw%2Fu%2F0%2Fhome%2Fsettings"
+        )
+        tab_id = "tab-auth"
+
+        def run_cdp(self, cmd: str):
+            events.append(f"cdp:{cmd}")
+
+        def run_js(self, script: str):
+            if script.strip() == "return document.readyState":
+                return "complete"
+            if "document.body ? document.body.innerText" in script:
+                return "Enter your password"
+            if "has_visible" in script:
+                return {"has_visible": True}
+            return False
+
+        def ele(self, selector: str, timeout: float = 0):
+            if 'input[type="password"]' in selector:
+                return self
+            return None
+
+    class _MainSettingsPage:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+        tab_id = "tab-main"
+
+        def __init__(self):
+            self.settings_frame = _SettingsFrame()
+            self.wipeout_frame = _WipeoutFrame()
+            self.popup = _PwdPopup()
+            self.popup_open = True
+            self.wipeout_open = False
+
+        def run_js(self, script: str):
+            if script.strip() == "return document.readyState":
+                return "complete"
+            if "document.body ? document.body.innerText" in script:
+                return (
+                    "Verify it’s you\n"
+                    "Please verify it’s you in the new sign-in window. "
+                    "If you don’t want to verify now, you can cancel verification.\n"
+                    "Cancel verification"
+                )
+            return False
+
+        def get_tabs(self):
+            return [self, self.popup] if self.popup_open else [self]
+
+        def get_frames(self, timeout: float = 0):
+            frames = [self.settings_frame]
+            if self.wipeout_open:
+                frames.append(self.wipeout_frame)
+            return frames
+
+    class _FakeResp:
+        url = "https://payments.google.com/payments/u/0/wipeout?submit=1"
+        status_code = 200
+
+    class _FakeAPI:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def replay(self, captured, *, referer: str):
+            events.append("replay_wipeout")
+            return _FakeResp()
+
+    page = _MainSettingsPage()
+
+    def forbid_settings_reload(*args, **kwargs):
+        events.append("unexpected_settings_reload")
+        raise AssertionError("活跃关闭弹窗续跑期间不得刷新 Settings 主页")
+
+    def forbid_reclick_close(*args, **kwargs):
+        events.append("unexpected_reclick_close")
+        raise AssertionError("活跃关闭弹窗续跑期间不得重复点击 Close payments profile")
+
+    def fake_enter_password(surface, pwd, timeout=3):
+        assert surface is page.popup
+        events.append("password_submitted_in_popup")
+        page.popup_open = False
+        page.wipeout_open = True
+        return True
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: getattr(s, "url", ""))
+    monkeypatch.setattr(payments_ops, "safe_navigate", forbid_settings_reload)
+    monkeypatch.setattr(payments_ops, "_wait_and_click_close_profile_link", forbid_reclick_close)
+    monkeypatch.setattr(payments_ops, "enter_password", fake_enter_password)
+    monkeypatch.setattr(payments_ops.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_wipeout_state",
+        lambda *a, **kw: {"status": "ready", "has_google_ads": False, "services": [], "non_ads_services": []},
+    )
+    monkeypatch.setattr(payments_ops, "_choose_wipeout_reason", lambda frame: None)
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_capture",
+        lambda *a, **kw: CapturedRequest(
+            url="https://payments.google.com/payments/u/0/wipeout/submit",
+            body="s7e_1=ok",
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_payments_api", lambda p: _FakeAPI())
+    monkeypatch.setattr(
+        payments_ops,
+        "_save_credit_card",
+        lambda *a, **kw: (
+            SaveInstrumentResult(
+                accepted=True,
+                payment_method_rejected=False,
+                provider_error_code="",
+                message="ok",
+            ),
+            "0",
+            True,
+        ),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *a, **kw: (
+            PaymentsSettingsSnapshot(
+                country_code="US",
+                country_name="United States",
+                profile_id="9999-8888-7777",
+                raw_text="1 Main Street Jersey City 07310 United States",
+            ),
+            "0",
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_record_result", lambda *a, **kw: None)
+
+    res = payments_ops.change_payments_country_sync(
+        page, CONFIG, "secret-pwd", target_country="US", email="user@gmail.com"
+    )
+    assert res.success is True
+    assert res.extra["previous_country"] == "GB"
+    assert res.extra["country"] == "US"
+    assert "password_submitted_in_popup" in events
+    assert "replay_wipeout" in events
+    assert "unexpected_settings_reload" not in events
+    assert "unexpected_reclick_close" not in events
+
+
+def test_resume_change_country_with_popup_still_on_recaptcha_fast_fails_without_reload(monkeypatch):
+    """弹窗仍停留在 reCAPTCHA 时点「继续改美区」应立即置顶弹窗并报错，绝不刷新破坏主页面。"""
+    cdp_cmds: list[str] = []
+
+    class _RecaptchaPopup:
+        url = (
+            "https://accounts.google.com/v3/signin/challenge/recaptcha"
+            "?TL=abc&authuser=0&continue=https%3A%2F%2Fpayments.google.com%2F"
+        )
+        tab_id = "tab-auth"
+
+        def run_cdp(self, cmd: str):
+            cdp_cmds.append(cmd)
+
+        def run_js(self, script: str):
+            if "document.body ? document.body.innerText" in script:
+                return "Confirm you're not a robot"
+            return ""
+
+    class _MainSettingsPage:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+        tab_id = "tab-main"
+
+        def __init__(self):
+            self.popup = _RecaptchaPopup()
+
+        def run_js(self, script: str):
+            if "document.body ? document.body.innerText" in script:
+                return "Verify it’s you\nPlease verify it’s you in the new sign-in window.\nCancel verification"
+            return False
+
+        def get_tabs(self):
+            return [self, self.popup]
+
+        def get_frames(self, timeout: float = 0):
+            return []
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: getattr(s, "url", ""))
+    monkeypatch.setattr(
+        payments_ops,
+        "safe_navigate",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("reCAPTCHA 未完成时不得刷新主页")),
+    )
+    monkeypatch.setattr(payments_ops, "_record_result", lambda *a, **kw: None)
+
+    res = payments_ops.change_payments_country_sync(
+        _MainSettingsPage(), CONFIG, "secret-pwd", target_country="US", email="user@gmail.com"
+    )
+    assert res.success is False
+    assert res.error_code == payments_ops.ErrorCode.CAPTCHA_REQUIRED
+    assert res.extra["resume_action"] == "payments-country"
+    assert res.extra["current_url"] == "https://accounts.google.com/v3/signin/challenge/recaptcha"
+    assert cdp_cmds == ["Page.bringToFront"]
+
+
+def test_resume_change_country_continues_directly_when_wipeout_frame_already_open(monkeypatch):
+    """用户在 noVNC 完整过完验证且 wipeout iframe 已打开时，点击「继续改美区」直接提交关闭，不刷新重来。"""
+    events: list[str] = []
+
+    class _WipeoutFrame:
+        url = "https://payments.google.com/payments/u/0/wipeout?hl=en"
+        html = ""
+        is_frame = True
+
+    class _Page:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+        tab_id = "tab-main"
+
+        def __init__(self):
+            self.wipeout = _WipeoutFrame()
+
+        def get_tabs(self):
+            return [self]
+
+        def get_frames(self, timeout: float = 0):
+            return [self.wipeout]
+
+    class _FakeResp:
+        url = "https://payments.google.com/payments/u/0/wipeout?submit=1"
+        status_code = 200
+
+    class _FakeAPI:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def replay(self, captured, *, referer: str):
+            events.append("replay_wipeout")
+            return _FakeResp()
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: getattr(s, "url", ""))
+    monkeypatch.setattr(
+        payments_ops,
+        "safe_navigate",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("wipeout 已打开时不得刷新页面")),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_and_click_close_profile_link",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("wipeout 已打开时不得重点关闭链接")),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_authenticate_until",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("wipeout 已打开时不得重复进入重验证")),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_wipeout_state",
+        lambda *a, **kw: {"status": "ready", "has_google_ads": False, "services": [], "non_ads_services": []},
+    )
+    monkeypatch.setattr(payments_ops, "_choose_wipeout_reason", lambda frame: None)
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_capture",
+        lambda *a, **kw: CapturedRequest(
+            url="https://payments.google.com/payments/u/0/wipeout/submit",
+            body="s7e_1=ok",
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_payments_api", lambda p: _FakeAPI())
+    monkeypatch.setattr(
+        payments_ops,
+        "_save_credit_card",
+        lambda *a, **kw: (
+            SaveInstrumentResult(
+                accepted=True,
+                payment_method_rejected=False,
+                provider_error_code="",
+                message="ok",
+            ),
+            "0",
+            True,
+        ),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *a, **kw: (
+            PaymentsSettingsSnapshot(
+                country_code="US",
+                country_name="United States",
+                profile_id="4444-5555-6666",
+                raw_text="1 Main Street Jersey City 07310 United States",
+            ),
+            "0",
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_record_result", lambda *a, **kw: None)
+
+    res = payments_ops.change_payments_country_sync(
+        _Page(), CONFIG, "secret-pwd", target_country="US", email="user@gmail.com"
+    )
+    assert res.success is True
+    assert res.extra["country"] == "US"
+    assert events == ["replay_wipeout"]
+
+
+def test_close_old_profile_cleans_orphaned_accounts_tab_when_no_waiting_modal(monkeypatch):
+    """主页面处于普通 Settings（无等待弹窗）却残留旧 accounts 弹窗时，先清理陈旧弹窗再发起新一轮关闭。"""
+    closed_tabs: list[str] = []
+
+    class _OrphanPopup:
+        url = "https://accounts.google.com/v3/signin/challenge/recaptcha?TL=stale"
+        tab_id = "tab-stale"
+
+        def close(self):
+            closed_tabs.append(self.tab_id)
+
+    class _WipeoutFrame:
+        url = "https://payments.google.com/payments/u/0/wipeout?hl=en"
+        html = ""
+        is_frame = True
+
+    class _MainPage:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+        tab_id = "tab-main"
+
+        def __init__(self):
+            self.orphan = _OrphanPopup()
+
+        def run_js(self, script: str):
+            if "document.body ? document.body.innerText" in script:
+                return "Settings Country/Region United Kingdom"
+            return False
+
+        def get_tabs(self):
+            return [self] if closed_tabs else [self, self.orphan]
+
+        def get_frames(self, timeout: float = 0):
+            return []
+
+    class _FakeResp:
+        url = "https://payments.google.com/payments/u/0/wipeout?submit=1"
+        status_code = 200
+
+    class _FakeAPI:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def replay(self, captured, *, referer: str):
+            return _FakeResp()
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: getattr(s, "url", ""))
+    monkeypatch.setattr(payments_ops, "_wait_and_click_close_profile_link", lambda *a, **kw: "clicked")
+    monkeypatch.setattr(payments_ops, "_sleep_cancellable", lambda *a, **kw: True)
+    monkeypatch.setattr(payments_ops, "_authenticate_until", lambda *a, **kw: _WipeoutFrame())
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_wipeout_state",
+        lambda *a, **kw: {"status": "ready", "has_google_ads": False, "services": [], "non_ads_services": []},
+    )
+    monkeypatch.setattr(payments_ops, "_choose_wipeout_reason", lambda frame: None)
+    monkeypatch.setattr(
+        payments_ops,
+        "_wait_capture",
+        lambda *a, **kw: CapturedRequest(
+            url="https://payments.google.com/payments/u/0/wipeout/submit",
+            body="s7e_1=ok",
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_payments_api", lambda p: _FakeAPI())
+
+    authuser, status_code = payments_ops._close_old_profile(_MainPage(), "pwd", "", authuser="0")
+    assert closed_tabs == ["tab-stale"]
+    assert authuser == "0"
+    assert status_code == 200
+
+
+def test_is_active_payments_reauth_url_covers_all_challenges_and_accountchooser():
+    assert payments_ops._is_active_payments_reauth_url(
+        "https://accounts.google.com/v3/signin/challenge/dp?TL=1&continue=https%3A%2F%2Fpayments.google.com%2Fgp%2Fw%2Fhome%2Fsettings"
+    ) is True
+    assert payments_ops._is_active_payments_reauth_url(
+        "https://accounts.google.com/v3/signin/challenge/sms?TL=1&rart=xyz"
+    ) is True
+    assert payments_ops._is_active_payments_reauth_url(
+        "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fpayments.google.com%2Fgp%2Fw%2Fhome%2Fsettings"
+    ) is True
+    assert payments_ops._is_active_payments_reauth_url(
+        "https://accounts.google.com/ServiceLogin"
+    ) is False
+
+
+def test_cancel_google_ads_accounts_keeps_tab_open_on_recaptcha(monkeypatch):
+    """Google Ads 撤销触发 reCAPTCHA 时必须保留该标签页并置顶，不能在 finally 中关闭。"""
+    events: list[str] = []
+
+    class _AdsTab:
+        url = "https://accounts.google.com/v3/signin/challenge/recaptcha?TL=ads"
+
+        def run_cdp(self, cmd: str):
+            events.append(f"cdp:{cmd}")
+
+        def close(self):
+            events.append("closed")
+
+    class _Page:
+        def new_tab(self):
+            return _AdsTab()
+
+    monkeypatch.setattr(payments_ops, "safe_navigate", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_cancel_single_google_ads_account",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            payments_ops.PaymentsManualVerificationError("Google Ads 触发人机验证")
+        ),
+    )
+
+    with pytest.raises(payments_ops.PaymentsManualVerificationError):
+        payments_ops._cancel_google_ads_accounts(_Page(), "pwd", "", authuser="0")
+
+    assert "cdp:Page.bringToFront" in events
+    assert "closed" not in events
+
+
+def test_detect_active_close_profile_context_supports_localized_modal_without_continue_param(monkeypatch):
+    """非英文弹窗文案且 Google 弹窗跳转后省略 continue=payments 参数时，仍能识别为活跃 popup_reauth。"""
+    class _PwdPopupNoContinue:
+        url = "https://accounts.google.com/v3/signin/challenge/pwd?TL=only-token&cid=2"
+        tab_id = "tab-pwd"
+
+    class _LocalizedSettingsPage:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=ja"
+        tab_id = "tab-main"
+
+        def __init__(self):
+            self.popup = _PwdPopupNoContinue()
+
+        def get_tabs(self):
+            return [self, self.popup]
+
+        def get_frames(self, timeout: float = 0):
+            return []
+
+        def run_js(self, script: str):
+            if "document.body ? document.body.innerText" in script:
+                return "本人確認を完了してください"
+            return '[role="dialog"], [aria-modal="true"]' in script
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: getattr(s, "url", ""))
+    assert payments_ops._detect_active_close_profile_context(_LocalizedSettingsPage()) == "popup_reauth"
+
+
+def test_change_country_cleans_orphaned_recaptcha_popup_before_settings_snapshot(monkeypatch):
+    """Settings 主页已无等待弹窗但残留陈旧 reCAPTCHA 弹窗时，先清理残留弹窗再读取 Settings，避免误报人机验证。"""
+    closed_tabs: list[str] = []
+
+    class _ZombieRecaptchaTab:
+        url = "https://accounts.google.com/v3/signin/challenge/recaptcha?TL=zombie"
+        tab_id = "tab-zombie"
+
+        def close(self):
+            closed_tabs.append(self.tab_id)
+
+    class _SettingsPage:
+        url = "https://payments.google.com/gp/w/u/0/home/settings?hl=en"
+        tab_id = "tab-main"
+
+        def __init__(self):
+            self.zombie = _ZombieRecaptchaTab()
+
+        def get_tabs(self):
+            return [self] if self.zombie.tab_id in closed_tabs else [self, self.zombie]
+
+        def get_frames(self, timeout: float = 0):
+            return []
+
+        def run_js(self, script: str):
+            if "document.body ? document.body.innerText" in script:
+                return "Settings Country/Region United States (US)"
+            return False
+
+    monkeypatch.setattr(payments_ops, "safe_url", lambda s: getattr(s, "url", ""))
+
+    def fake_settings_snapshot(page, *args, **kwargs):
+        assert closed_tabs == ["tab-zombie"]
+        return (
+            PaymentsSettingsSnapshot(
+                country_code="US",
+                country_name="United States",
+                profile_id="1111-2222-3333",
+                raw_text="1 Main Street Jersey City 07310 United States",
+            ),
+            "0",
+        )
+
+    monkeypatch.setattr(payments_ops, "_settings_snapshot_for", fake_settings_snapshot)
+    monkeypatch.setattr(payments_ops, "_record_result", lambda *a, **kw: None)
+
+    res = payments_ops.change_payments_country_sync(
+        _SettingsPage(), CONFIG, "secret-pwd", target_country="US", email="user@gmail.com"
+    )
+    assert res.success is True
+    assert res.step == "already_target"
+    assert closed_tabs == ["tab-zombie"]

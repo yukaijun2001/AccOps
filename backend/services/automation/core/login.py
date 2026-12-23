@@ -3,7 +3,16 @@ from __future__ import annotations
 
 import logging
 
-from services.automation.types import AutomationResult, ErrorCode, StepTracker
+from services.automation.types import (
+    AutomationResult,
+    CancelledError,
+    ErrorCode,
+    StepTracker,
+    bind_cancel_token,
+    check_active_cancel,
+    get_active_cancel_token,
+    register_page_cancel_hook,
+)
 from services.browser import browser_manager, login_sync, login_with_detail
 
 logger = logging.getLogger(__name__)
@@ -60,6 +69,7 @@ def auto_login_and_get_cookies(
     password: str,
     totp_secret: str = "",
     recovery_email: str = "",
+    cancel_token=None,
 ) -> dict | None:
     """自动启动浏览器 → 登录 → 获取 cookies → 关闭浏览器
 
@@ -67,6 +77,8 @@ def auto_login_and_get_cookies(
     """
     import asyncio as _aio
 
+    active_token = cancel_token if cancel_token is not None else get_active_cancel_token()
+    check_active_cancel(active_token)
     already_running = browser_manager.is_running(browser_profile_id)
 
     if not already_running:
@@ -96,39 +108,76 @@ def auto_login_and_get_cookies(
                 # 在运行中的 event loop 里, 用线程启动
                 import concurrent.futures
                 with concurrent.futures.ThreadPoolExecutor() as pool:
-                    future = pool.submit(lambda: _aio.run(browser_manager.launch(profile, headless=False)))
-                    future.result(timeout=30)
+                    future = pool.submit(
+                        lambda: _aio.run(
+                            browser_manager.launch(
+                                profile,
+                                headless=False,
+                                wait_timeout=120.0,
+                                cancel_token=active_token,
+                            )
+                        )
+                    )
+                    future.result(timeout=150)
             else:
-                _aio.run(browser_manager.launch(profile, headless=False))
+                _aio.run(
+                    browser_manager.launch(
+                        profile,
+                        headless=False,
+                        wait_timeout=120.0,
+                        cancel_token=active_token,
+                    )
+                )
 
             logger.info(f"[auto-login] 浏览器已启动 profile_id={browser_profile_id}")
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel(active_token)
             logger.error(f"[auto-login] 启动浏览器失败: {e}")
             return None
 
+    check_active_cancel(active_token)
     page = browser_manager.get_page(browser_profile_id)
     if not page:
         logger.error(f"[auto-login] 获取 page 失败 profile_id={browser_profile_id}")
         return None
 
+    browser_manager.acquire_activity(browser_profile_id, action="login")
+    unregister_page_hook = register_page_cancel_hook(page, active_token)
     try:
-        ok = login_sync(page, email, password, totp_secret, recovery_email)
+        with bind_cancel_token(active_token):
+            ok = login_sync(
+                page,
+                email,
+                password,
+                totp_secret,
+                recovery_email,
+                cancel_token=active_token,
+            )
+        check_active_cancel(active_token)
         if not ok:
             logger.warning(f"[auto-login] 登录失败 email={email}")
             return None
 
         logger.info(f"[auto-login] 登录成功 email={email}")
         cookies = browser_manager.get_cookies(browser_profile_id)
+        check_active_cancel(active_token)
         if not cookies:
             logger.warning("[auto-login] 登录成功但获取 cookies 为空")
             return None
 
         logger.info(f"[auto-login] 获取到 {len(cookies)} 个 cookies")
         return cookies
+    except CancelledError:
+        raise
     except Exception as e:
+        check_active_cancel(active_token)
         logger.error(f"[auto-login] 登录异常: {e}")
         return None
     finally:
+        unregister_page_hook()
+        browser_manager.release_activity(browser_profile_id)
         if not already_running:
             try:
                 if browser_manager.is_running(browser_profile_id):
@@ -140,10 +189,29 @@ def auto_login_and_get_cookies(
                     if loop is not None:
                         import concurrent.futures
                         with concurrent.futures.ThreadPoolExecutor() as pool:
-                            future = pool.submit(lambda: _aio.run(browser_manager.stop(browser_profile_id)))
+                            def _stop_auto_launched():
+                                try:
+                                    _aio.run(
+                                        browser_manager.stop(
+                                            browser_profile_id,
+                                            clear_account_job=False,
+                                        )
+                                    )
+                                except TypeError:
+                                    _aio.run(browser_manager.stop(browser_profile_id))
+
+                            future = pool.submit(_stop_auto_launched)
                             future.result(timeout=15)
                     else:
-                        _aio.run(browser_manager.stop(browser_profile_id))
+                        try:
+                            _aio.run(
+                                browser_manager.stop(
+                                    browser_profile_id,
+                                    clear_account_job=False,
+                                )
+                            )
+                        except TypeError:
+                            _aio.run(browser_manager.stop(browser_profile_id))
                     logger.info(f"[auto-login] 浏览器已关闭 profile_id={browser_profile_id}")
             except Exception as e:
                 logger.warning(f"[auto-login] 关闭浏览器失败: {e}")

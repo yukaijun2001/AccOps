@@ -33,6 +33,19 @@ WIZ_TOKEN_BL = "cfb2h"              # bl
 # -- Family roles --
 FAMILY_ROLE_ADMIN = 1
 FAMILY_ROLE_MEMBER = 2
+
+# ============================================================
+# Google One API (services/google_one_api.py)
+# ============================================================
+
+GOOGLE_ONE_BASE_URL = "https://one.google.com"
+GOOGLE_ONE_SETTINGS_URL = f"{GOOGLE_ONE_BASE_URL}/settings"
+GOOGLE_ONE_BATCHEXECUTE_URL = (
+    f"{GOOGLE_ONE_BASE_URL}/_/SubscriptionsManagementUi/data/batchexecute"
+)
+RPC_G1_QUERY_SETTINGS = "GnhH7e"       # 查询 Google One 会员与家庭共享设置
+RPC_G1_SET_FAMILY_SHARING = "F4mztc"   # 开启 / 关闭 Share Google One with family
+WIZ_TOKEN_G1_THYKHD = "thykhd"         # Google One 家庭共享修改所需的审计令牌
 FAMILY_ROLE_NAMES = {FAMILY_ROLE_ADMIN: "admin", FAMILY_ROLE_MEMBER: "member"}
 
 # -- HTTP client defaults --
@@ -192,9 +205,11 @@ ACTION_FAMILY_DISCOVER = "family-discover"
 ACTION_FAMILY_BATCH_INVITE = "family-batch-invite"
 ACTION_FAMILY_BATCH_REMOVE = "family-batch-remove"
 ACTION_FAMILY_SWAP = "family-swap"
+ACTION_FAMILY_SHARE_ONE = "family-share-one"
 ACTION_OAUTH = "oauth"
 ACTION_PHONE_VERIFY = "phone-verify"
 ACTION_PAYMENTS_COUNTRY = "payments-country"
+ACTION_CHANGE_PASSWORD = "change-password"
 
 # -- Replace workflow phase labels --
 PHASE_REMOVE_OLD = "--- 移除旧成员 ---"

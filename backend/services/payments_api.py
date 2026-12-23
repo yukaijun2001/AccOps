@@ -17,6 +17,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
+from services.cancellation import (
+    CancelledError,
+    check_active_cancel,
+    register_httpx_client_cancel,
+)
+
 PAYMENTS_BASE_URL = "https://payments.google.com"
 PAYMENTS_SETTINGS_PATH = "/gp/w/home/settings"
 SAVE_INSTRUMENT_URL_PATTERN = "/instrument_manager_save_page"
@@ -316,30 +322,28 @@ def build_instrument_payload(
                     cardholder,
                     [
                         [
-                            [
-                                country,
-                                None,
-                                state_code,
-                                None,
-                                str(config.get("city") or ""),
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                str(config.get("postal_code") or ""),
-                                None,
-                                _address_lines(config),
-                            ],
+                            country,
+                            None,
+                            state_code,
+                            None,
+                            str(config.get("city") or ""),
                             None,
                             None,
                             None,
-                            "billingAddress",
                             None,
                             None,
-                            2001,
-                        ]
+                            None,
+                            str(config.get("postal_code") or ""),
+                            None,
+                            _address_lines(config),
+                        ],
+                        None,
+                        None,
+                        None,
+                        "billingAddress",
+                        None,
+                        None,
+                        2001,
                     ],
                     secure_data,
                     f"0.buyertos/{country}/6/22/en,0.privacynotice/ZZ/5/12/en-GB",
@@ -356,6 +360,208 @@ def build_instrument_payload(
     }
     if telemetry:
         fields["kt"] = telemetry
+    return fields
+
+
+def _captured_form_fields(captured_body: str) -> dict[str, str]:
+    """把浏览器生成的表单请求体还原为字段表，保留未知的兼容字段。"""
+    return dict(parse_qsl(captured_body or "", keep_blank_values=True))
+
+
+def rebuild_close_payload(
+    captured_body: str,
+    state: PaymentsFrameState,
+) -> dict[str, str]:
+    """使用协议层上下文重建关闭 Profile 的实际提交字段。
+
+    浏览器捕获内容只用于提供点击生成的签名 URL、请求头以及可能新增的兼容字段；
+    ``xsrf`` 与 ``msg`` 始终根据当前 iframe 状态重新生成。
+    """
+    fields = _captured_form_fields(captured_body)
+    fields.update(build_close_payload(state))
+    return fields
+
+
+def _extract_postal_address(address_form: Any) -> list[Any] | None:
+    """从 Google Payments AddressFormValue 提取 PostalAddress 列表。
+
+    真实 Google Payments 协议（billing.pcilms `rO` field 10 -> `AddressFormValue`）为：
+        card_form[9] = [PostalAddress, phone, ..., "billingAddress", ..., 2001]
+        其中 PostalAddress 位于 card_form[9][0]（首元素为 2 位国家码 str 或 None）。
+    同时兼容旧测试/历史多包一层数组的结构：
+        card_form[9] = [[PostalAddress, ..., "billingAddress", ..., 2001]]。
+    """
+    if not isinstance(address_form, list) or not address_form:
+        return None
+    first = address_form[0]
+    if not isinstance(first, list):
+        return None
+    if first and isinstance(first[0], list):
+        inner = first[0]
+        if not inner or not isinstance(inner[0], list):
+            return inner
+        return None
+    return first
+
+
+def _apply_postal_address(
+    address_entry: list[Any],
+    config: dict[str, Any],
+    *,
+    country: str,
+    state_code: str,
+) -> None:
+    """把服务端配置的账单地址写入 PostalAddress jspb 列表，保留其余动态字段。"""
+    if len(address_entry) < 14:
+        address_entry.extend([None] * (14 - len(address_entry)))
+    address_entry[0] = country
+    address_entry[2] = state_code
+    address_entry[4] = str(config.get("city") or "").strip()
+    address_entry[11] = str(config.get("postal_code") or "").strip()
+    address_entry[13] = _address_lines(config)
+
+
+def _locate_instrument_card_form(
+    msg: Any,
+) -> tuple[list[Any], str, list[Any] | None]:
+    """定位 InstrumentManagerSavePageValue (msg[3]) 中的 CreditCardFormValue。
+
+    兼容 Google Payments 两种真实形态：
+    1. 独立绑卡表单（InstrumentFormValue）：msg[3][1][0]，安全字段前缀 "3.1.0"
+    2. 客户资料表单（CustomerFormValue）：msg[3][0][0][0]，安全字段前缀 "3.0.0.0"
+    """
+    if not isinstance(msg, list) or len(msg) <= 3 or not isinstance(msg[3], list):
+        raise PaymentsPageStateError("捕获的绑卡请求结构不完整，无法复用动态令牌")
+    page_value = msg[3]
+    if len(page_value) > 1 and isinstance(page_value[1], list) and page_value[1]:
+        card_form = page_value[1][0]
+        if isinstance(card_form, list):
+            return card_form, "3.1.0", None
+    if page_value and isinstance(page_value[0], list) and page_value[0]:
+        customer_form = page_value[0]
+        if isinstance(customer_form[0], list) and customer_form[0]:
+            card_form = customer_form[0][0]
+            if isinstance(card_form, list):
+                return card_form, "3.0.0.0", customer_form
+    raise PaymentsPageStateError("捕获的绑卡请求结构不完整，无法复用动态令牌")
+
+
+def _normalize_legal_doc_data(existing: Any, country: str) -> str:
+    """优先保留浏览器生成的实时法律条款版本，仅在国家不匹配或缺失时修正。"""
+    if isinstance(existing, str) and existing.strip():
+        if f"/{country}/" in existing:
+            return existing
+        if "0.buyertos/" in existing:
+            return re.sub(
+                r"(0\.buyertos/)[A-Za-z]{2}(/)",
+                rf"\g<1>{country}\2",
+                existing,
+            )
+        return existing
+    return f"0.buyertos/{country}/6/22/en,0.privacynotice/ZZ/5/12/en-GB"
+
+
+def describe_captured_instrument_structure(captured_body: str) -> str:
+    """返回脱敏后的绑卡请求结构摘要（仅字段名、类型与长度，绝不输出敏感值）。"""
+    fields = _captured_form_fields(captured_body)
+    keys = sorted(fields.keys())
+
+    def _shape(value: Any, depth: int = 0) -> str:
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, (int, float)):
+            return "num"
+        if isinstance(value, str):
+            return f"str({len(value)})"
+        if isinstance(value, list):
+            if depth >= 4:
+                return f"list({len(value)})"
+            preview = ",".join(_shape(item, depth + 1) for item in value[:16])
+            suffix = ",..." if len(value) > 16 else ""
+            return f"list({len(value)})[{preview}{suffix}]"
+        if isinstance(value, dict):
+            return f"dict({len(value)})"
+        return type(value).__name__
+
+    raw_msg = fields.get("msg", "")
+    if not raw_msg:
+        return f"keys={keys}, msg=missing"
+    try:
+        parsed = json.loads(raw_msg)
+    except (TypeError, ValueError):
+        return f"keys={keys}, msg=invalid_json(len={len(raw_msg)})"
+    return f"keys={keys}, msg={_shape(parsed)}"
+
+
+def rebuild_instrument_payload(
+    captured_body: str,
+    config: dict[str, Any],
+) -> dict[str, str]:
+    """使用协议层业务数据重建绑卡请求，仅复用浏览器生成的动态令牌。
+
+    BotGuard widget token、secure field token、response/session context 等
+    动态字段必须由 Payments iframe 生成；卡号、CVC、有效期与账单地址则始终
+    来自服务端保存的配置，不能被浏览器 DOM 内容替代。
+    """
+    fields = _captured_form_fields(captured_body)
+    raw_msg = fields.get("msg", "")
+    if not raw_msg:
+        raise PaymentsPageStateError("捕获的绑卡请求缺少 msg 动态上下文")
+    try:
+        msg = json.loads(raw_msg)
+    except (TypeError, ValueError) as exc:
+        raise PaymentsPageStateError("捕获的绑卡请求 msg 不是有效 JSON") from exc
+
+    try:
+        widget_token = msg[0][3][1][3][0]
+    except (IndexError, KeyError, TypeError) as exc:
+        raise PaymentsPageStateError("捕获的绑卡请求结构不完整，无法复用动态令牌") from exc
+    if not isinstance(widget_token, str) or not widget_token.startswith("!"):
+        raise PaymentsPageStateError("捕获的绑卡请求缺少有效的 BotGuard widget token")
+
+    card_form, secure_prefix, customer_form = _locate_instrument_card_form(msg)
+    if not isinstance(card_form, list) or len(card_form) < 13:
+        raise PaymentsPageStateError("捕获的绑卡请求缺少 creditCardForm 字段")
+    address_entry = _extract_postal_address(card_form[9])
+    if address_entry is None:
+        raise PaymentsPageStateError("捕获的绑卡请求缺少账单地址结构")
+
+    card_number = re.sub(r"[\s-]", "", str(config.get("card_number") or ""))
+    card_cvc = str(config.get("card_cvc") or "").strip()
+    if not card_number or not card_cvc:
+        raise PaymentsPageStateError("付款配置缺少卡号或 CVC")
+    try:
+        month = int(config["expiry_month"])
+        year = int(config["expiry_year"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise PaymentsPageStateError("付款配置缺少有效的卡片有效期") from exc
+
+    country = str(config.get("country") or "US").upper()
+    state_code = str(config.get("state") or "").upper()
+    cardholder = str(config.get("cardholder_name") or "").strip()
+
+    card_form[2] = month
+    card_form[3] = year
+    card_form[5] = card_number[-4:]
+    card_form[8] = cardholder
+    _apply_postal_address(address_entry, config, country=country, state_code=state_code)
+    card_form[11] = _normalize_legal_doc_data(card_form[11], country)
+
+    if customer_form is not None:
+        if len(customer_form) > 3:
+            legal_address = _extract_postal_address(customer_form[3])
+            if legal_address is not None:
+                _apply_postal_address(
+                    legal_address, config, country=country, state_code=state_code
+                )
+        if len(customer_form) > 4 and isinstance(customer_form[4], str):
+            customer_form[4] = country
+
+    fields[f"{secure_prefix}.0"] = card_number
+    fields[f"{secure_prefix}.1"] = card_cvc
+    fields["msg"] = json.dumps(msg, ensure_ascii=False, separators=(",", ":"))
     return fields
 
 
@@ -781,13 +987,24 @@ def fetch_payments_region_by_cookies(
         client_kwargs["proxy"] = proxy
 
     try:
+        check_active_cancel()
         with httpx.Client(**client_kwargs) as client:
-            response = client.get(f"{PAYMENTS_BASE_URL}{PAYMENTS_SETTINGS_PATH}?hl=en")
+            unregister = register_httpx_client_cancel(client)
+            try:
+                response = client.get(f"{PAYMENTS_BASE_URL}{PAYMENTS_SETTINGS_PATH}?hl=en")
+            finally:
+                unregister()
+    except CancelledError:
+        raise
     except httpx.RequestError as exc:
+        check_active_cancel()
         return PaymentsRegionProbeResult(
             status="error",
             message=f"请求 Payments 失败: {exc}",
         )
+    except Exception:
+        check_active_cancel()
+        raise
 
     if response.status_code >= 400:
         return PaymentsRegionProbeResult(
@@ -820,29 +1037,46 @@ class PaymentsAPI:
                 "X-Requested-With": "XMLHttpRequest",
             },
         )
+        self._unregister_cancel = register_httpx_client_cancel(self.client)
 
     def __enter__(self) -> PaymentsAPI:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        unreg = getattr(self, "_unregister_cancel", None)
+        if callable(unreg):
+            self._unregister_cancel = None
+            unreg()
         self.client.close()
 
     def replay(self, captured: CapturedRequest, *, referer: str = "") -> httpx.Response:
         headers = dict(captured.headers)
+        # 请求体可能已由协议层重建；长度、Host 与 Cookie 必须由 httpx 按本次
+        # 请求重新计算/注入，不能沿用浏览器捕获时的旧值。
+        for key in tuple(headers):
+            if key.lower() in {"content-length", "host", "cookie"}:
+                headers.pop(key, None)
         lower_keys = {key.lower() for key in headers}
         if "content-type" not in lower_keys:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         if referer and "referer" not in lower_keys:
             headers["Referer"] = referer
         try:
+            check_active_cancel()
             response = self.client.request(
                 captured.method,
                 captured.url,
                 content=captured.body.encode("utf-8"),
                 headers=headers,
             )
+        except CancelledError:
+            raise
         except httpx.RequestError as exc:
+            check_active_cancel()
             raise PaymentsProtocolError(f"Payments 协议请求失败: {exc}") from exc
+        except Exception:
+            check_active_cancel()
+            raise
         final_url = str(response.url).casefold()
         if (
             "accounts.google.com" in final_url
@@ -878,6 +1112,7 @@ __all__ = [
     "build_instrument_payload",
     "build_wipeout_submit_url",
     "cookie_jar_from_records",
+    "describe_captured_instrument_structure",
     "extract_authuser",
     "fetch_payments_region_by_cookies",
     "format_payments_profile_id",
@@ -886,4 +1121,6 @@ __all__ = [
     "parse_save_response",
     "parse_settings_html",
     "parse_settings_text",
+    "rebuild_close_payload",
+    "rebuild_instrument_payload",
 ]

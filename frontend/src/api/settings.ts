@@ -13,7 +13,13 @@ export interface Settings {
   card_zip: string;
   cliproxy_base_url: string;
   cliproxy_api_key: string;
+  max_concurrent_browsers: number;
+  browser_idle_timeout_minutes: number;
+  browser_manual_wait_minutes: number;
+  browser_max_rss_mb: number;
 }
+
+export type SystemSettings = Settings;
 
 /** 获取系统设置 */
 export const getSettings = () =>

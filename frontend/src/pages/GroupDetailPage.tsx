@@ -161,7 +161,7 @@ const GroupDetailPage: React.FC = () => {
             }
           />
         </Tooltip>
-        <Tooltip title={controller.masked ? '显示邮箱' : '隐藏邮箱'}>
+        <Tooltip title={controller.masked ? '显示邮箱与新密码' : '隐藏邮箱与新密码'}>
           <Button
             type="text"
             icon={controller.masked ? <EyeInvisibleOutlined /> : <EyeOutlined />}
@@ -213,6 +213,7 @@ const GroupDetailPage: React.FC = () => {
           }
           onOpenRemoteDesktop={controller.handleOpenRemoteDesktop}
           onResumeLogin={controller.handleResumeLogin}
+          onCancelOperation={controller.handleCancelOperation}
         />
       </div>
 

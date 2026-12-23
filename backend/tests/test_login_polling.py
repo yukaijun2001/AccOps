@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from services.browser import _wait_for_login_success
+from services.browser import (
+    _is_account_chooser_url,
+    _is_myaccount_interstitial_url,
+    _wait_for_login_success,
+)
 
 
 @dataclass
@@ -103,3 +107,57 @@ def test_login_success_uses_avatar_fallback_after_timeout():
     ], avatar=True)
 
     assert _wait_for_login_success(page, "target@example.com", timeout=0) is True
+
+
+def test_login_success_rejects_selfie_interstitial_even_with_email_and_avatar():
+    page = _FakePage([
+        _LoginState(
+            "https://myaccount.google.com/verification/selfie/precollection"
+            "?ef=2&immf=false&hl=en&next=https://accounts.google.com/ServiceLogin&pli=1",
+            "<div>Add a selfie for sign-in testuser@gmail.com Not now</div>",
+        ),
+    ], avatar=True)
+
+    assert _wait_for_login_success(page, "test.user@gmail.com", timeout=0) is False
+
+
+def test_login_success_accepts_signinoptions_password_page():
+    page = _FakePage([
+        _LoginState(
+            "https://myaccount.google.com/signinoptions/password?hl=en",
+            "<meta content='target@example.com'>",
+        ),
+    ])
+
+    assert _wait_for_login_success(page, "target@example.com", timeout=0) is True
+
+
+def test_account_chooser_query_does_not_masquerade_as_myaccount_interstitial():
+    url = (
+        "https://accounts.google.com/v3/signin/accountchooser"
+        "?authuser=0"
+        "&continue=https://myaccount.google.com/signinoptions/password%3Fhl%3Den"
+        "&followup=https://myaccount.google.com/signinoptions/password%3Fhl%3Den"
+        "&flowName=GlifWebSignIn&flowEntry=ServiceLogin"
+    )
+
+    assert _is_myaccount_interstitial_url(url) is False
+    assert _is_account_chooser_url(url) is True
+
+    page = _FakePage([
+        _LoginState(
+            url,
+            "<div data-identifier='testuser@gmail.com'>Signed out</div>",
+        ),
+    ], avatar=True)
+    assert _wait_for_login_success(page, "test.user@gmail.com", timeout=0) is False
+
+
+def test_real_myaccount_selfie_page_is_still_an_interstitial():
+    url = (
+        "https://myaccount.google.com/verification/selfie/precollection"
+        "?next=https://accounts.google.com/ServiceLogin"
+    )
+
+    assert _is_myaccount_interstitial_url(url) is True
+    assert _is_account_chooser_url(url) is False

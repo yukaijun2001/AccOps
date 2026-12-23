@@ -24,6 +24,8 @@ export interface Account {
   id: number;
   email: string;
   password: string;
+  new_password?: string;
+  password_changed_at?: string | null;
   recovery_email?: string;
   totp_secret?: string;
   family_group_id?: number;

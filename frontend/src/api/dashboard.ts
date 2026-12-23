@@ -1,5 +1,6 @@
 /** 仪表盘 API */
 import client, { API_PREFIX } from './client';
+import type { BrowserInstanceState, ContainerMemorySnapshot } from './browser';
 
 export interface DashboardSubscriptionBreakdown {
   ultra: number;
@@ -70,7 +71,7 @@ export interface DashboardRecentJob {
   account_email: string;
   action: string;
   op_key: string;
-  status: 'running' | 'completed' | 'failed' | 'cancelled' | string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
   started_at: string | null;
   finished_at: string | null;
   duration_ms: number;
@@ -84,6 +85,29 @@ export interface DashboardRuntimeSummary {
   running_browser_accounts: DashboardRunningBrowserAccount[];
   running_jobs: number;
   recent_jobs: DashboardRecentJob[];
+}
+
+export interface DashboardBrowserInstance {
+  profile_id: number;
+  account_id: number | null;
+  email: string;
+  state: BrowserInstanceState | string;
+  rss_mb: number;
+  idle_seconds: number;
+  task_count: number;
+  manual_reason: string;
+}
+
+export interface DashboardResourcesSummary {
+  max_concurrent_browsers: number;
+  running_browsers: number;
+  launching_browsers: number;
+  busy_browsers: number;
+  waiting_manual_browsers: number;
+  idle_browsers: number;
+  queued_jobs: number;
+  browser_instances: DashboardBrowserInstance[];
+  memory: Partial<ContainerMemorySnapshot>;
 }
 
 export interface DashboardAlertSample {
@@ -147,6 +171,7 @@ export interface DashboardStats {
   payments_summary: DashboardPaymentsSummary;
   groups_summary: DashboardGroupsSummary;
   runtime_summary: DashboardRuntimeSummary;
+  resources_summary?: DashboardResourcesSummary;
   alerts: DashboardAlert[];
   sms_summary: DashboardSmsSummary;
 }

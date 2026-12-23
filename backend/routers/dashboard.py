@@ -152,6 +152,79 @@ def _collect_runtime_summary(
     }
 
 
+def _collect_resources_summary(
+    db: Session,
+    accounts_by_id: dict[int, Account],
+) -> dict[str, Any]:
+    """采集浏览器并发池配额、各实例状态/RSS、排队任务数与容器真实内存水位。"""
+    try:
+        pool = browser_manager.get_pool_summary()
+    except Exception:
+        pool = {
+            "running_count": 0,
+            "launching_count": 0,
+            "max_concurrent": 3,
+            "busy_count": 0,
+            "waiting_manual_count": 0,
+            "idle_count": 0,
+            "instances": [],
+            "memory": {
+                "available": False,
+                "source": "unavailable",
+                "used_mb": 0.0,
+                "raw_used_mb": 0.0,
+                "limit_mb": 0.0,
+                "available_mb": 0.0,
+                "usage_percent": 0.0,
+                "pressure_level": "normal",
+            },
+        }
+
+    instances = list(pool.get("instances") or [])
+    profile_ids = [item["profile_id"] for item in instances if item.get("profile_id") is not None]
+    profiles_by_id: dict[int, BrowserProfile] = {}
+    if profile_ids:
+        profiles = db.query(BrowserProfile).filter(BrowserProfile.id.in_(profile_ids)).all()
+        profiles_by_id = {p.id: p for p in profiles}
+
+    enriched_instances: list[dict[str, Any]] = []
+    for item in instances:
+        pid = item.get("profile_id")
+        profile = profiles_by_id.get(pid) if pid is not None else None
+        acct_id = item.get("account_id") or (profile.account_id if profile else None)
+        acct = accounts_by_id.get(acct_id) if acct_id is not None else None
+        enriched_instances.append(
+            {
+                "profile_id": pid,
+                "account_id": acct_id,
+                "email": acct.email if acct else (profile.name if profile else f"Profile #{pid}"),
+                "state": item.get("state", "idle"),
+                "rss_mb": item.get("rss_mb", 0.0),
+                "idle_seconds": item.get("idle_seconds", 0),
+                "task_count": item.get("task_count", 0),
+                "manual_reason": item.get("manual_reason", ""),
+            }
+        )
+
+    try:
+        raw_jobs = automation_job_manager.list_jobs()
+    except Exception:
+        raw_jobs = []
+    queued_jobs = sum(1 for j in raw_jobs if j.get("status") == "queued")
+
+    return {
+        "max_concurrent_browsers": int(pool.get("max_concurrent") or 3),
+        "running_browsers": int(pool.get("running_count") or 0),
+        "launching_browsers": int(pool.get("launching_count") or 0),
+        "busy_browsers": int(pool.get("busy_count") or 0),
+        "waiting_manual_browsers": int(pool.get("waiting_manual_count") or 0),
+        "idle_browsers": int(pool.get("idle_count") or 0),
+        "queued_jobs": queued_jobs,
+        "browser_instances": enriched_instances,
+        "memory": pool.get("memory") or {},
+    }
+
+
 def _effective_region(
     acct: Account,
     pp: PaymentProfile | None,
@@ -568,6 +641,7 @@ async def get_stats(db: Session = Depends(get_db)):
     today = datetime.now(UTC).date()
     alerts = _build_alerts(accounts, payments_by_account, today)
     runtime_summary = _collect_runtime_summary(db, accounts_by_id)
+    resources_summary = _collect_resources_summary(db, accounts_by_id)
 
     sms_items = [
         {
@@ -624,6 +698,7 @@ async def get_stats(db: Session = Depends(get_db)):
             "items": group_items[:8],
         },
         "runtime_summary": runtime_summary,
+        "resources_summary": resources_summary,
         "alerts": alerts,
         "sms_summary": {
             "provider_count": len(sms_items),

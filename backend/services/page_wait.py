@@ -18,6 +18,14 @@ from collections.abc import Callable
 from functools import wraps
 from typing import TypeVar
 
+from services.cancellation import (
+    CancelledError,
+    check_active_cancel,
+    get_active_cancel_token,
+    register_page_cancel_hook,
+    sleep_active_cancel,
+)
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -30,12 +38,14 @@ try:
         PageDisconnectedError,
     )
     _DP_REFRESH_ERRORS = (ElementLostError, ContextLostError, PageDisconnectedError)
+    _DP_DISCONNECTED_ERRORS = (PageDisconnectedError,)
 except ImportError:
     logger.warning(
         "DrissionPage error types not available; "
         "refresh detection falls back to string matching"
     )
     _DP_REFRESH_ERRORS = ()
+    _DP_DISCONNECTED_ERRORS = ()
 
 # DrissionPage 页面刷新/元素不可用异常的关键词 (兜底字符串匹配)
 _REFRESH_KEYWORDS = (
@@ -66,6 +76,42 @@ def is_refresh_error(exc: Exception) -> bool:
     return any(kw in msg for kw in _REFRESH_KEYWORDS)
 
 
+def is_disconnected_error(exc: Exception) -> bool:
+    """判断异常是否为 DrissionPage 页面/标签页断连错误。"""
+    if _DP_DISCONNECTED_ERRORS and isinstance(exc, _DP_DISCONNECTED_ERRORS):
+        return True
+    msg = str(exc).lower()
+    return "connection to the page has been disconnected" in msg or "page has been disconnected" in msg
+
+
+def is_page_tab_dead(page) -> bool:
+    """判断 page 绑定的标签页是否已关闭或永久断连（区分短暂页面刷新）。"""
+    if page is None:
+        return True
+    try:
+        tab_id = getattr(page, "tab_id", None)
+        tab_ids = getattr(page, "tab_ids", None)
+        if (
+            isinstance(tab_id, str)
+            and tab_id
+            and isinstance(tab_ids, (list, tuple, set))
+            and tab_id not in tab_ids
+        ):
+            return True
+    except Exception as exc:
+        if is_disconnected_error(exc):
+            return True
+    try:
+        states = getattr(page, "states", None)
+        if states is not None and hasattr(states, "is_alive"):
+            if states.is_alive is False:
+                return True
+    except Exception as exc:
+        if is_disconnected_error(exc):
+            return True
+    return False
+
+
 # 向后兼容别名 (外部模块可能引用旧名)
 _is_refresh_error = is_refresh_error
 
@@ -87,12 +133,14 @@ def wait_page_stable(page, timeout: float = PAGE_STABLE_TIMEOUT,
         True = 页面已稳定, False = 超时或异常
     """
     deadline = time.monotonic() + timeout
+    disconnect_hits = 0
 
     while time.monotonic() < deadline:
+        check_active_cancel()
         try:
             state = page.run_js("return document.readyState")
             if state == "complete":
-                time.sleep(_POST_READY_BUFFER)
+                sleep_active_cancel(_POST_READY_BUFFER)
                 # 健全检查: 确认页面不是浏览器错误页
                 try:
                     url = page.url
@@ -101,16 +149,26 @@ def wait_page_stable(page, timeout: float = PAGE_STABLE_TIMEOUT,
                             "wait_page_stable: suspicious URL after stabilization: %s",
                             url[:100],
                         )
+                except CancelledError:
+                    raise
                 except Exception:
                     pass
                 return True
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel()
+            if is_disconnected_error(e):
+                disconnect_hits += 1
+                if is_page_tab_dead(page) or disconnect_hits >= 2:
+                    logger.warning("wait_page_stable: 页面标签已关闭或连接断开，停止等待")
+                    return False
             if is_refresh_error(e):
                 logger.debug("页面刷新中, 继续等待...")
             else:
                 logger.warning(f"wait_page_stable 异常: {e}")
                 return False
-        time.sleep(check_interval)
+        sleep_active_cancel(check_interval)
 
     logger.warning(f"wait_page_stable 超时 ({timeout}s)")
     return False
@@ -131,22 +189,37 @@ def safe_navigate(page, url: str, timeout: float = PAGE_STABLE_TIMEOUT,
     Returns:
         True = 导航成功且页面稳定
     """
+    check_active_cancel()
     start = time.monotonic()
+    nav_timeout = max(5.0, float(timeout)) if timeout else float(PAGE_STABLE_TIMEOUT)
+    unregister = register_page_cancel_hook(page)
     try:
-        page.get(url)
+        try:
+            page.get(url, retry=0, timeout=nav_timeout)
+        except TypeError:
+            page.get(url)
+    except CancelledError:
+        raise
     except Exception as e:
+        check_active_cancel()
+        if is_disconnected_error(e) and is_page_tab_dead(page):
+            logger.warning("safe_navigate: 页面标签已关闭或连接断开，中止导航: %s", url)
+            return False
         if is_refresh_error(e):
             logger.debug(f"导航触发页面刷新: {url}")
         else:
             logger.warning(f"导航异常: {url} - {e}")
+    finally:
+        unregister()
 
+    check_active_cancel()
     result = wait_page_stable(page, timeout=timeout)
 
     # 确保至少等了 min_wait (Google 页面的 c-wiz 组件需要 JS 初始化)
     elapsed = time.monotonic() - start
     remaining = min_wait - elapsed
     if remaining > 0:
-        time.sleep(remaining)
+        sleep_active_cancel(remaining)
 
     return result
 
@@ -167,14 +240,34 @@ def safe_ele(page, selector: str, timeout: float = 10,
         元素对象, 或 None
     """
     for attempt in range(retries):
+        check_active_cancel()
         try:
+            token = get_active_cancel_token()
+            if token is not None and float(timeout) > 0.5:
+                deadline = time.monotonic() + float(timeout)
+                last_ele = None
+                while True:
+                    token.check()
+                    slice_timeout = min(0.5, max(0.05, deadline - time.monotonic()))
+                    last_ele = page.ele(selector, timeout=slice_timeout)
+                    if last_ele:
+                        return last_ele
+                    token.check()
+                    if time.monotonic() >= deadline:
+                        return last_ele
             ele = page.ele(selector, timeout=timeout)
             return ele
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel()
+            if is_disconnected_error(e) and is_page_tab_dead(page):
+                logger.warning("查找元素时页面标签已关闭或连接断开，立即退出: %s", selector)
+                return None
             if is_refresh_error(e) and attempt < retries - 1:
                 logger.debug(f"查找元素被页面刷新打断 (尝试 {attempt + 1}/{retries}): {selector}")
                 wait_page_stable(page, timeout=5)
-                time.sleep(retry_delay)
+                sleep_active_cancel(retry_delay)
             else:
                 if is_refresh_error(e):
                     logger.warning(f"查找元素因页面刷新失败 (已重试 {retries} 次): {selector}")
@@ -205,10 +298,38 @@ def safe_click(ele, retries: int = DEFAULT_RETRIES,
     current_ele = ele
 
     for attempt in range(retries):
+        check_active_cancel()
         try:
-            current_ele.click()
-            return True
+            click_res = current_ele.click()
+            if click_res is not False:
+                return True
+            if attempt < retries - 1:
+                logger.debug(
+                    f"点击返回 False，等待元素稳定后重试 (尝试 {attempt + 1}/{retries})"
+                )
+                if page:
+                    wait_page_stable(page, timeout=5)
+                    loc = _extract_selector(ele)
+                    if loc:
+                        refreshed = safe_ele(page, loc, timeout=3, retries=1)
+                        if refreshed:
+                            current_ele = refreshed
+                sleep_active_cancel(retry_delay)
+                continue
+            try:
+                if current_ele.click(by_js=True) is not False:
+                    return True
+            except TypeError:
+                pass
+            logger.warning(f"点击元素返回 False (已重试 {retries} 次)")
+            return False
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel()
+            if is_disconnected_error(e) and page is not None and is_page_tab_dead(page):
+                logger.warning("点击元素时页面标签已关闭或连接断开，立即退出")
+                return False
             if is_refresh_error(e) and attempt < retries - 1:
                 logger.debug(f"点击被页面刷新打断 (尝试 {attempt + 1}/{retries})")
                 if page:
@@ -220,7 +341,7 @@ def safe_click(ele, retries: int = DEFAULT_RETRIES,
                         if refreshed:
                             current_ele = refreshed
                             continue
-                time.sleep(retry_delay)
+                sleep_active_cancel(retry_delay)
             else:
                 if is_refresh_error(e):
                     logger.warning(f"点击因页面刷新失败 (已重试 {retries} 次)")
@@ -253,12 +374,19 @@ def safe_input(ele, text: str, retries: int = DEFAULT_RETRIES,
     current_ele = ele
 
     for attempt in range(retries):
+        check_active_cancel()
         try:
             if clear_first:
                 current_ele.clear()
             current_ele.input(text)
             return True
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel()
+            if is_disconnected_error(e) and page is not None and is_page_tab_dead(page):
+                logger.warning("输入内容时页面标签已关闭或连接断开，立即退出")
+                return False
             if is_refresh_error(e) and attempt < retries - 1:
                 logger.debug(f"输入被页面刷新打断 (尝试 {attempt + 1}/{retries})")
                 if page:
@@ -269,7 +397,7 @@ def safe_input(ele, text: str, retries: int = DEFAULT_RETRIES,
                         if refreshed:
                             current_ele = refreshed
                             continue
-                time.sleep(retry_delay)
+                sleep_active_cancel(retry_delay)
             else:
                 if is_refresh_error(e):
                     logger.warning(f"输入因页面刷新失败 (已重试 {retries} 次)")
@@ -310,16 +438,22 @@ def safe_url(page, retries: int = DEFAULT_RETRIES,
         当前页面 URL
     """
     for attempt in range(retries):
+        check_active_cancel()
         try:
             return page.url
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel()
+            if is_disconnected_error(e) and is_page_tab_dead(page):
+                raise
             if is_refresh_error(e) and attempt < retries - 1:
                 logger.debug(
                     "safe_url: refresh error (attempt %d/%d), waiting...",
                     attempt + 1, retries,
                 )
                 wait_page_stable(page, timeout=5)
-                time.sleep(retry_delay)
+                sleep_active_cancel(retry_delay)
                 continue
             raise
     # 理论上不可达 (循环体必定 return 或 raise)
@@ -364,16 +498,20 @@ def retry_on_refresh(func: Callable[..., T] | None = None, *,
         @wraps(fn)
         def wrapper(*args, **kwargs) -> T:
             for attempt in range(retries):
+                check_active_cancel()
                 try:
                     return fn(*args, **kwargs)
+                except CancelledError:
+                    raise
                 except Exception as e:
+                    check_active_cancel()
                     if is_refresh_error(e) and attempt < retries - 1:
                         logger.info(
                             f"{fn.__name__} 被页面刷新打断 "
                             f"(尝试 {attempt + 1}/{retries}), "
                             f"{delay}s 后重试..."
                         )
-                        time.sleep(delay)
+                        sleep_active_cancel(delay)
                     else:
                         raise
             # 理论上不可达 (retries >= 1 时循环体必定 return 或 raise)

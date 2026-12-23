@@ -5,7 +5,14 @@ import logging
 
 from core.parsing import normalize_email
 from services.automation.core._shared import get_profile_id_from_page
-from services.automation.types import AutomationResult, ErrorCode, StepTracker
+from services.automation.types import (
+    AutomationResult,
+    CancelledError,
+    ErrorCode,
+    StepTracker,
+    check_active_cancel,
+    get_active_cancel_token,
+)
 from services.browser import browser_manager, get_rapt_sync
 from services.family_api import (
     FamilyAPI,
@@ -21,8 +28,14 @@ logger = logging.getLogger(__name__)
 
 def _check_cancelled(tracker: StepTracker, cancel_token) -> AutomationResult | None:
     """若已被取消, 返回带 cancelled 标记的失败结果, 否则返回 None。"""
-    if cancel_token is not None and cancel_token.is_cancelled:
-        return tracker.result(False, "操作已被取消", step="cancelled")
+    token = cancel_token if cancel_token is not None else get_active_cancel_token()
+    if token is not None and token.is_cancelled:
+        return tracker.result(
+            False,
+            "操作已被取消",
+            step="cancelled",
+            error_code=ErrorCode.CANCELLED,
+        )
     return None
 
 
@@ -56,11 +69,14 @@ def create_family_group_sync(page, on_step=None, cancel_token=None) -> Automatio
                 return tracker.result(True, "家庭组创建成功")
             else:
                 return tracker.result(False, "家庭组创建失败", step="create", error_code=ErrorCode.RPC_ERROR)
+    except CancelledError:
+        raise
     except TokenError as e:
         return tracker.result(False, str(e), step="auth_expired", error_code=ErrorCode.COOKIES_EXPIRED)
     except RPCError as e:
         return tracker.result(False, str(e), step="rpc", error_code=ErrorCode.RPC_ERROR)
     except Exception as e:
+        check_active_cancel(cancel_token)
         return tracker.result(False, f"异常: {e}", step="error")
 
 
@@ -123,6 +139,8 @@ def send_family_invite_sync(page, invite_email: str, on_step=None, cancel_token=
                     extra=extra,
                     error_code=ErrorCode.RPC_ERROR,
                 )
+    except CancelledError:
+        raise
     except TokenError as e:
         return tracker.result(
             False,
@@ -140,6 +158,7 @@ def send_family_invite_sync(page, invite_email: str, on_step=None, cancel_token=
             error_code=ErrorCode.RPC_ERROR,
         )
     except Exception as e:
+        check_active_cancel(cancel_token)
         return tracker.result(
             False,
             f"异常: {e}",
@@ -167,6 +186,8 @@ def accept_family_invite_sync(page, on_step=None, cancel_token=None) -> Automati
             else:
                 error = result.get("error", "接受邀请失败")
                 return tracker.result(False, error, step="accept")
+    except CancelledError:
+        raise
     except NoInvitationError:
         return tracker.result(False, "没有待接受的邀请", step="no_invite", error_code=ErrorCode.NO_INVITATION)
     except FamilyRegionMismatchError:
@@ -188,6 +209,7 @@ def accept_family_invite_sync(page, on_step=None, cancel_token=None) -> Automati
     except RPCError as e:
         return tracker.result(False, str(e), step="rpc", error_code=ErrorCode.RPC_ERROR)
     except Exception as e:
+        check_active_cancel(cancel_token)
         return tracker.result(False, f"异常: {e}", step="error")
 
 
@@ -256,11 +278,14 @@ def remove_family_member_sync(page, member_email: str, password: str = "",
                 return tracker.result(True, f"已移除成员: {member_email}")
             else:
                 return tracker.result(False, f"移除成员失败: {member_email}", step="remove")
+    except CancelledError:
+        raise
     except TokenError as e:
         return tracker.result(False, str(e), step="auth_expired", error_code=ErrorCode.COOKIES_EXPIRED)
     except RPCError as e:
         return tracker.result(False, str(e), step="rpc", error_code=ErrorCode.RPC_ERROR)
     except Exception as e:
+        check_active_cancel(cancel_token)
         return tracker.result(False, f"异常: {e}", step="error")
 
 
@@ -309,9 +334,12 @@ def leave_family_group_sync(page, password: str = "", totp_secret: str = "",
                 return tracker.result(True, f"{action}成功")
             else:
                 return tracker.result(False, f"{action}失败", step="leave_delete")
+    except CancelledError:
+        raise
     except TokenError as e:
         return tracker.result(False, str(e), step="auth_expired", error_code=ErrorCode.COOKIES_EXPIRED)
     except RPCError as e:
         return tracker.result(False, str(e), step="rpc", error_code=ErrorCode.RPC_ERROR)
     except Exception as e:
+        check_active_cancel(cancel_token)
         return tracker.result(False, f"异常: {e}", step="error")

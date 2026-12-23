@@ -12,8 +12,10 @@ import { config } from '@/config'
 import { cancelAutomationJob, getAutomationJobs } from '@/api/automation'
 import {
   createAccountOpState,
+  isAutomationJobActive,
   jobSnapshotToOpState,
   mergeAutomationStep,
+  removeAccountOpState,
   updateAccountOpState,
   type AccountOpState,
   type AutomationJobSnapshot,
@@ -47,7 +49,17 @@ interface WsConnection {
 }
 
 function appendStep(current: AccountOpState, step: StepMsg): AccountOpState {
-  return { ...current, steps: mergeAutomationStep(current.steps, step) }
+  const nextSteps = mergeAutomationStep(current.steps, step)
+  if (step.name === '取消操作') {
+    return { ...current, cancelling: true, steps: nextSteps }
+  }
+  if (step.name === '任务排队中') {
+    return { ...current, queued: true, steps: nextSteps }
+  }
+  if (current.queued) {
+    return { ...current, queued: false, steps: nextSteps }
+  }
+  return { ...current, steps: nextSteps }
 }
 
 function parseSnapshotMessage(data: StepMsg, fallbackAccountId: number, fallbackOpKey: string): AutomationJobSnapshot {
@@ -57,7 +69,9 @@ function parseSnapshotMessage(data: StepMsg, fallbackAccountId: number, fallback
     account_id: data.account_id ?? fallbackAccountId,
     action: data.action ?? fallbackOpKey,
     op_key: data.op_key ?? data.action ?? fallbackOpKey,
+    slot_type: data.slot_type,
     status,
+    cancelling: data.cancelling,
     steps: Array.isArray(data.steps) ? data.steps : [],
     result: data.result ?? null,
     started_at: data.started_at ?? 0,
@@ -68,10 +82,16 @@ function parseSnapshotMessage(data: StepMsg, fallbackAccountId: number, fallback
 export function AutomationProvider({ children }: { children: ReactNode }) {
   const { message: msg } = App.useApp()
   const [opStates, setOpStates] = useState<Record<number, AccountOpState>>({})
+  const opStatesRef = useRef<Record<number, AccountOpState>>({})
   const connectionsRef = useRef<Map<number, WsConnection>>(new Map())
   const reconnectTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map())
+  const execGenRef = useRef<Map<number, number>>(new Map())
   const unmountingRef = useRef(false)
   const listenersRef = useRef<Set<AutomationEventHandlers>>(new Set())
+
+  useEffect(() => {
+    opStatesRef.current = opStates
+  }, [opStates])
 
   useEffect(() => {
     unmountingRef.current = false
@@ -128,17 +148,23 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
     (accountId: number, trackKey: string, data: StepMsg) => {
       const success = data.success ?? false
       const message = data.message ?? (success ? DEFAULT_SUCCESS_MSG : DEFAULT_FAIL_MSG)
+      const errorCode = data.error_code ?? null
       patchOpState(accountId, {
         runningOpKey: null,
         lastOpKey: trackKey,
+        queued: false,
+        cancelling: false,
         resultMsg: message,
         resultSuccess: success,
-        resultErrorCode: data.error_code ?? null,
+        resultErrorCode: errorCode,
         resultExtra: data.extra ?? null,
       })
       if (success) {
         msg.success(message)
         fanOut('onSuccess', (fn) => fn(trackKey, message, accountId))
+      } else if (errorCode === 'cancelled') {
+        msg.info(message)
+        fanOut('onFail', (fn) => fn(trackKey, message, accountId))
       } else {
         msg.warning(message)
         fanOut('onFail', (fn) => fn(trackKey, message, accountId))
@@ -152,6 +178,8 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
       patchOpState(accountId, {
         runningOpKey: null,
         lastOpKey: trackKey,
+        queued: false,
+        cancelling: false,
         resultMsg: message,
         resultSuccess: false,
         resultErrorCode: null,
@@ -178,7 +206,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
           ...previous,
           [accountId]: nextState,
         }))
-        if (snapshot.status !== 'running') {
+        if (!isAutomationJobActive(snapshot.status)) {
           conn.settled = true
           if (snapshot.result) {
             if (snapshot.result.type === 'error') {
@@ -200,7 +228,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
       }
       if (data.type === 'noop') {
         conn.settled = true
-        patchOpState(accountId, { runningOpKey: null })
+        patchOpState(accountId, { runningOpKey: null, queued: false, cancelling: false })
         conn.ws.close()
         if (connectionsRef.current.get(accountId) === conn) {
           connectionsRef.current.delete(accountId)
@@ -232,6 +260,19 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
       reconnectTimersRef.current.delete(accountId)
     }
   }, [])
+
+  const closeConnection = useCallback(
+    (accountId: number) => {
+      clearReconnectTimer(accountId)
+      const conn = connectionsRef.current.get(accountId)
+      if (conn) {
+        conn.settled = true
+        conn.ws.close()
+        connectionsRef.current.delete(accountId)
+      }
+    },
+    [clearReconnectTimer],
+  )
 
   const subscribeJob = useCallback(
     (accountId: number, trackKey: string, jobId?: string, attempt = 0) => {
@@ -321,7 +362,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
           return next
         })
         for (const job of data.jobs) {
-          if (job.status === 'running' && !connectionsRef.current.has(job.account_id)) {
+          if (isAutomationJobActive(job.status) && !connectionsRef.current.has(job.account_id)) {
             subscribeJob(job.account_id, job.op_key || job.action, job.job_id)
           }
         }
@@ -336,6 +377,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
 
   const execute = useCallback(
     (accountId: number, action: string, extra: Record<string, string> = {}, opKey?: string) => {
+      execGenRef.current.set(accountId, (execGenRef.current.get(accountId) ?? 0) + 1)
       clearReconnectTimer(accountId)
       const existing = connectionsRef.current.get(accountId)
       if (existing) {
@@ -400,38 +442,197 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
     [clearReconnectTimer, dispatchWsMessage, handleErrorMessage, subscribeJob],
   )
 
-  const cancel = useCallback((accountId?: number) => {
-    if (accountId !== undefined) {
-      const conn = connectionsRef.current.get(accountId)
-      if (conn && conn.ws.readyState === WebSocket.OPEN) {
-        conn.ws.send(JSON.stringify({ action: 'cancel' }))
+  const reconcileAccountsFromServer = useCallback(
+    async (accountIds: number[], expectedGens: Map<number, number>) => {
+      if (accountIds.length === 0 || unmountingRef.current) return
+      try {
+        const { data } = await getAutomationJobs()
+        if (unmountingRef.current) return
+        const jobsByAccount = new Map<number, AutomationJobSnapshot>()
+        for (const job of data?.jobs ?? []) {
+          jobsByAccount.set(job.account_id, job)
+        }
+
+        setOpStates((previous) => {
+          let next: Record<number, AccountOpState> | null = null
+          for (const id of accountIds) {
+            if ((execGenRef.current.get(id) ?? 0) !== (expectedGens.get(id) ?? 0)) {
+              continue
+            }
+            const snapshot = jobsByAccount.get(id)
+            if (snapshot) {
+              if (!next) next = { ...previous }
+              next[id] = jobSnapshotToOpState(snapshot)
+            } else {
+              const current = previous[id]
+              if (current && (current.runningOpKey || current.queued || current.cancelling)) {
+                if (!next) next = { ...previous }
+                next[id] = {
+                  ...current,
+                  runningOpKey: null,
+                  queued: false,
+                  cancelling: false,
+                }
+              }
+            }
+          }
+          return next ?? previous
+        })
+
+        for (const id of accountIds) {
+          if ((execGenRef.current.get(id) ?? 0) !== (expectedGens.get(id) ?? 0)) {
+            continue
+          }
+          const snapshot = jobsByAccount.get(id)
+          if (!snapshot || !isAutomationJobActive(snapshot.status)) {
+            closeConnection(id)
+          } else if (!connectionsRef.current.has(id)) {
+            subscribeJob(id, snapshot.op_key || snapshot.action, snapshot.job_id)
+          }
+        }
+      } catch {
+        if (unmountingRef.current) return
+        setOpStates((previous) => {
+          let next: Record<number, AccountOpState> | null = null
+          for (const id of accountIds) {
+            if ((execGenRef.current.get(id) ?? 0) !== (expectedGens.get(id) ?? 0)) {
+              continue
+            }
+            const current = previous[id]
+            const conn = connectionsRef.current.get(id)
+            const hasOpenWs = Boolean(conn && conn.ws.readyState === WebSocket.OPEN)
+            if (current?.cancelling && !hasOpenWs) {
+              if (!next) next = { ...previous }
+              next[id] = { ...current, cancelling: false }
+            }
+          }
+          return next ?? previous
+        })
       }
-      void cancelAutomationJob(accountId).catch(() => {})
-      return
-    }
-    const targetIds = new Set<number>()
-    for (const conn of connectionsRef.current.values()) {
-      targetIds.add(conn.accountId)
-      if (conn.ws.readyState === WebSocket.OPEN) {
-        conn.ws.send(JSON.stringify({ action: 'cancel' }))
+    },
+    [closeConnection, subscribeJob],
+  )
+
+  const cancelTargets = useCallback(
+    (targetIds: number[]) => {
+      if (targetIds.length === 0) return
+
+      const expectedGens = new Map<number, number>()
+      for (const id of targetIds) {
+        expectedGens.set(id, execGenRef.current.get(id) ?? 0)
       }
-    }
-    for (const id of targetIds) {
-      void cancelAutomationJob(id).catch(() => {})
-    }
-  }, [])
+
+      setOpStates((previous) => {
+        let next: Record<number, AccountOpState> | null = null
+        for (const id of targetIds) {
+          const current = previous[id]
+          if (current?.runningOpKey && !current.cancelling) {
+            if (!next) next = { ...previous }
+            next[id] = { ...current, cancelling: true }
+          }
+        }
+        return next ?? previous
+      })
+
+      for (const id of targetIds) {
+        const conn = connectionsRef.current.get(id)
+        if (conn && conn.ws.readyState === WebSocket.OPEN) {
+          conn.ws.send(JSON.stringify({ action: 'cancel', account_id: id }))
+        }
+      }
+
+      void Promise.all(
+        targetIds.map(async (id) => {
+          try {
+            const { data } = await cancelAutomationJob(id)
+            return { id, cancelled: Boolean(data?.cancelled), failed: false }
+          } catch {
+            return { id, cancelled: false, failed: true }
+          }
+        }),
+      ).then((results) => {
+        if (unmountingRef.current) return
+        const idsToReconcile: number[] = []
+        const failedIds: number[] = []
+        for (const item of results) {
+          if ((execGenRef.current.get(item.id) ?? 0) !== (expectedGens.get(item.id) ?? 0)) {
+            continue
+          }
+          if (item.failed) {
+            failedIds.push(item.id)
+          } else if (!item.cancelled) {
+            idsToReconcile.push(item.id)
+          }
+        }
+
+        if (failedIds.length > 0) {
+          setOpStates((previous) => {
+            let next: Record<number, AccountOpState> | null = null
+            for (const id of failedIds) {
+              const current = previous[id]
+              const conn = connectionsRef.current.get(id)
+              const hasOpenWs = Boolean(conn && conn.ws.readyState === WebSocket.OPEN)
+              if (current?.cancelling && !hasOpenWs) {
+                if (!next) next = { ...previous }
+                next[id] = { ...current, cancelling: false }
+              }
+            }
+            return next ?? previous
+          })
+        }
+
+        if (idsToReconcile.length > 0) {
+          void reconcileAccountsFromServer(idsToReconcile, expectedGens)
+        }
+      })
+    },
+    [reconcileAccountsFromServer],
+  )
+
+  const cancel = useCallback(
+    (accountId?: number) => {
+      if (accountId !== undefined) {
+        cancelTargets([accountId])
+        return
+      }
+      const targetIds = new Set<number>()
+      for (const conn of connectionsRef.current.values()) {
+        targetIds.add(conn.accountId)
+      }
+      for (const id of reconnectTimersRef.current.keys()) {
+        targetIds.add(id)
+      }
+      for (const [idKey, state] of Object.entries(opStatesRef.current)) {
+        if (state?.runningOpKey) {
+          targetIds.add(Number(idKey))
+        }
+      }
+      cancelTargets(Array.from(targetIds))
+    },
+    [cancelTargets],
+  )
 
   const resetOpState = useCallback((accountId: number, runningOpKey: string) => {
+    execGenRef.current.set(accountId, (execGenRef.current.get(accountId) ?? 0) + 1)
     setOpStates((previous) => ({
       ...previous,
       [accountId]: createAccountOpState(runningOpKey),
     }))
   }, [])
 
+  const clearOpState = useCallback(
+    (accountId: number) => {
+      execGenRef.current.set(accountId, (execGenRef.current.get(accountId) ?? 0) + 1)
+      closeConnection(accountId)
+      setOpStates((previous) => removeAccountOpState(previous, accountId))
+    },
+    [closeConnection],
+  )
+
   // control 部分稳定引用，不随 opStates 变化
   const controlValue = useMemo<AutomationControlValue>(
-    () => ({ execute, cancel, subscribe, setOpState: patchOpState, resetOpState }),
-    [execute, cancel, subscribe, patchOpState, resetOpState],
+    () => ({ execute, cancel, subscribe, setOpState: patchOpState, resetOpState, clearOpState }),
+    [execute, cancel, subscribe, patchOpState, resetOpState, clearOpState],
   )
 
   // state 部分随 opStates 变化触发订阅它的消费方重渲染

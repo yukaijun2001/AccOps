@@ -4,6 +4,7 @@ services:
       context: .
       dockerfile: docker/postgres.Dockerfile
     restart: unless-stopped
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
     environment:
       POSTGRES_DB: accops
     volumes:
@@ -28,7 +29,8 @@ services:
       dockerfile: docker/backend.Dockerfile
     restart: unless-stopped
     init: true
-    shm_size: 1gb
+    mem_limit: ${BACKEND_MEM_LIMIT:-4g}
+    shm_size: ${BACKEND_SHM_SIZE:-1gb}
     environment:
       ACCOPS_DOCKER: "1"
       BACKEND_HOST: "0.0.0.0"
@@ -62,6 +64,7 @@ services:
       context: .
       dockerfile: docker/frontend.Dockerfile
     restart: unless-stopped
+    mem_limit: ${FRONTEND_MEM_LIMIT:-256m}
     ports:
       - "127.0.0.1:${FRONTEND_PORT:-17894}:8080"
     depends_on:

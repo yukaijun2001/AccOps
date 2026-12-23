@@ -1,7 +1,7 @@
 """系统设置路由 — 通过 services.runtime_config 单一数据源读写。"""
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from deps import verify_token
 from routers.environment import settings_router
@@ -27,6 +27,10 @@ class SettingsResponse(BaseModel):
     card_zip: str
     cliproxy_base_url: str
     cliproxy_api_key: str
+    max_concurrent_browsers: int
+    browser_idle_timeout_minutes: int
+    browser_manual_wait_minutes: int
+    browser_max_rss_mb: int
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -41,6 +45,10 @@ class SettingsUpdateRequest(BaseModel):
     card_zip: str | None = None
     cliproxy_base_url: str | None = None
     cliproxy_api_key: str | None = None
+    max_concurrent_browsers: int | None = Field(default=None, ge=1, le=10)
+    browser_idle_timeout_minutes: int | None = Field(default=None, ge=0, le=120)
+    browser_manual_wait_minutes: int | None = Field(default=None, ge=5, le=120)
+    browser_max_rss_mb: int | None = Field(default=None, ge=0, le=8192)
 
 
 _BOOL_KEYS = ("debug_mode", "headless_mode", "age_verify_enabled", "auto_clean_storage")
@@ -52,6 +60,12 @@ _STR_KEYS = (
     "card_zip",
     "cliproxy_base_url",
     "cliproxy_api_key",
+)
+_INT_KEYS = (
+    "max_concurrent_browsers",
+    "browser_idle_timeout_minutes",
+    "browser_manual_wait_minutes",
+    "browser_max_rss_mb",
 )
 
 
@@ -68,6 +82,18 @@ def _build_response() -> SettingsResponse:
         card_zip=runtime_config.get_str("card_zip"),
         cliproxy_base_url=runtime_config.get_str("cliproxy_base_url"),
         cliproxy_api_key=runtime_config.get_str("cliproxy_api_key"),
+        max_concurrent_browsers=runtime_config.get_int(
+            "max_concurrent_browsers", min_value=1, max_value=10
+        ),
+        browser_idle_timeout_minutes=runtime_config.get_int(
+            "browser_idle_timeout_minutes", min_value=0, max_value=120
+        ),
+        browser_manual_wait_minutes=runtime_config.get_int(
+            "browser_manual_wait_minutes", min_value=5, max_value=120
+        ),
+        browser_max_rss_mb=runtime_config.get_int(
+            "browser_max_rss_mb", min_value=0, max_value=8192
+        ),
     )
 
 
@@ -87,4 +113,7 @@ def update_settings(req: SettingsUpdateRequest):
     for key in _STR_KEYS:
         if key in payload and payload[key] is not None:
             runtime_config.set_value(key, payload[key])
+    for key in _INT_KEYS:
+        if key in payload and payload[key] is not None:
+            runtime_config.set_value(key, str(int(payload[key])))
     return _build_response()

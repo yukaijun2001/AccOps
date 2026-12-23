@@ -192,7 +192,7 @@ def execute_credit_card_verification(page, card_number: str, card_expiry: str,
 
             # 在 iframe 中执行 JS 填写
             fill_js = f"""
-            (function() {{
+            return (function() {{
                 var labelText = '{label}';
                 var value = '{value}';
                 var input = null;
@@ -239,7 +239,7 @@ def execute_credit_card_verification(page, card_number: str, card_expiry: str,
         # Step 5: 点击 "Save and submit"
         tracker.step("提交表单", "info", "点击 Save and submit")
         submit_js = """
-        (function() {
+        return (function() {
             var btns = document.querySelectorAll('button, [role="button"]');
             for (var i = 0; i < btns.length; i++) {
                 var text = btns[i].textContent.trim().toLowerCase();
@@ -275,7 +275,7 @@ def execute_credit_card_verification(page, card_number: str, card_expiry: str,
             # iframe 内检测错误
             try:
                 error_js = """
-                (function() {
+                return (function() {
                     var text = document.body ? document.body.innerText : '';
                     var lower = text.toLowerCase();
                     if (lower.indexOf('declined') !== -1 || lower.indexOf('unable to verify') !== -1 ||

@@ -119,3 +119,98 @@ export const pruneDeadBrowsers = () =>
 
 export const forceClearAllBrowsers = () =>
   client.post<ForceClearResult>(`${BASE}/storage/force-clear`);
+
+export type MemoryPressureLevel = 'normal' | 'elevated' | 'high' | 'critical';
+export type BrowserInstanceState = 'busy' | 'waiting_manual' | 'idle';
+
+export interface ContainerMemorySnapshot {
+  available: boolean;
+  source: string;
+  used_bytes?: number;
+  raw_used_bytes?: number;
+  inactive_file_bytes?: number;
+  limit_bytes?: number;
+  available_bytes?: number;
+  used_mb: number;
+  raw_used_mb: number;
+  limit_mb: number;
+  available_mb: number;
+  usage_percent: number;
+  pressure_level: MemoryPressureLevel | string;
+}
+
+export interface BrowserPoolInstance {
+  profile_id: number;
+  account_id: number | null;
+  state: BrowserInstanceState | string;
+  pid: number | null;
+  rss_bytes: number;
+  rss_mb: number;
+  idle_seconds: number;
+  task_count: number;
+  manual_reason: string;
+}
+
+export interface BrowserPoolSummary {
+  running_count: number;
+  launching_count: number;
+  max_concurrent: number;
+  busy_count: number;
+  waiting_manual_count: number;
+  idle_count: number;
+  instances: BrowserPoolInstance[];
+  memory: ContainerMemorySnapshot;
+}
+
+export interface ReclaimIdleResult {
+  reclaimed_profile_ids: number[];
+  reclaimed_count: number;
+  reasons: Record<string, string>;
+  pruned_dead: number[];
+  trimmed_tabs: number;
+}
+
+export const getBrowserPoolSummary = () =>
+  client.get<BrowserPoolSummary>(`${BASE}/pool`);
+
+export const reclaimIdleBrowsers = () =>
+  client.post<ReclaimIdleResult>(`${BASE}/pool/reclaim-idle`);
+
+export interface BrowserTabState {
+  tab_id: string;
+  url: string;
+  title: string;
+  flow: string;
+  flow_label: string;
+  stage: string;
+  stage_label: string;
+  needs_manual: boolean;
+}
+
+export interface BrowserPageState {
+  running: boolean;
+  profile_id: number | null;
+  account_id: number | null;
+  tab_count: number;
+  active_url: string;
+  active_title: string;
+  flow: string;
+  flow_label: string;
+  stage: string;
+  stage_label: string;
+  needs_manual: boolean;
+  can_auto_resume: boolean;
+  recommended_action: string | null;
+  recommended_label: string;
+  summary: string;
+  last_action: string;
+  browser_state?: BrowserInstanceState | 'stopped' | string;
+  manual_reason?: string;
+  tabs: BrowserTabState[];
+}
+
+export const getBrowserPageState = (id: number) =>
+  client.get<BrowserPageState>(`${BASE}/${id}/page-state`);
+
+export const getAccountBrowserPageState = (accountId: number) =>
+  client.get<BrowserPageState>(`${BASE}/by-account/${accountId}/page-state`);

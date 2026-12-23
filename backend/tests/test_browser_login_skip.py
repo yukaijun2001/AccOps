@@ -82,3 +82,40 @@ def test_click_login_skip_script_returns_value():
     assert browser._click_login_skip(_CapturePage()) == "Not now"
     assert len(scripts) == 1
     assert scripts[0].lstrip().startswith("return (function(labels)")
+    assert '[jsname="LgbsSe"]' in scripts[0]
+    assert ".VfPpkd-LgbsSe" in scripts[0]
+    assert '[jsaction*="click:"]' in scripts[0]
+    assert "mousedown" in scripts[0]
+
+
+def test_account_chooser_selector_matches_saved_identity_and_multilingual_switch():
+    scripts: list[str] = []
+
+    class _CapturePage:
+        def get_frames(self):
+            return []
+
+        def run_js(self, script: str):
+            scripts.append(script)
+            return "selected"
+
+    page = _CapturePage()
+    action = browser._select_or_switch_account_on_chooser(
+        page,
+        "Test.User@gmail.com",
+    )
+
+    assert action == "selected"
+    assert '[data-identifier]' in scripts[0]
+    assert "testuser@gmail.com" in scripts[0]
+    assert "Use another account" in scripts[0]
+    assert "使用其他账号" in scripts[0]
+    assert "__ACC_" not in scripts[0]
+    assert ", false)" in scripts[0]
+
+    assert browser._select_or_switch_account_on_chooser(
+        page,
+        "Test.User@gmail.com",
+        switch_only=True,
+    ) == "selected"
+    assert ", true)" in scripts[1]

@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  App,
   Badge,
   Button,
   Card,
@@ -14,6 +15,7 @@ import {
 import {
   AlertOutlined,
   CheckCircleOutlined,
+  ClearOutlined,
   ClockCircleOutlined,
   DesktopOutlined,
   KeyOutlined,
@@ -23,20 +25,29 @@ import {
   TeamOutlined,
 } from '@ant-design/icons';
 
+import { reclaimIdleBrowsers } from '@/api';
 import type {
   DashboardAlert,
   DashboardGroupItem,
   DashboardRecentAccount,
+  DashboardResourcesSummary,
   DashboardRuntimeSummary,
 } from '@/api/dashboard';
 import type { RemoteDesktopTarget } from '@/features/browser/components/RemoteDesktopModal';
+import { formatReclaimIdleMessage } from '@/features/settings/browserPoolUtils';
+import { getErrorMessage } from '@/utils/http';
 import {
   buildAccountSearchRoute,
   formatDashboardTime,
   formatDurationMs,
+  formatIdleDuration,
+  formatMb,
+  formatMemoryUsageSummary,
   getAccountStatusMeta,
   getAutomationActionMeta,
+  getBrowserStateMeta,
   getJobStatusMeta,
+  getMemoryPressureMeta,
   getSeatUsageMeta,
   getSubscriptionMeta,
 } from './dashboardUtils';
@@ -364,27 +375,71 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
 
 interface RuntimeJobsPanelProps {
   runtime: DashboardRuntimeSummary | null;
+  resources?: DashboardResourcesSummary | null;
   loading: boolean;
   onNavigate: (path: string) => void;
   onOpenDesktop: (target?: RemoteDesktopTarget) => void;
+  onRefresh?: () => void | Promise<void>;
 }
 
 export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
   runtime,
+  resources,
   loading,
   onNavigate,
   onOpenDesktop,
+  onRefresh,
 }) => {
+  const { message } = App.useApp();
   const { token } = antTheme.useToken();
+  const [reclaiming, setReclaiming] = useState(false);
+
   const browsers = runtime?.running_browser_accounts ?? [];
+  const browserInstances = resources?.browser_instances ?? [];
   const jobs = runtime?.recent_jobs ?? [];
+  const runningBrowsers = resources?.running_browsers ?? browsers.length;
+  const maxBrowsers = resources?.max_concurrent_browsers;
+  const queuedJobs = resources?.queued_jobs ?? 0;
+  const idleBrowsers = resources?.idle_browsers ?? 0;
+  const memory = resources?.memory;
+  const memorySummaryText = formatMemoryUsageSummary(memory);
+  const pressureMeta = getMemoryPressureMeta(memory?.pressure_level);
+  const memoryPercent = memory?.available
+    ? Math.min(100, Math.max(0, Math.round(memory.usage_percent ?? 0)))
+    : 0;
+  const memoryStrokeColor =
+    pressureMeta.tone === 'critical'
+      ? token.colorError
+      : pressureMeta.tone === 'high' || pressureMeta.tone === 'elevated'
+        ? token.colorWarning
+        : token.colorSuccess;
+  const showReclaimButton = idleBrowsers > 0 || runningBrowsers > 0;
+  const showResourceStrip = Boolean(resources) || browsers.length > 0;
+
+  const handleReclaimIdle = async () => {
+    setReclaiming(true);
+    try {
+      const { data } = await reclaimIdleBrowsers();
+      const feedback = formatReclaimIdleMessage(data);
+      if (feedback.type === 'success') {
+        message.success(feedback.text);
+      } else {
+        message.info(feedback.text);
+      }
+      await onRefresh?.();
+    } catch (err) {
+      message.error(`回收失败：${getErrorMessage(err, '请稍后重试')}`);
+    } finally {
+      setReclaiming(false);
+    }
+  };
 
   return (
     <Card
       loading={loading}
       style={{ height: '100%', borderColor: token.colorBorderSecondary }}
       title={
-        <Flex align="center" gap={8}>
+        <Flex align="center" gap={8} wrap>
           <RocketOutlined style={{ color: token.colorPrimary }} />
           <span>最近后台自动化任务</span>
           {(runtime?.running_jobs ?? 0) > 0 && (
@@ -392,56 +447,197 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
               {runtime?.running_jobs} 运行中
             </Tag>
           )}
+          {queuedJobs > 0 && (
+            <Tag color="gold" style={{ margin: 0, fontSize: 11 }}>
+              {queuedJobs} 排队中
+            </Tag>
+          )}
         </Flex>
       }
       extra={
-        <Button
-          type="link"
-          size="small"
-          icon={<DesktopOutlined />}
-          style={{ padding: 0 }}
-          onClick={() => onOpenDesktop()}
-        >
-          远程桌面
-        </Button>
+        <Flex align="center" gap={8}>
+          {showReclaimButton && (
+            <Tooltip title="回收空闲或超内存阈值的浏览器（保留 Cookies，不中断忙碌/待人工验证实例）">
+              <Button
+                size="small"
+                icon={<ClearOutlined />}
+                loading={reclaiming}
+                onClick={() => void handleReclaimIdle()}
+              >
+                回收空闲浏览器
+              </Button>
+            </Tooltip>
+          )}
+          <Button
+            type="link"
+            size="small"
+            icon={<DesktopOutlined />}
+            style={{ padding: 0 }}
+            onClick={() => onOpenDesktop()}
+          >
+            远程桌面
+          </Button>
+        </Flex>
       }
       styles={{ body: { padding: '12px 16px' } }}
     >
-      {browsers.length > 0 && (
+      {showResourceStrip && (
         <div
           style={{
             marginBottom: 12,
-            padding: '8px 12px',
+            padding: '10px 12px',
             borderRadius: 8,
-            background: token.colorPrimaryBg,
-            border: `1px solid ${token.colorPrimaryBorder}`,
+            background: token.colorFillAlter,
+            border: `1px solid ${token.colorBorderSecondary}`,
           }}
         >
-          <Flex align="center" gap={8} wrap>
-            <span
-              className="dashboard-pulse-dot"
-              style={{ background: token.colorSuccess }}
-            />
-            <Text style={{ fontSize: 12, fontWeight: 500 }}>
-              运行中浏览器 ({browsers.length})：
-            </Text>
-            {browsers.map((browser) => (
-              <Tooltip key={browser.profile_id} title="点击置顶该浏览器窗口">
-                <Tag
-                  color="blue"
-                  style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
-                  onClick={() =>
-                    onOpenDesktop({
-                      accountId: browser.account_id,
-                      profileId: browser.profile_id,
-                      email: browser.email,
-                    })
+          <Flex vertical gap={8}>
+            {/* 浏览器槽位 & 容器内存概览 */}
+            <Flex justify="space-between" align="center" gap={8} wrap>
+              <Flex align="center" gap={8} wrap>
+                {runningBrowsers > 0 && (
+                  <span
+                    className="dashboard-pulse-dot"
+                    style={{ background: token.colorSuccess }}
+                  />
+                )}
+                <Text style={{ fontSize: 12, fontWeight: 500 }} className="dashboard-tabular">
+                  浏览器槽位 {maxBrowsers ? `${runningBrowsers}/${maxBrowsers}` : runningBrowsers}
+                </Text>
+                {(resources?.launching_browsers ?? 0) > 0 && (
+                  <Tag color="processing" style={{ margin: 0, fontSize: 11 }}>
+                    启动中 {resources?.launching_browsers}
+                  </Tag>
+                )}
+                {queuedJobs > 0 && (
+                  <Tag color="gold" style={{ margin: 0, fontSize: 11 }}>
+                    排队中 {queuedJobs}
+                  </Tag>
+                )}
+                {resources && runningBrowsers > 0 && (
+                  <Text type="secondary" style={{ fontSize: 11 }} className="dashboard-tabular">
+                    忙碌 {resources.busy_browsers} · 待人工 {resources.waiting_manual_browsers} · 空闲 {resources.idle_browsers}
+                  </Text>
+                )}
+              </Flex>
+
+              {memorySummaryText && (
+                <Flex align="center" gap={6}>
+                  <Text type="secondary" style={{ fontSize: 12 }} className="dashboard-tabular">
+                    {memorySummaryText}
+                  </Text>
+                  <Tag color={pressureMeta.color} style={{ margin: 0, fontSize: 11 }}>
+                    {pressureMeta.label}
+                  </Tag>
+                </Flex>
+              )}
+            </Flex>
+
+            {memory?.available && (
+              <Progress
+                percent={memoryPercent}
+                showInfo={false}
+                size={['100%', 6]}
+                strokeColor={memoryStrokeColor}
+                railColor={token.colorFillSecondary}
+                style={{ margin: 0 }}
+              />
+            )}
+
+            {/* 运行中浏览器实例列表（含状态与 RSS） */}
+            {browserInstances.length > 0 ? (
+              <Flex gap={6} wrap>
+                {browserInstances.map((inst) => {
+                  const stateMeta = getBrowserStateMeta(inst.state);
+                  const tooltipParts = ['点击置顶该浏览器窗口'];
+                  if (inst.state === 'waiting_manual' && inst.manual_reason) {
+                    tooltipParts.push(`原因：${inst.manual_reason}`);
+                  } else if (inst.state === 'idle' && inst.idle_seconds > 0) {
+                    tooltipParts.push(`已空闲 ${formatIdleDuration(inst.idle_seconds)}`);
                   }
-                >
-                  {browser.email}
-                </Tag>
-              </Tooltip>
-            ))}
+                  if (inst.task_count > 0) {
+                    tooltipParts.push(`累计任务 ${inst.task_count}`);
+                  }
+                  return (
+                    <Tooltip key={inst.profile_id} title={tooltipParts.join(' · ')}>
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() =>
+                          onOpenDesktop({
+                            accountId: inst.account_id,
+                            profileId: inst.profile_id,
+                            email: inst.email,
+                          })
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            onOpenDesktop({
+                              accountId: inst.account_id,
+                              profileId: inst.profile_id,
+                              email: inst.email,
+                            });
+                          }
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          cursor: 'pointer',
+                          background: token.colorBgContainer,
+                          border: `1px solid ${token.colorBorderSecondary}`,
+                          maxWidth: '100%',
+                        }}
+                      >
+                        <Text
+                          className="dashboard-ellipsis"
+                          style={{ fontSize: 12, maxWidth: 180 }}
+                        >
+                          {inst.email}
+                        </Text>
+                        <Tag
+                          color={stateMeta.color}
+                          style={{ margin: 0, fontSize: 10, lineHeight: '16px', paddingInline: 5 }}
+                        >
+                          {stateMeta.label}
+                        </Tag>
+                        {inst.rss_mb > 0 && (
+                          <Text
+                            type="secondary"
+                            className="dashboard-tabular"
+                            style={{ fontSize: 11, flexShrink: 0 }}
+                          >
+                            {formatMb(inst.rss_mb)}
+                          </Text>
+                        )}
+                      </div>
+                    </Tooltip>
+                  );
+                })}
+              </Flex>
+            ) : browsers.length > 0 ? (
+              <Flex align="center" gap={6} wrap>
+                {browsers.map((browser) => (
+                  <Tooltip key={browser.profile_id} title="点击置顶该浏览器窗口">
+                    <Tag
+                      color="blue"
+                      style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
+                      onClick={() =>
+                        onOpenDesktop({
+                          accountId: browser.account_id,
+                          profileId: browser.profile_id,
+                          email: browser.email,
+                        })
+                      }
+                    >
+                      {browser.email}
+                    </Tag>
+                  </Tooltip>
+                ))}
+              </Flex>
+            ) : null}
           </Flex>
         </div>
       )}

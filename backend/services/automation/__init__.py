@@ -17,6 +17,9 @@ router 层从顶层 `services.automation` 导入业务函数; WS 工具与编排
 按需从 `services.automation.ws_helpers` / `services.automation.orchestrator.swap` 子路径导入。
 """
 from services.automation.core.discover import discover_family_by_cookies
+from services.automation.core.google_one_ops import (
+    enable_google_one_family_sharing_by_cookies,
+)
 from services.automation.job_manager import (
     AutomationJob,
     AutomationJobManager,
@@ -26,8 +29,11 @@ from services.automation.job_manager import (
 from services.automation.runners import (
     run_accept_family_invite,
     run_auto_login,
+    run_change_password,
     run_change_payments_country,
     run_create_family_group,
+    run_discover_family,
+    run_enable_google_one_family_sharing,
     run_leave_family_group,
     run_oauth,
     run_phone_verify,
@@ -41,6 +47,13 @@ from services.automation.types import (
     ErrorCode,
     FamilyDiscoverResult,
     StepTracker,
+    bind_cancel_token,
+    check_active_cancel,
+    get_active_cancel_token,
+    interrupt_page_on_cancel,
+    register_httpx_client_cancel,
+    register_page_cancel_hook,
+    sleep_active_cancel,
 )
 
 __all__ = [
@@ -51,6 +64,13 @@ __all__ = [
     "ErrorCode",
     "FamilyDiscoverResult",
     "StepTracker",
+    "bind_cancel_token",
+    "check_active_cancel",
+    "get_active_cancel_token",
+    "interrupt_page_on_cancel",
+    "register_httpx_client_cancel",
+    "register_page_cancel_hook",
+    "sleep_active_cancel",
     # job manager
     "AutomationJob",
     "AutomationJobManager",
@@ -58,11 +78,16 @@ __all__ = [
     "automation_job_manager",
     # discover
     "discover_family_by_cookies",
+    # google one
+    "enable_google_one_family_sharing_by_cookies",
     # runners
     "run_accept_family_invite",
     "run_auto_login",
+    "run_change_password",
     "run_change_payments_country",
     "run_create_family_group",
+    "run_discover_family",
+    "run_enable_google_one_family_sharing",
     "run_leave_family_group",
     "run_oauth",
     "run_phone_verify",

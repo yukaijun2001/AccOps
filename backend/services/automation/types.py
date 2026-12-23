@@ -2,12 +2,40 @@
 from __future__ import annotations
 
 import logging
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+
+from services.cancellation import (
+    CancellationToken,
+    CancelledError,
+    bind_cancel_token,
+    check_active_cancel,
+    get_active_cancel_token,
+    interrupt_page_on_cancel,
+    register_httpx_client_cancel,
+    register_page_cancel_hook,
+    sleep_active_cancel,
+)
+
+__all__ = [
+    "AutomationResult",
+    "CancellationToken",
+    "CancelledError",
+    "ErrorCode",
+    "FamilyDiscoverResult",
+    "StepLog",
+    "StepTracker",
+    "bind_cancel_token",
+    "check_active_cancel",
+    "get_active_cancel_token",
+    "interrupt_page_on_cancel",
+    "register_httpx_client_cancel",
+    "register_page_cancel_hook",
+    "sleep_active_cancel",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -26,29 +54,7 @@ class ErrorCode(StrEnum):
     MANUAL_VERIFICATION_REQUIRED = "manual_verification_required"
     INVALID_CREDENTIALS = "invalid_credentials"
     LOGIN_REJECTED = "login_rejected"
-
-
-class CancelledError(Exception):
-    """Raised when an automation operation is cancelled by the user."""
-
-
-class CancellationToken:
-    """Thread-safe cancellation token for aborting automation operations."""
-
-    def __init__(self):
-        self._cancelled = threading.Event()
-
-    def cancel(self):
-        self._cancelled.set()
-
-    @property
-    def is_cancelled(self) -> bool:
-        return self._cancelled.is_set()
-
-    def check(self):
-        """Raise CancelledError if cancelled."""
-        if self._cancelled.is_set():
-            raise CancelledError("操作已被用户取消")
+    NO_GOOGLE_ONE_SUBSCRIPTION = "no_google_one_subscription"
 
 
 @dataclass

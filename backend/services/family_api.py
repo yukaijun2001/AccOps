@@ -53,6 +53,12 @@ from core.constants import (
     FAMILY_ROLE_ADMIN as ROLE_ADMIN,
 )
 from core.parsing import normalize_email, with_google_hl
+from services.cancellation import (
+    CancelledError,
+    check_active_cancel,
+    register_httpx_client_cancel,
+    sleep_active_cancel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +355,7 @@ class FamilyAPI:
     """
 
     def __init__(self, cookies: dict[str, str]):
+        check_active_cancel()
         self.client = httpx.Client(
             cookies=cookies,
             headers={
@@ -358,14 +365,24 @@ class FamilyAPI:
             follow_redirects=True,
             timeout=FAMILY_HTTP_TIMEOUT,
         )
+        self._unregister_cancel = register_httpx_client_cancel(self.client)
         self._tokens: dict[str, str] = {}
-        self.refresh_tokens()
+        try:
+            self.refresh_tokens()
+        except BaseException:
+            self.close()
+            raise
 
     # ── 内部方法 ──
 
     def refresh_tokens(self, source_path: str = "/family/details") -> None:
         """访问页面并提取 WIZ_global_data token (at, f.sid, bl)"""
-        resp = self.client.get(with_google_hl(f"{BASE_URL}{source_path}"))
+        check_active_cancel()
+        try:
+            resp = self.client.get(with_google_hl(f"{BASE_URL}{source_path}"))
+        except Exception:
+            check_active_cancel()
+            raise
         resp.raise_for_status()
         _raise_for_google_access_error(resp)
         self._tokens = extract_tokens(resp.text)
@@ -403,16 +420,21 @@ class FamilyAPI:
             "at": self._tokens["at"],
         })
 
-        resp = self.client.post(
-            url,
-            content=body,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-                "X-Same-Domain": "1",
-                "Origin": BASE_URL,
-                "Referer": f"{BASE_URL}{source_path}",
-            },
-        )
+        check_active_cancel()
+        try:
+            resp = self.client.post(
+                url,
+                content=body,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                    "X-Same-Domain": "1",
+                    "Origin": BASE_URL,
+                    "Referer": f"{BASE_URL}{source_path}",
+                },
+            )
+        except Exception:
+            check_active_cancel()
+            raise
 
         _raise_for_google_access_error(resp)
         parsed = parse_response(resp.text, rpc_id)
@@ -453,9 +475,13 @@ class FamilyAPI:
         返回: {'status': 'free'|'ultra', 'title': '订阅名称'}
         """
         try:
+            check_active_cancel()
             resp = self.client.get(with_google_hl(f"{BASE_URL}/subscriptions"))
             resp.raise_for_status()
+        except CancelledError:
+            raise
         except Exception as e:
+            check_active_cancel()
             logger.warning(f"[subscription] 获取订阅页面失败: {e}")
             return {"status": "free", "title": ""}
 
@@ -594,6 +620,7 @@ class FamilyAPI:
         """轮询确认目标邮箱已出现在家庭组待接受邀请列表中。"""
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
+            check_active_cancel()
             members_info = self.query_members()
             member = self._find_member_by_email(members_info, email)
             if member and member.get("pending"):
@@ -601,7 +628,7 @@ class FamilyAPI:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            time.sleep(min(max(0.05, poll_interval), remaining))
+            sleep_active_cancel(min(max(0.05, poll_interval), remaining))
 
     def _wait_for_current_membership(
         self,
@@ -615,13 +642,14 @@ class FamilyAPI:
         """
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
+            check_active_cancel()
             members_info = self.query_members()
             if self._current_user_member(members_info):
                 return members_info
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            time.sleep(min(max(0.05, poll_interval), remaining))
+            sleep_active_cancel(min(max(0.05, poll_interval), remaining))
 
     def create_family(self) -> bool:
         """创建家庭组 (nKULBd → Wffnob → c5gch)"""
@@ -659,7 +687,7 @@ class FamilyAPI:
 
         if self.query_status()["has_family"]:
             return True
-        time.sleep(0.5)
+        sleep_active_cancel(0.5)
         return self.query_status()["has_family"]
 
     def send_invite(
@@ -821,7 +849,12 @@ class FamilyAPI:
 
     def accept_invite(self) -> dict:
         """接受待处理的家庭组邀请 (SZ903d)"""
-        resp = self.client.get(with_google_hl(f"{BASE_URL}/family/pendinginvitations"))
+        check_active_cancel()
+        try:
+            resp = self.client.get(with_google_hl(f"{BASE_URL}/family/pendinginvitations"))
+        except Exception:
+            check_active_cancel()
+            raise
         _raise_for_google_access_error(resp)
         html = resp.text
 
@@ -937,6 +970,10 @@ class FamilyAPI:
     # ── 生命周期 ──
 
     def close(self) -> None:
+        unreg = getattr(self, "_unregister_cancel", None)
+        if callable(unreg):
+            self._unregister_cancel = None
+            unreg()
         self.client.close()
 
     def __enter__(self):

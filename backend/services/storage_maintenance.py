@@ -5,14 +5,17 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from datetime import UTC, datetime
 from typing import Any
 
 from services import runtime_config
 from services.browser import LOG_RETENTION_DAYS, ORPHAN_GRACE_SECONDS, browser_manager
+from services.system_resources import get_memory_snapshot
 
 logger = logging.getLogger(__name__)
 
+BROWSER_RECLAIM_INTERVAL_SECONDS = 60.0
 ZOMBIE_PRUNE_INTERVAL_SECONDS = 5 * 60.0
 AUTO_CLEAN_INTERVAL_SECONDS = 24 * 60 * 60.0
 AUTO_CLEAN_THRESHOLD_BYTES = 500 * 1024 * 1024
@@ -200,6 +203,23 @@ class StorageMaintenanceService:
         result["pruned_dead"] = int(result.get("pruned_dead", 0)) + len(pruned)
         return self.record_cleanup(result, trigger=trigger, now_ts=current_ts)
 
+    async def run_browser_reclaim_tick(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        """巡检内存水位并回收超时空闲 / RSS 超限 / 老化浏览器（不影响运行中与保护期内人工验证）。"""
+        mem = await asyncio.to_thread(get_memory_snapshot)
+        force_pressure = mem.available and mem.pressure_level in ("elevated", "high", "critical")
+        result = await browser_manager.reclaim_idle_browsers(
+            force_pressure=force_pressure,
+            now_ts=now_ts,
+        )
+        if result.get("reclaimed_count"):
+            logger.info(
+                "[storage_maintenance] 自动回收 %d 个浏览器 (pressure=%s): %s",
+                result["reclaimed_count"],
+                mem.pressure_level,
+                result.get("reasons"),
+            )
+        return result
+
     async def _loop(self) -> None:
         assert self._stop_event is not None
         try:
@@ -211,19 +231,30 @@ class StorageMaintenanceService:
                 pass
 
             is_startup = True
+            last_storage_tick = 0.0
             while not self._stop_event.is_set():
+                now_mono = time.monotonic()
+                if is_startup or (now_mono - last_storage_tick) >= ZOMBIE_PRUNE_INTERVAL_SECONDS:
+                    try:
+                        await self.run_tick(is_startup=is_startup)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("[storage_maintenance] 巡检执行异常: %s", exc)
+                    last_storage_tick = now_mono
+                    is_startup = False
+
                 try:
-                    await self.run_tick(is_startup=is_startup)
+                    await self.run_browser_reclaim_tick()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.warning("[storage_maintenance] 巡检执行异常: %s", exc)
-                is_startup = False
+                    logger.warning("[storage_maintenance] 浏览器空闲回收巡检异常: %s", exc)
 
                 try:
                     await asyncio.wait_for(
                         self._stop_event.wait(),
-                        timeout=ZOMBIE_PRUNE_INTERVAL_SECONDS,
+                        timeout=BROWSER_RECLAIM_INTERVAL_SECONDS,
                     )
                     return
                 except TimeoutError:
@@ -237,7 +268,8 @@ class StorageMaintenanceService:
         self._stop_event = asyncio.Event()
         self._task = asyncio.create_task(self._loop(), name="accops-storage-maintenance")
         logger.info(
-            "[storage_maintenance] 后台存储维护任务已启动（探活 %.0fs / 清理 %.0fh / 阈值 %.0fMB）",
+            "[storage_maintenance] 后台资源与存储维护任务已启动（浏览器巡检 %.0fs / 存储探活 %.0fs / 清理 %.0fh / 阈值 %.0fMB）",
+            BROWSER_RECLAIM_INTERVAL_SECONDS,
             ZOMBIE_PRUNE_INTERVAL_SECONDS,
             AUTO_CLEAN_INTERVAL_SECONDS / 3600,
             AUTO_CLEAN_THRESHOLD_BYTES / 1024 / 1024,

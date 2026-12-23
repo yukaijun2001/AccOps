@@ -20,6 +20,11 @@ from core.constants import (
     SMS_WAIT_TIMEOUT,
     SMSBUS_DEFAULT_URL,
 )
+from services.cancellation import (
+    CancelledError,
+    check_active_cancel,
+    sleep_active_cancel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +104,7 @@ class SmsProviderBase(ABC):
         """
         start = time.time()
         while time.time() - start < timeout:
+            check_active_cancel()
             status, info = self.get_status(activation_id)
 
             if status.startswith("RECEIVED:"):
@@ -112,7 +118,7 @@ class SmsProviderBase(ABC):
                 return False, "", info
 
             # WAIT → 继续轮询
-            time.sleep(interval)
+            sleep_active_cancel(interval)
 
         return False, "", "等待验证码超时"
 
@@ -131,12 +137,14 @@ class HeroSmsProvider(SmsProviderBase):
         return HEROSMS_DEFAULT_URL
 
     def _get(self, action: str, **params) -> str:
+        check_active_cancel()
         params["action"] = action
         params["api_key"] = self.api_key
         resp = httpx.get(self.base_url, params=params, timeout=SMS_HTTP_TIMEOUT)
         return resp.text.strip()
 
     def _get_json(self, action: str, **params) -> dict:
+        check_active_cancel()
         params["action"] = action
         params["api_key"] = self.api_key
         resp = httpx.get(self.base_url, params=params, timeout=SMS_HTTP_TIMEOUT)
@@ -165,6 +173,8 @@ class HeroSmsProvider(SmsProviderBase):
                     "operator": str(data.get("activationOperator", "")),
                 }
             return False, {"error": str(data)}
+        except CancelledError:
+            raise
         except Exception:
             text = self._get("getNumber", **params)
             if text.startswith("ACCESS_NUMBER:"):
@@ -267,6 +277,7 @@ class SmsBusProvider(SmsProviderBase):
         return SMSBUS_DEFAULT_URL
 
     def _get(self, path: str, **params) -> dict:
+        check_active_cancel()
         params["token"] = self.api_key
         url = f"{self.base_url}/{path}"
         resp = httpx.get(url, params=params, timeout=SMS_HTTP_TIMEOUT)

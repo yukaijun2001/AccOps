@@ -158,6 +158,107 @@ function Invoke-ComposeCapture {
     return (Invoke-NativeCapture -FilePath $script:DockerBin -Arguments $allArgs)
 }
 
+# 根据 Docker 引擎可用总内存（字节）自适应计算容器内存上限；保留用户手动覆盖的环境变量。
+function Resolve-ContainerMemoryLimits {
+    param([string]$MemTotalBytes = '')
+
+    $defaultPostgresMem = '1g'
+    $defaultBackendMem = '4g'
+    $defaultFrontendMem = '256m'
+    $defaultBackendShm = '1gb'
+
+    $memBytes = [long]0
+    $rawMem = ''
+    if ($null -ne $MemTotalBytes) {
+        $firstLine = ($MemTotalBytes -split '\r?\n' | Select-Object -First 1)
+        if ($null -ne $firstLine) {
+            $rawMem = ($firstLine -replace '\s+', '')
+        }
+    }
+    if ($rawMem -match '^[0-9]+$') {
+        [void][long]::TryParse($rawMem, [ref]$memBytes)
+    }
+
+    $mibBytes = [long]1048576
+    $totalMb = [long](($memBytes - ($memBytes % $mibBytes)) / $mibBytes)
+    if ($totalMb -gt [long]0) {
+        if ($totalMb -lt [long]3072) {
+            $frontendMb = [long]192
+        } else {
+            $frontendMb = [long]256
+        }
+
+        if ($totalMb -lt [long]4096) {
+            $postgresMb = [long]512
+        } elseif ($totalMb -lt [long]8192) {
+            $postgresMb = [long]768
+        } else {
+            $postgresMb = [long]1024
+        }
+
+        # 后端取总内存 65% 并向下取整到 256 MiB，再为 Docker VM 内核与系统保留至少 512 MiB 余量。
+        $scaled = $totalMb * [long]65
+        $pct65 = [long](($scaled - ($scaled % [long]100)) / [long]100)
+        $backendMb = $pct65 - ($pct65 % [long]256)
+
+        $maxHeadroomMb = $totalMb - $postgresMb - $frontendMb - [long]512
+        if ($backendMb -gt $maxHeadroomMb) {
+            $backendMb = $maxHeadroomMb
+        }
+
+        $minBackendMb = [long]1536
+        $tinyAvailableMb = $totalMb - $postgresMb - $frontendMb - [long]256
+        if ($tinyAvailableMb -lt $minBackendMb) {
+            $minBackendMb = $tinyAvailableMb
+        }
+        if ($minBackendMb -lt [long]1024) {
+            $minBackendMb = [long]1024
+        }
+
+        if ($backendMb -lt $minBackendMb) {
+            $backendMb = $minBackendMb
+        }
+        if ($backendMb -gt [long]8192) {
+            $backendMb = [long]8192
+        }
+
+        $defaultFrontendMem = ("{0}m" -f $frontendMb)
+        $defaultPostgresMem = ("{0}m" -f $postgresMb)
+        $defaultBackendMem = ("{0}m" -f $backendMb)
+        if ($backendMb -ge [long]3072) {
+            $defaultBackendShm = '1gb'
+        } else {
+            $defaultBackendShm = '512m'
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($env:POSTGRES_MEM_LIMIT)) {
+        $env:POSTGRES_MEM_LIMIT = $defaultPostgresMem
+    }
+    if ([string]::IsNullOrWhiteSpace($env:BACKEND_MEM_LIMIT)) {
+        $env:BACKEND_MEM_LIMIT = $defaultBackendMem
+    }
+    if ([string]::IsNullOrWhiteSpace($env:FRONTEND_MEM_LIMIT)) {
+        $env:FRONTEND_MEM_LIMIT = $defaultFrontendMem
+    }
+    if ([string]::IsNullOrWhiteSpace($env:BACKEND_SHM_SIZE)) {
+        $env:BACKEND_SHM_SIZE = $defaultBackendShm
+    }
+}
+
+function Set-ContainerMemoryLimits {
+    $rawMem = ''
+    $memRes = Invoke-NativeCapture -FilePath $script:DockerBin -Arguments @('info', '--format', '{{.MemTotal}}')
+    if ($memRes.ExitCode -eq 0) {
+        $firstLine = ($memRes.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
+        if ($null -ne $firstLine) {
+            $rawMem = [string]$firstLine
+        }
+    }
+    Resolve-ContainerMemoryLimits -MemTotalBytes $rawMem
+    Write-Host ("  • 容器内存上限：backend=" + $env:BACKEND_MEM_LIMIT + ", postgres=" + $env:POSTGRES_MEM_LIMIT + ", frontend=" + $env:FRONTEND_MEM_LIMIT + "（shm=" + $env:BACKEND_SHM_SIZE + "）") -ForegroundColor Cyan
+}
+
 $env:DOCKER_BUILDKIT = '1'
 $env:COMPOSE_DOCKER_CLI_BUILD = '1'
 
@@ -195,6 +296,7 @@ if (
     exit 1
 }
 $env:FRONTEND_PORT = $frontendPort
+Set-ContainerMemoryLimits
 
 $startFailed = $false
 if ((Invoke-ComposeStream -ComposeArgs @('up', '-d', '--wait', '--wait-timeout', '180', 'postgres')) -ne 0) {
