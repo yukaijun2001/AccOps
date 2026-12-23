@@ -20,6 +20,8 @@ import {
 } from '@ant-design/icons'
 
 import type { Account } from '@/types'
+import type { AccountOpState } from '@/types/automation'
+import { AccountOperationProgress } from '@/features/automation/AccountOperationProgress'
 import { browserActionHint } from '@/features/browser/runtime'
 import { FamilyCell } from '@/features/family/FamilyCell'
 import {
@@ -45,6 +47,7 @@ interface CreateAccountTableColumnsOptions {
   regionLoading: Set<number>
   shareGoogleOneRunning: Set<number>
   loginFailHints: Record<number, string>
+  opStates: Record<number, AccountOpState>
   masked: boolean
   onChangePassword: (account: Account) => void
   onCheckRegion: (account: Account) => void
@@ -59,6 +62,7 @@ interface CreateAccountTableColumnsOptions {
   onLaunchAndLogin: (account: Account) => void
   onMarkUnusable: (id: number) => void
   onNavigateFamilyGroup: (groupId: number) => void
+  onOpenOperationLog: (account: Account) => void
   onOpenRemoteDesktop: (account: Account, hint?: string) => void
   onShareGoogleOne: (account: Account) => void
   onStopBrowser: (accountId: number) => void
@@ -72,6 +76,7 @@ export function createAccountTableColumns({
   regionLoading,
   shareGoogleOneRunning,
   loginFailHints,
+  opStates,
   masked,
   onChangePassword,
   onCheckRegion,
@@ -86,6 +91,7 @@ export function createAccountTableColumns({
   onLaunchAndLogin,
   onMarkUnusable,
   onNavigateFamilyGroup,
+  onOpenOperationLog,
   onOpenRemoteDesktop,
   onShareGoogleOne,
   onStopBrowser,
@@ -287,6 +293,48 @@ export function createAccountTableColumns({
           return <Tag color="default" style={{ margin: 0, fontSize: 11 }}>废弃号</Tag>
         }
         return null
+      },
+    },
+    {
+      title: '进展',
+      key: 'progress',
+      width: 190,
+      render: (_, record) => {
+        if (record._rowKind === 'group-placeholder') return null
+        const opState = opStates[record.id] ?? null
+        const busyHint = browserLoading.has(record.id)
+          ? '浏览器处理中…'
+          : passwordRunning.has(record.id)
+            ? '修改密码中…'
+            : regionLoading.has(record.id)
+              ? '检测地区中…'
+              : null
+
+        // HTTP 类操作（检测地区 / 批量改密 / 浏览器启动）不走 WebSocket opState，
+        // 这里用各自的 loading 集合给出即时反馈；opState 正在运行时优先展示步骤。
+        if (!opState?.runningOpKey && busyHint) {
+          return (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                fontSize: 12,
+                color: '#1677ff',
+              }}
+            >
+              <LoadingOutlined spin style={{ fontSize: 12 }} />
+              {busyHint}
+            </span>
+          )
+        }
+
+        return (
+          <AccountOperationProgress
+            opState={opState}
+            onOpenLog={() => onOpenOperationLog(record)}
+          />
+        )
       },
     },
     {

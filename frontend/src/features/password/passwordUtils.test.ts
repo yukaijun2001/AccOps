@@ -130,6 +130,7 @@ describe('passwordUtils', () => {
       regionLoading: new Set(),
       shareGoogleOneRunning: new Set(),
       loginFailHints: {},
+      opStates: {},
       masked: false,
       onChangePassword: noop,
       onCheckRegion: noop,
@@ -144,6 +145,7 @@ describe('passwordUtils', () => {
       onLaunchAndLogin: noop,
       onMarkUnusable: noop,
       onNavigateFamilyGroup: noop,
+      onOpenOperationLog: noop,
       onOpenRemoteDesktop: noop,
       onShareGoogleOne: noop,
       onStopBrowser: noop,
@@ -152,5 +154,6 @@ describe('passwordUtils', () => {
     expect(keys[0]).toBe('email')
     expect(keys[1]).toBe('new_password')
     expect(columns[1].title).toBe('新密码')
+    expect(keys).toContain('progress')
   })
 })

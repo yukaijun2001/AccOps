@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert,
   Button,
+  Drawer,
   Dropdown,
   Input,
   Select,
@@ -107,6 +108,7 @@ import { useOnboarding } from '@/features/onboarding/onboardingContext';
 import { IMPORT_FORMAT_SAMPLE } from '@/features/onboarding/onboardingUtils';
 import { ChangePasswordModal } from '@/features/password/ChangePasswordModal';
 import { PasswordBatchProgressDrawer } from '@/features/password/PasswordBatchProgressDrawer';
+import { GroupOperationLogPanel } from '@/features/group-detail/components/GroupOperationLogPanel';
 
 const { Text } = Typography;
 
@@ -191,6 +193,7 @@ const AccountsPage: React.FC = () => {
   const [profileMap, setProfileMap] = useState<Record<number, number>>({});
   const [remoteDesktopTarget, setRemoteDesktopTarget] = useState<RemoteDesktopTarget | null>(null);
   const [loginFailHints, setLoginFailHints] = useState<Record<number, string>>({});
+  const [operationLogAccountId, setOperationLogAccountId] = useState<number | null>(null);
 
   // 地区检测与手动标记状态
   const [regionLoading, setRegionLoading] = useState<Set<number>>(new Set());
@@ -219,7 +222,7 @@ const AccountsPage: React.FC = () => {
   const [passwordBatchRetrying, setPasswordBatchRetrying] = useState(false);
   const lastBatchProgressRef = useRef<{ batchId: string; completed: number; status: string } | null>(null);
 
-  const { execute: executeAutomation, clearOpState } = useAutomation();
+  const { execute: executeAutomation, clearOpState, cancel: cancelAutomation } = useAutomation();
   const automationOpStates = useAutomationOpStates();
   const shareGoogleOneRunningSet = useMemo(() => {
     const ids = new Set<number>();
@@ -230,6 +233,24 @@ const AccountsPage: React.FC = () => {
     }
     return ids;
   }, [automationOpStates]);
+
+  const operationLogAccount = useMemo(() => {
+    if (operationLogAccountId === null) return null;
+    return (
+      accounts.find((item) => item.id === operationLogAccountId)
+      ?? selectedAccountsMap.get(operationLogAccountId)
+      ?? null
+    );
+  }, [operationLogAccountId, accounts, selectedAccountsMap]);
+
+  const openOperationLog = useCallback((account: Account) => {
+    setOperationLogAccountId(account.id);
+  }, []);
+
+  const handleCancelOperation = useCallback((accountId: number) => {
+    cancelAutomation(accountId);
+    msg.info('已请求取消任务');
+  }, [cancelAutomation, msg]);
 
   const parsedFamilyFilter = useMemo(
     () => parseFamilyFilterValue(familyFilter),
@@ -526,6 +547,7 @@ const AccountsPage: React.FC = () => {
 
       // 通过 WebSocket 触发自动登录（不显示日志）
       executeAutomation(accountId, 'login');
+      setOperationLogAccountId(accountId);
     } catch (error: unknown) {
       if (isBrowserPoolBusyError(error)) {
         msg.warning({
@@ -1076,6 +1098,7 @@ const AccountsPage: React.FC = () => {
     regionLoading,
     shareGoogleOneRunning: shareGoogleOneRunningSet,
     loginFailHints,
+    opStates: automationOpStates,
     masked,
     onChangePassword: (account) => openChangePasswordFor([account]),
     onCheckRegion: handleCheckSingleRegion,
@@ -1088,6 +1111,7 @@ const AccountsPage: React.FC = () => {
     onFilterFamilyGroup: handleFilterFamilyGroup,
     onLaunchAndLogin: handleLaunchAndLogin,
     onNavigateFamilyGroup: handleNavigateFamilyGroup,
+    onOpenOperationLog: openOperationLog,
     onOpenRemoteDesktop: handleOpenRemoteDesktop,
     onShareGoogleOne: handleShareGoogleOne,
     onStopBrowser: handleStopBrowser,
@@ -1752,6 +1776,25 @@ const AccountsPage: React.FC = () => {
         onRetryFailed={(items) => { void handleRetryFailedPasswordItems(items); }}
         onOpenRemoteDesktop={handleOpenRemoteDesktopFromBatch}
       />
+      <Drawer
+        open={operationLogAccount !== null}
+        onClose={() => setOperationLogAccountId(null)}
+        title="操作进展"
+        width={460}
+        destroyOnClose
+        styles={{ body: { padding: 10, display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
+      >
+        {operationLogAccount ? (
+          <GroupOperationLogPanel
+            account={operationLogAccount}
+            opState={automationOpStates[operationLogAccount.id] ?? null}
+            isBrowserRunning={browserRunning.has(operationLogAccount.id)}
+            onOpenRemoteDesktop={handleOpenRemoteDesktop}
+            onResumeLogin={handleResumeLogin}
+            onCancelOperation={handleCancelOperation}
+          />
+        ) : null}
+      </Drawer>
     </div>
   );
 };

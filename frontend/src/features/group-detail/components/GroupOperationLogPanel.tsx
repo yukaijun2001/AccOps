@@ -14,6 +14,7 @@ import {
 import { useEffect, useState } from 'react'
 
 import { getAccountBrowserPageState, type BrowserPageState } from '@/api/browser'
+import { getOperationLabel } from '@/features/automation/opProgress'
 import {
   getPageStateStageTone,
   mapOpKeyToResumeAction,
@@ -188,7 +189,9 @@ export function GroupOperationLogPanel({
             <Flex align="center" gap={6} style={{ minWidth: 0 }}>
               <GoogleOutlined style={{ color: '#4285f4', fontSize: 14, flexShrink: 0 }} />
               <Text strong ellipsis style={{ fontSize: 13 }}>{account.email}</Text>
-              {opState?.runningOpKey ? <Tag color="processing" style={{ margin: 0 }}>{opState.runningOpKey}</Tag> : null}
+              {opState?.runningOpKey ? (
+                <Tag color="processing" style={{ margin: 0 }}>{getOperationLabel(opState.runningOpKey)}</Tag>
+              ) : null}
               {isCancelling ? (
                 <Tag color="default" icon={<LoadingOutlined />} style={{ margin: 0 }}>
                   取消中
