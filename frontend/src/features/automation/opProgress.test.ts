@@ -22,6 +22,8 @@ describe('getOperationLabel', () => {
     expect(getOperationLabel('payments-country')).toBe('改美区')
     expect(getOperationLabel('family-share-one')).toBe('共享 Google One')
     expect(getOperationLabel('change-password')).toBe('修改密码')
+    expect(getOperationLabel('rebind-2fa')).toBe('换绑 2FA')
+    expect(getOperationLabel('signout-others')).toBe('登出其他设备')
   })
 
   it('未知 op_key 原样返回，空值回退为「操作」', () => {

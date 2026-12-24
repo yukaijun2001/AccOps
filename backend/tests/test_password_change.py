@@ -299,6 +299,101 @@ def test_change_password_sync_switches_from_dp_to_2fa_and_succeeds(monkeypatch):
     assert actions == ["more_ways", "select_auth", "enter_totp"]
 
 
+def test_change_password_retries_wrong_totp_with_newly_computed_code(monkeypatch):
+    """改密重验证遇到 Wrong code 时，等下一个 TOTP 周期重新计算新验证码重试并成功。"""
+    page = _FakeGooglePasswordPage()
+    now = {"t": 100.0}
+    totp_calls: list[float] = []
+
+    def fake_navigate(p, url, **kw):
+        p.url = "https://accounts.google.com/v3/signin/challenge/totp?hl=en"
+        p.html = '<input id="totpPin" name="totpPin" placeholder="Enter code">'
+        p.text = "Verify it’s you\nGet a verification code from the Google Authenticator app\nEnter code"
+        return True
+
+    def fake_sleep(sec, ct=None, **kw):
+        now["t"] += max(0.5, sec)
+
+    def fake_enter_totp(p, secret, timeout=3):
+        totp_calls.append(now["t"])
+        if len(totp_calls) == 1:
+            p.text = (
+                "Verify it’s you\n"
+                "Get a verification code from the Google Authenticator app\n"
+                "Wrong code. Try again."
+            )
+            return True
+        p.enter_password_form()
+        return True
+
+    monkeypatch.setattr(password_ops, "safe_navigate", fake_navigate)
+    monkeypatch.setattr(password_ops, "wait_page_stable", lambda p, **kw: True)
+    monkeypatch.setattr(password_ops, "_sleep_cancellable", fake_sleep)
+    monkeypatch.setattr(password_ops.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(password_ops, "_page_text_snapshot", lambda p: (p.url, p.html, p.text))
+    monkeypatch.setattr(password_ops, "enter_totp", fake_enter_totp)
+
+    steps: list[dict] = []
+    res = password_ops.change_password_sync(
+        page,
+        email="sterling@gmail.com",
+        current_password="OldPassword123",
+        new_password="NewStrongPass8899",
+        totp_secret="JBSWY3DPEHPK3PXP",
+        on_step=steps.append,
+    )
+
+    assert res.success is True
+    assert len(totp_calls) == 2
+    assert totp_calls[1] - totp_calls[0] >= 2.5
+    assert any(step.get("name") == "2FA 验证码校验失败" for step in steps)
+
+
+def test_change_password_wrong_totp_twice_reports_manual_verification(monkeypatch):
+    page = _FakeGooglePasswordPage()
+    now = {"t": 100.0}
+    totp_calls: list[float] = []
+
+    def fake_navigate(p, url, **kw):
+        p.url = "https://accounts.google.com/v3/signin/challenge/totp?hl=en"
+        p.html = '<input id="totpPin" name="totpPin" placeholder="Enter code">'
+        p.text = "Verify it’s you\nGet a verification code from the Google Authenticator app\nEnter code"
+        return True
+
+    def fake_sleep(sec, ct=None, **kw):
+        now["t"] += max(0.5, sec)
+
+    def fake_enter_totp(p, secret, timeout=3):
+        totp_calls.append(now["t"])
+        p.text = (
+            "Verify it’s you\n"
+            "Get a verification code from the Google Authenticator app\n"
+            "Wrong code. Try again."
+        )
+        return True
+
+    monkeypatch.setattr(password_ops, "safe_navigate", fake_navigate)
+    monkeypatch.setattr(password_ops, "wait_page_stable", lambda p, **kw: True)
+    monkeypatch.setattr(password_ops, "_sleep_cancellable", fake_sleep)
+    monkeypatch.setattr(password_ops.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(password_ops, "_page_text_snapshot", lambda p: (p.url, p.html, p.text))
+    monkeypatch.setattr(password_ops, "enter_totp", fake_enter_totp)
+
+    res = password_ops.change_password_sync(
+        page,
+        email="sterling@gmail.com",
+        current_password="OldPassword123",
+        new_password="NewStrongPass8899",
+        totp_secret="JBSWY3DPEHPK3PXP",
+    )
+
+    assert res.success is False
+    assert res.error_code == ErrorCode.INVALID_CREDENTIALS
+    assert res.extra.get("needs_manual") is True
+    assert "已自动改用新验证码重试" in res.message
+    assert len(totp_calls) == 2
+
+
 def test_password_ops_run_js_scripts_all_have_top_level_return(monkeypatch):
     """DrissionPage run_js 会包裹 function(){<script>}，所有 IIFE 必须以 return 开头才能返回值。"""
     scripts: list[str] = []
@@ -605,10 +700,12 @@ def test_batch_password_manager_random_each_persists_only_successes(monkeypatch)
     assert item_b["new_password"] == ""
     assert 2 not in updated_fields
 
-    # 账号 1 浏览器原本就在运行，不拉起也不关闭；账号 2 自动拉起并在批量模式下自动关闭
+    # 账号 1 浏览器原本就在运行，不拉起也不关闭；账号 2 触发人工验证，自动拉起后保留浏览器等待远程桌面接管
     assert launched == [102]
-    assert stopped == [102]
+    assert stopped == []
     assert 101 in running_profiles
+    assert 102 in running_profiles
+    assert item_b["browser_running"] is True
 
 
 def test_single_account_manual_failure_keeps_auto_launched_browser_open(monkeypatch):
@@ -671,6 +768,385 @@ def test_single_account_manual_failure_keeps_auto_launched_browser_open(monkeypa
     assert snap["items"][0]["needs_manual"] is True
     assert snap["items"][0]["browser_running"] is True
     assert stopped == []
+
+
+def test_batch_password_runs_items_in_parallel_bounded_by_browser_limit(monkeypatch):
+    """批量改密并行执行，同时运行的账号数不超过系统设置中的浏览器并发上限。"""
+    from contextlib import contextmanager
+
+    from services.automation import password_batch as pb_mod
+
+    account_ids = list(range(801, 806))
+    accounts = {
+        aid: SimpleNamespace(id=aid, email=f"p{aid}@gmail.com", password="enc", totp_secret="", recovery_email="")
+        for aid in account_ids
+    }
+    running_profiles: set[int] = set()
+    launched: list[int] = []
+    stopped: list[int] = []
+
+    class _FakeQuery:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def filter(self, *args, **kwargs):
+            cond = args[0] if args else None
+            right = getattr(cond, "right", None)
+            val = getattr(right, "value", None)
+            if isinstance(val, int):
+                return _FakeQuery([r for r in self._rows if r.id == val])
+            if isinstance(val, (list, tuple, set)):
+                return _FakeQuery([r for r in self._rows if r.id in val])
+            return self
+
+        def all(self):
+            return list(self._rows)
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+    @contextmanager
+    def fake_db_session():
+        yield SimpleNamespace(query=lambda model: _FakeQuery(list(accounts.values())))
+
+    class _FakeBrowserManager:
+        def _get_max_concurrent_browsers(self) -> int:
+            return 2
+
+        def is_running(self, pid: int) -> bool:
+            return pid in running_profiles
+
+        async def launch(self, profile, *, headless=None, wait_timeout=0.0, cancel_token=None):
+            running_profiles.add(profile.id)
+            launched.append(profile.id)
+
+        async def stop(self, profile_id: int):
+            running_profiles.discard(profile_id)
+            stopped.append(profile_id)
+
+    active = 0
+    max_active = 0
+
+    async def fake_run_change_password(
+        profile_id, email, current_password, new_password, totp_secret="", recovery_email="",
+        on_step=None, cancel_token=None,
+    ):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.05)
+            return AutomationResult(
+                True,
+                f"密码修改成功: {email}",
+                extra={"new_password": new_password, "password_length": len(new_password)},
+            )
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(pb_mod, "get_db_session", fake_db_session)
+    monkeypatch.setattr(pb_mod, "browser_manager", _FakeBrowserManager())
+    monkeypatch.setattr(
+        pb_mod,
+        "ensure_account_browser_profile",
+        lambda aid: (SimpleNamespace(id=8000 + aid, account=accounts[aid]), (8000 + aid) in running_profiles),
+    )
+    monkeypatch.setattr(pb_mod, "run_change_password", fake_run_change_password)
+    monkeypatch.setattr(pb_mod, "update_account_fields", lambda aid, **fields: None)
+    monkeypatch.setattr(pb_mod, "save_browser_cookies", lambda aid, pid: None)
+    monkeypatch.setattr(pb_mod.automation_job_manager, "_get_slot_limit", lambda slot_type: 10)
+
+    manager = PasswordBatchManager()
+
+    async def _run():
+        batch = manager.start_batch(
+            account_ids=account_ids,
+            mode="random_shared",
+            length=16,
+            auto_close_browser=True,
+        )
+        await batch._task
+        return batch.to_snapshot()
+
+    snap = asyncio.run(_run())
+    assert snap["status"] == "completed"
+    assert snap["success_count"] == len(account_ids)
+    assert max_active == 2
+    assert sorted(launched) == sorted(8000 + aid for aid in account_ids)
+    assert sorted(stopped) == sorted(launched)
+    assert running_profiles == set()
+
+
+def test_retry_password_batch_requeues_failed_item_within_running_batch(monkeypatch):
+    """并行批次运行中重试单个失败账号：复用同一批次与已保留浏览器，不打断其他账号。"""
+    from contextlib import contextmanager
+
+    from services.automation import password_batch as pb_mod
+
+    accounts = {
+        901: SimpleNamespace(id=901, email="slow@gmail.com", password="enc", totp_secret="", recovery_email=""),
+        902: SimpleNamespace(id=902, email="manual@gmail.com", password="enc", totp_secret="", recovery_email=""),
+    }
+    running_profiles: set[int] = set()
+    launched: list[int] = []
+    stopped: list[int] = []
+    attempts: dict[str, int] = {}
+
+    class _FakeQuery:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def filter(self, *args, **kwargs):
+            cond = args[0] if args else None
+            right = getattr(cond, "right", None)
+            val = getattr(right, "value", None)
+            if isinstance(val, int):
+                return _FakeQuery([r for r in self._rows if r.id == val])
+            if isinstance(val, (list, tuple, set)):
+                return _FakeQuery([r for r in self._rows if r.id in val])
+            return self
+
+        def all(self):
+            return list(self._rows)
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+    @contextmanager
+    def fake_db_session():
+        yield SimpleNamespace(query=lambda model: _FakeQuery(list(accounts.values())))
+
+    class _FakeBrowserManager:
+        def _get_max_concurrent_browsers(self) -> int:
+            return 3
+
+        def is_running(self, pid: int) -> bool:
+            return pid in running_profiles
+
+        async def launch(self, profile, *, headless=None, wait_timeout=0.0, cancel_token=None):
+            running_profiles.add(profile.id)
+            launched.append(profile.id)
+
+        async def stop(self, profile_id: int):
+            running_profiles.discard(profile_id)
+            stopped.append(profile_id)
+
+    release_slow = asyncio.Event()
+
+    async def fake_run_change_password(
+        profile_id, email, current_password, new_password, totp_secret="", recovery_email="",
+        on_step=None, cancel_token=None,
+    ):
+        attempts[email] = attempts.get(email, 0) + 1
+        if email == "slow@gmail.com":
+            await release_slow.wait()
+            return AutomationResult(True, f"密码修改成功: {email}", extra={"new_password": new_password})
+        if attempts[email] == 1:
+            return AutomationResult(
+                False,
+                "触发 Google reCAPTCHA 人机验证",
+                error_code=ErrorCode.CAPTCHA_REQUIRED,
+                extra={"needs_manual": True},
+            )
+        return AutomationResult(True, f"密码修改成功: {email}", extra={"new_password": new_password})
+
+    monkeypatch.setattr(pb_mod, "get_db_session", fake_db_session)
+    monkeypatch.setattr(pb_mod, "browser_manager", _FakeBrowserManager())
+    monkeypatch.setattr(
+        pb_mod,
+        "ensure_account_browser_profile",
+        lambda aid: (SimpleNamespace(id=9000 + aid, account=accounts[aid]), (9000 + aid) in running_profiles),
+    )
+    monkeypatch.setattr(pb_mod, "run_change_password", fake_run_change_password)
+    monkeypatch.setattr(pb_mod, "update_account_fields", lambda aid, **fields: None)
+    monkeypatch.setattr(pb_mod, "save_browser_cookies", lambda aid, pid: None)
+    monkeypatch.setattr(pb_mod.automation_job_manager, "_get_slot_limit", lambda slot_type: 10)
+
+    manager = PasswordBatchManager()
+
+    async def _run():
+        batch = manager.start_batch(
+            account_ids=[901, 902],
+            mode="random_each",
+            length=16,
+            auto_close_browser=True,
+        )
+        for _ in range(200):
+            snap = batch.to_snapshot()
+            items = {i["account_id"]: i for i in snap["items"]}
+            if items[902]["status"] == "failed":
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("902 did not fail in time")
+        assert items[901]["status"] == "running"
+        assert items[902]["needs_manual"] is True
+        assert items[902]["browser_running"] is True
+        assert 9902 in running_profiles
+
+        same = manager.retry_batch(batch.batch_id, account_ids=[902])
+        assert same is batch
+        assert same.batch_id == batch.batch_id
+
+        for _ in range(200):
+            snap = batch.to_snapshot()
+            items = {i["account_id"]: i for i in snap["items"]}
+            if items[902]["status"] == "success":
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("902 retry did not succeed in time")
+        assert items[901]["status"] == "running"
+
+        release_slow.set()
+        await batch._task
+        return batch.to_snapshot()
+
+    snap = asyncio.run(_run())
+    assert snap["status"] == "completed"
+    assert snap["success_count"] == 2
+    assert attempts == {"slow@gmail.com": 1, "manual@gmail.com": 2}
+    assert sorted(launched) == [9901, 9902]
+    assert sorted(stopped) == [9901, 9902]
+    assert running_profiles == set()
+
+
+def test_retry_password_batch_revives_finished_batch_in_place(monkeypatch):
+    """已结束的批次重试失败账号时，仍在原批次内续跑并保留之前的成功结果。"""
+    from contextlib import contextmanager
+
+    from services.automation import password_batch as pb_mod
+
+    accounts = {
+        911: SimpleNamespace(id=911, email="done@gmail.com", password="enc", totp_secret="", recovery_email=""),
+        912: SimpleNamespace(id=912, email="manual@gmail.com", password="enc", totp_secret="", recovery_email=""),
+    }
+    running_profiles: set[int] = set()
+    attempts: dict[str, int] = {}
+
+    class _FakeQuery:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def filter(self, *args, **kwargs):
+            cond = args[0] if args else None
+            right = getattr(cond, "right", None)
+            val = getattr(right, "value", None)
+            if isinstance(val, int):
+                return _FakeQuery([r for r in self._rows if r.id == val])
+            if isinstance(val, (list, tuple, set)):
+                return _FakeQuery([r for r in self._rows if r.id in val])
+            return self
+
+        def all(self):
+            return list(self._rows)
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+    @contextmanager
+    def fake_db_session():
+        yield SimpleNamespace(query=lambda model: _FakeQuery(list(accounts.values())))
+
+    class _FakeBrowserManager:
+        def _get_max_concurrent_browsers(self) -> int:
+            return 2
+
+        def is_running(self, pid: int) -> bool:
+            return pid in running_profiles
+
+        async def launch(self, profile, *, headless=None, wait_timeout=0.0, cancel_token=None):
+            running_profiles.add(profile.id)
+
+        async def stop(self, profile_id: int):
+            running_profiles.discard(profile_id)
+
+    async def fake_run_change_password(
+        profile_id, email, current_password, new_password, totp_secret="", recovery_email="",
+        on_step=None, cancel_token=None,
+    ):
+        attempts[email] = attempts.get(email, 0) + 1
+        if email == "manual@gmail.com" and attempts[email] == 1:
+            return AutomationResult(
+                False,
+                "触发 Google reCAPTCHA 人机验证",
+                error_code=ErrorCode.CAPTCHA_REQUIRED,
+                extra={"needs_manual": True},
+            )
+        return AutomationResult(
+            True,
+            f"密码修改成功: {email}",
+            extra={"new_password": new_password},
+        )
+
+    monkeypatch.setattr(pb_mod, "get_db_session", fake_db_session)
+    monkeypatch.setattr(pb_mod, "browser_manager", _FakeBrowserManager())
+    monkeypatch.setattr(
+        pb_mod,
+        "ensure_account_browser_profile",
+        lambda aid: (SimpleNamespace(id=9100 + aid, account=accounts[aid]), (9100 + aid) in running_profiles),
+    )
+    monkeypatch.setattr(pb_mod, "run_change_password", fake_run_change_password)
+    monkeypatch.setattr(pb_mod, "update_account_fields", lambda aid, **fields: None)
+    monkeypatch.setattr(pb_mod, "save_browser_cookies", lambda aid, pid: None)
+    monkeypatch.setattr(pb_mod.automation_job_manager, "_get_slot_limit", lambda slot_type: 10)
+
+    manager = PasswordBatchManager()
+
+    async def _run():
+        batch = manager.start_batch(
+            account_ids=[911, 912],
+            mode="random_each",
+            length=12,
+            auto_close_browser=True,
+        )
+        old_task = batch._task
+        old_token = batch.cancel_token
+        original_started_at = batch.started_at
+        await old_task
+
+        first = batch.to_snapshot()
+        first_items = {item["account_id"]: item for item in first["items"]}
+        assert first["status"] == "partial"
+        assert first["total"] == 2
+        assert first_items[911]["status"] == "success"
+        assert first_items[912]["status"] == "failed"
+        assert first_items[912]["needs_manual"] is True
+        completed_password = first_items[911]["new_password"]
+        assert len(completed_password) == 12
+
+        revived = manager.retry_batch(batch.batch_id, account_ids=[912])
+        assert revived is batch
+        assert batch.batch_id == first["batch_id"]
+        assert batch.status == "running"
+        assert batch.finished_at is None
+        assert batch.started_at == original_started_at
+        assert batch.cancel_token is not old_token
+        assert batch._task is not old_task
+
+        during = batch.to_snapshot()
+        during_items = {item["account_id"]: item for item in during["items"]}
+        assert during["total"] == 2
+        assert during_items[911]["status"] == "success"
+        assert during_items[911]["new_password"] == completed_password
+        assert during_items[912]["status"] == "pending"
+        assert during_items[912]["needs_manual"] is False
+
+        await batch._task
+        return batch.batch_id, completed_password, batch.to_snapshot()
+
+    batch_id, completed_password, final = asyncio.run(_run())
+    assert final["batch_id"] == batch_id
+    assert final["status"] == "completed"
+    assert final["total"] == 2
+    assert final["success_count"] == 2
+    assert final["failed_count"] == 0
+    final_items = {item["account_id"]: item for item in final["items"]}
+    assert final_items[911]["new_password"] == completed_password
+    assert len(final_items[912]["new_password"]) == 12
+    assert final_items[912]["new_password"] != completed_password
+    assert attempts == {"done@gmail.com": 1, "manual@gmail.com": 2}
+    assert running_profiles == set()
 
 
 def test_ws_change_password_persists_password_on_success(api_test_app, monkeypatch):
@@ -1122,7 +1598,7 @@ def test_account_chooser_with_password_query_is_cold_login_not_resumable():
 
 
 def test_retry_password_batch_endpoint_reuses_custom_password_and_guards(api_test_app, monkeypatch):
-    """POST /password/batch/{batch_id}/retry 沿用原 custom/random_shared 密码续跑，并校验 404/400/409。"""
+    """POST /password/batch/{batch_id}/retry 在原批次内沿用密码配置续跑，并校验 404/400/409。"""
     from contextlib import contextmanager
 
     from services.automation import password_batch as pb_mod
@@ -1266,8 +1742,10 @@ def test_retry_password_batch_endpoint_reuses_custom_password_and_guards(api_tes
         )
         assert retry_resp.status_code == 200
         retry_batch_id = retry_resp.json()["batch_id"]
-        assert retry_batch_id != batch_id
+        assert retry_batch_id == batch_id
         assert retry_resp.json()["mode"] == "custom"
+        assert retry_resp.json()["total"] == 2
+        assert {item["account_id"] for item in retry_resp.json()["items"]} == {11, 12}
         assert "shared_password" not in retry_resp.json()
 
         for _ in range(40):
@@ -1276,8 +1754,12 @@ def test_retry_password_batch_endpoint_reuses_custom_password_and_guards(api_tes
                 break
             time.sleep(0.02)
         assert retry_snap["status"] == "completed"
-        assert retry_snap["success_count"] == 1
-        assert retry_snap["items"][0]["account_id"] == 12
-        assert retry_snap["items"][0]["new_password"] == "NewRestPass987"
+        assert retry_snap["total"] == 2
+        assert retry_snap["success_count"] == 2
+        retry_items = {item["account_id"]: item for item in retry_snap["items"]}
+        assert retry_items[11]["status"] == "success"
+        assert retry_items[12]["status"] == "success"
+        assert retry_items[11]["new_password"] == "NewRestPass987"
+        assert retry_items[12]["new_password"] == "NewRestPass987"
 
     assert persisted == [(11, "NewRestPass987"), (12, "NewRestPass987")]

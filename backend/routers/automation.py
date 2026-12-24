@@ -32,6 +32,11 @@ from services.automation import (
     run_remove_family_member,
     run_send_family_invite,
 )
+from services.automation.device_signout_batch import (
+    DeviceSignoutBatchConflictError,
+    DeviceSignoutBatchNotFoundError,
+    device_signout_batch_manager,
+)
 from services.automation.job_manager import automation_job_manager
 from services.automation.password_batch import (
     PasswordBatchConflictError,
@@ -109,6 +114,15 @@ class BatchChangePasswordRequest(BaseModel):
 
 
 class RetryPasswordBatchRequest(BaseModel):
+    account_ids: list[int] | None = None
+
+
+class StartDeviceSignoutBatchRequest(BaseModel):
+    account_ids: list[int]
+    auto_close_browser: bool = True
+
+
+class RetryDeviceSignoutBatchRequest(BaseModel):
     account_ids: list[int] | None = None
 
 
@@ -542,6 +556,61 @@ async def retry_password_batch(batch_id: str, req: RetryPasswordBatchRequest | N
     except PasswordBatchNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     except PasswordBatchConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    return batch.to_snapshot()
+
+
+@router.post("/signout-others/batch")
+async def start_signout_others_batch(req: StartDeviceSignoutBatchRequest):
+    """启动批量登出 Google 其他设备后台任务（刷新页面不中断）。"""
+    try:
+        batch = device_signout_batch_manager.start_batch(
+            account_ids=req.account_ids,
+            auto_close_browser=req.auto_close_browser,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    return batch.to_snapshot()
+
+
+@router.get("/signout-others/batch")
+async def list_signout_others_batches():
+    """查询运行中与近期完成的批量登出任务快照。"""
+    return {"batches": device_signout_batch_manager.list_batches()}
+
+
+@router.get("/signout-others/batch/{batch_id}")
+async def get_signout_others_batch(batch_id: str):
+    """获取指定批量登出任务的实时进度快照。"""
+    batch = device_signout_batch_manager.get_batch(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="批量登出任务不存在或已过期")
+    return batch.to_snapshot()
+
+
+@router.post("/signout-others/batch/{batch_id}/cancel")
+async def cancel_signout_others_batch(batch_id: str):
+    """取消正在进行的批量登出任务。"""
+    cancelled = await device_signout_batch_manager.cancel_batch(batch_id)
+    return {"cancelled": cancelled, "batch_id": batch_id}
+
+
+@router.post("/signout-others/batch/{batch_id}/retry")
+async def retry_signout_others_batch(
+    batch_id: str,
+    req: RetryDeviceSignoutBatchRequest | None = None,
+):
+    """在原批次内续跑指定或全部失败/已取消账号。"""
+    try:
+        batch = device_signout_batch_manager.retry_batch(
+            batch_id,
+            account_ids=req.account_ids if req else None,
+        )
+    except DeviceSignoutBatchNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except DeviceSignoutBatchConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))

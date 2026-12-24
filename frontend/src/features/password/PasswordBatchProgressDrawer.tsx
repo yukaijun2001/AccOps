@@ -1,4 +1,5 @@
 import {
+  Alert,
   App,
   Button,
   Drawer,
@@ -24,6 +25,7 @@ import {
   EyeOutlined,
   LoadingOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
   StopOutlined,
 } from '@ant-design/icons'
 import { useMemo, useState } from 'react'
@@ -160,6 +162,10 @@ export function PasswordBatchProgressDrawer({
     () => (batch?.items ?? []).filter((item) => item.status === 'failed'),
     [batch?.items],
   )
+  const manualItems = useMemo(
+    () => (batch?.items ?? []).filter((item) => item.status === 'failed' && item.needs_manual),
+    [batch?.items],
+  )
 
   const succeededCount = batch?.success_count ?? 0
   const percent = batch && batch.total > 0
@@ -256,12 +262,21 @@ export function PasswordBatchProgressDrawer({
       render: (_, record) => {
         const badge = formatAutomationErrorBadge(record.error_code)
         const latestStep = record.steps.length > 0 ? record.steps[record.steps.length - 1] : null
+        const needsManual = record.status === 'failed' && record.needs_manual
+        const canOpenManual = needsManual && record.browser_running
+        const canRelaunchManual = needsManual && !record.browser_running
+        const canRetry = record.status === 'failed' || record.status === 'cancelled'
         return (
           <Flex vertical gap={4}>
             <Flex align="center" gap={6} wrap>
               {record.status === 'failed' && badge ? (
                 <Tag color={record.needs_manual ? 'orange' : 'error'} style={{ margin: 0, fontSize: 11 }}>
                   {badge}
+                </Tag>
+              ) : null}
+              {needsManual ? (
+                <Tag color="orange" style={{ margin: 0, fontSize: 11 }}>
+                  需人工验证
                 </Tag>
               ) : null}
               <Text
@@ -275,12 +290,25 @@ export function PasswordBatchProgressDrawer({
                   : record.message || (record.status === 'pending' ? '排队等待中' : '')}
               </Text>
             </Flex>
-            {(record.browser_running || (record.status === 'failed' && batch?.status !== 'running')) ? (
+            {(canOpenManual || canRelaunchManual || canRetry || record.browser_running) ? (
               <Space size={6} wrap>
-                {record.browser_running ? (
+                {canOpenManual ? (
+                  <Tooltip title="打开远程桌面完成人机验证，然后点击「我已完成验证，继续改密」">
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<SafetyCertificateOutlined />}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onOpenRemoteDesktop(record)
+                      }}
+                    >
+                      人工验证
+                    </Button>
+                  </Tooltip>
+                ) : record.browser_running ? (
                   <Button
                     size="small"
-                    type={record.needs_manual ? 'primary' : 'default'}
                     icon={<DesktopOutlined />}
                     onClick={(e) => {
                       e.stopPropagation()
@@ -290,7 +318,23 @@ export function PasswordBatchProgressDrawer({
                     远程桌面
                   </Button>
                 ) : null}
-                {record.status === 'failed' && batch?.status !== 'running' ? (
+                {canRelaunchManual ? (
+                  <Tooltip title="浏览器已关闭，点击重新拉起并进入人机验证页面">
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<ReloadOutlined />}
+                      loading={retrying}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onRetryFailed([record])
+                      }}
+                    >
+                      重新打开验证
+                    </Button>
+                  </Tooltip>
+                ) : null}
+                {canRetry && !canRelaunchManual ? (
                   <Button
                     size="small"
                     icon={<ReloadOutlined />}
@@ -300,7 +344,7 @@ export function PasswordBatchProgressDrawer({
                       onRetryFailed([record])
                     }}
                   >
-                    重试
+                    {record.status === 'cancelled' ? '重新执行' : '重试'}
                   </Button>
                 ) : null}
               </Space>
@@ -360,6 +404,11 @@ export function PasswordBatchProgressDrawer({
                   进度 {batch.completed_count} / {batch.total}
                 </Text>
                 <Tag color="success" style={{ margin: 0 }}>成功 {batch.success_count}</Tag>
+                {batch.status === 'running' && batch.running_count > 0 ? (
+                  <Tag color="processing" style={{ margin: 0 }}>
+                    并行执行中 {batch.running_count}
+                  </Tag>
+                ) : null}
                 {batch.failed_count > 0 ? (
                   <Tag color="error" style={{ margin: 0 }}>失败 {batch.failed_count}</Tag>
                 ) : null}
@@ -385,6 +434,20 @@ export function PasswordBatchProgressDrawer({
               size="small"
             />
           </div>
+
+          {manualItems.length > 0 ? (
+            <Alert
+              type="warning"
+              showIcon
+              title={`${manualItems.length} 个账号触发了人机验证，需要人工处理`}
+              description={
+                <span>
+                  点击对应行的「人工验证」打开远程桌面，在浏览器中完成验证后，再点击远程桌面右上角的「我已完成验证，继续改密」即可从当前页面继续。
+                  {batch.status === 'running' ? ' 验证期间其他账号会继续并行执行，不会被打断。' : ''}
+                </span>
+              }
+            />
+          ) : null}
 
           {/* 快捷操作栏 */}
           <Flex justify="space-between" align="center" wrap gap={8}>

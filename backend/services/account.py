@@ -12,6 +12,7 @@ from models.database import get_db_session
 from models.orm import Account, Group, Tag, account_tags_table
 from services.group_sync import clear_account_family_state
 from services.region import REGION_NONE, REGION_SOURCE_MANUAL, normalize_region_code
+from services.totp_guard import normalize_totp_key
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ def format_account_export_line(email: str, password: str, totp_secret: str) -> s
     return EXPORT_SEPARATOR.join([
         (email or "").strip(),
         password or "",
-        totp_secret or "",
+        normalize_totp_key(totp_secret or ""),
     ])
 
 
@@ -160,6 +161,9 @@ class AccountService:
                 family_owner_email = group_meta.get("owner_email", "")
                 family_members = group_meta.get("members", [])
 
+        totp_changed_at = getattr(account, "totp_secret_changed_at", None)
+        totp_secret_norm = normalize_totp_key(account.totp_secret or "")
+
         return {
             "id": account.id,
             "email": account.email,
@@ -169,7 +173,10 @@ class AccountService:
                 account.password_changed_at.isoformat() if account.password_changed_at else None
             ),
             "recovery_email": account.recovery_email or "",
-            "totp_secret": account.totp_secret or "",
+            # 2FA 密钥统一大写、去空格/连字符，避免 Google setup key 的展示格式带入本地
+            "totp_secret": totp_secret_norm,
+            "new_totp_secret": totp_secret_norm if totp_changed_at else "",
+            "totp_secret_changed_at": totp_changed_at.isoformat() if totp_changed_at else None,
             "family_group_id": account.family_group_id,
             "family_group_name": family_group_name,
             "is_family_owner": is_family_owner,
@@ -574,7 +581,7 @@ class AccountService:
             "id": row.id,
             "email": (row.email or "").strip(),
             "password": row.password or "",
-            "totp_secret": row.totp_secret or "",
+            "totp_secret": normalize_totp_key(row.totp_secret or ""),
         }
 
     def _iter_export_by_ids(self, ordered_ids: list[int]) -> Iterator[dict]:
@@ -858,7 +865,7 @@ class AccountService:
                     "email": email,
                     "password": item.get("password", "") or "",
                     "recovery_email": item.get("recovery_email", "") or "",
-                    "totp_secret": item.get("totp_secret", "") or "",
+                    "totp_secret": normalize_totp_key(item.get("totp_secret", "") or ""),
                     "notes": item.get("notes", "") or "",
                 }
             )
@@ -1028,7 +1035,7 @@ class AccountService:
             email=email,
             password=password,
             recovery_email=recovery_email,
-            totp_secret=totp_secret,
+            totp_secret=normalize_totp_key(totp_secret),
             family_group_id=family_group_id,
             notes=notes,
         )
@@ -1066,7 +1073,9 @@ class AccountService:
         if not password:
             account.password_changed_at = None
         account.recovery_email = recovery_email
-        account.totp_secret = totp_secret
+        account.totp_secret = normalize_totp_key(totp_secret)
+        if not account.totp_secret:
+            account.totp_secret_changed_at = None
         # 仅在显式传入时更新，避免编辑账号时意外清空家庭组关联
         if family_group_id is not None:
             account.family_group_id = family_group_id
@@ -1093,66 +1102,112 @@ class AccountService:
 
         self.db.commit()
 
-    def delete(self, account_id: int):
-        """删除账号及其本地关系。
+    def _cleanup_profile_directories(self, profile_ids_by_account: dict[int, list[int]]) -> None:
+        """同步清理未运行浏览器磁盘 Profile 目录，防止累积孤儿目录。"""
+        if not profile_ids_by_account:
+            return
+        from services.browser import browser_manager
 
-        家庭组的 ``main_account_id`` 是一条反向外键，默认没有
-        ``ON DELETE`` 行为。直接删除家庭组管理员会先触发
-        ``family_groups_main_account_id_fkey``，导致接口返回 500。
-        删除管理员时，本地家庭组已经没有可用的管理员，因此按
-        ``GroupService.delete`` 的语义一并删除本地分组，并清理其余
-        成员的家庭组状态；删除普通成员则保留分组。
-
-        Returns:
-            ``True`` 删除成功，``False`` 表示账号不存在。
-        """
-        account = self.db.get(Account, account_id)
-        if not account:
-            return False
-
-        profile_ids = [p.id for p in list(account.browser_profiles or [])]
-
-        # 先处理反向外键，确保删除账号时不会违反
-        # family_groups.main_account_id -> accounts.id。
-        owned_groups = (
-            self.db.query(Group)
-            .filter(Group.main_account_id == account_id)
-            .all()
-        )
-        for group in owned_groups:
-            members = (
-                self.db.query(Account)
-                .filter(
-                    Account.family_group_id == group.id,
-                    Account.id != account_id,
-                )
-                .all()
-            )
-            for member in members:
-                clear_account_family_state(member)
-
-            # 先解除反向外键，再删除本地分组。
-            group.main_account_id = None
-            self.db.flush()
-            self.db.delete(group)
-
-        # 普通成员或管理员账号都不应再保留指向本地分组的关系。
-        account.family_group_id = None
-        self.db.flush()
-        self.db.delete(account)
-        self.db.commit()
-
-        # 同步清理该账号关联的未运行浏览器磁盘 Profile 目录，防止累积孤儿目录
-        if profile_ids:
-            from services.browser import browser_manager
-
+        for account_id, profile_ids in profile_ids_by_account.items():
             for pid in profile_ids:
                 try:
                     if not browser_manager.is_running(pid):
                         browser_manager.delete_profile_data(pid)
                 except Exception as exc:
-                    logger.warning("删除账号 %s 后清理 Profile %s 磁盘目录失败: %s", account_id, pid, exc)
-        return True
+                    logger.warning(
+                        "删除账号 %s 后清理 Profile %s 磁盘目录失败: %s",
+                        account_id,
+                        pid,
+                        exc,
+                    )
+
+    def delete_many(self, account_ids: list[int]) -> dict[str, list[int]]:
+        """原子删除多个账号及其本地关系。
+
+        家庭组的 ``main_account_id`` 是一条反向外键，默认没有
+        ``ON DELETE`` 行为。批量删除管理员时，本地家庭组已经没有可用的
+        管理员，因此与单账号删除保持一致：一并删除本地分组，并清理其余
+        成员的家庭组状态；删除普通成员则保留分组。
+
+        Returns:
+            ``deleted_ids`` 按传入顺序返回实际删除的账号 ID；
+            ``missing_ids`` 返回不存在或已被删除的账号 ID。
+        """
+        unique_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in account_ids:
+            account_id = int(raw_id)
+            if account_id in seen:
+                continue
+            seen.add(account_id)
+            unique_ids.append(account_id)
+        if not unique_ids:
+            return {"deleted_ids": [], "missing_ids": []}
+
+        accounts = (
+            self.db.query(Account)
+            .filter(Account.id.in_(unique_ids))
+            .all()
+        )
+        account_by_id = {account.id: account for account in accounts}
+        deleted_ids = [account_id for account_id in unique_ids if account_id in account_by_id]
+        missing_ids = [account_id for account_id in unique_ids if account_id not in account_by_id]
+        if not deleted_ids:
+            return {"deleted_ids": [], "missing_ids": missing_ids}
+
+        profile_ids_by_account = {
+            account.id: [profile.id for profile in list(account.browser_profiles or [])]
+            for account in accounts
+        }
+
+        try:
+            # 先解除所有待删除账号指向家庭组的关系，避免批量删除管理员时
+            # 循环外键阻塞家庭组删除。
+            for account in accounts:
+                account.family_group_id = None
+            self.db.flush()
+
+            owned_groups = (
+                self.db.query(Group)
+                .filter(Group.main_account_id.in_(deleted_ids))
+                .all()
+            )
+            for group in owned_groups:
+                members = (
+                    self.db.query(Account)
+                    .filter(
+                        Account.family_group_id == group.id,
+                        ~Account.id.in_(deleted_ids),
+                    )
+                    .all()
+                )
+                for member in members:
+                    clear_account_family_state(member)
+
+                # 先解除反向外键，再删除本地分组。
+                group.main_account_id = None
+                self.db.flush()
+                self.db.delete(group)
+
+            self.db.flush()
+            for account in accounts:
+                self.db.delete(account)
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        self._cleanup_profile_directories(profile_ids_by_account)
+        return {"deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+    def delete(self, account_id: int):
+        """删除单个账号及其本地关系。
+
+        Returns:
+            ``True`` 删除成功，``False`` 表示账号不存在。
+        """
+        result = self.delete_many([account_id])
+        return bool(result["deleted_ids"])
 
     def mark_unusable(self, account_id: int) -> bool:
         """手动标记账号为「无法使用」"""

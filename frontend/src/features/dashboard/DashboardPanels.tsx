@@ -21,7 +21,6 @@ import {
   KeyOutlined,
   RightOutlined,
   RocketOutlined,
-  SafetyCertificateOutlined,
   TeamOutlined,
 } from '@ant-design/icons';
 
@@ -52,6 +51,7 @@ import {
   getSubscriptionMeta,
 } from './dashboardUtils';
 import { getAccountRegionMeta } from '@/features/region/regionUtils';
+import { TotpQrIcon } from '@/components/icons/TotpQrIcon';
 
 const { Text } = Typography;
 
@@ -886,7 +886,7 @@ export const RecentAccountsPanel: React.FC<RecentAccountsPanelProps> = ({
                       <Tag
                         color={item.has_2fa ? 'cyan' : 'default'}
                         style={{ margin: 0, fontSize: 11 }}
-                        icon={<SafetyCertificateOutlined />}
+                        icon={<TotpQrIcon />}
                       >
                         2FA
                       </Tag>

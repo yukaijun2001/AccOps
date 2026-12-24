@@ -38,6 +38,14 @@ from services.automation.types import ErrorCode
             False,
         ),
         (
+            "https://accounts.google.com/v3/signin/challenge/pwd",
+            "",
+            "Welcome Your password was changed 2 hours ago. Try again.",
+            True,
+            "invalid_credentials",
+            False,
+        ),
+        (
             "https://accounts.google.com/v3/signin/deniedsigninrejected?TL=secret",
             "",
             "Couldn't sign you in This browser or app may not be secure",
@@ -625,6 +633,81 @@ def test_finish_login_without_totp_secret_does_not_click_try_another_way(monkeyp
     assert outcome.error_code == "manual_verification_required"
     assert "reCAPTCHA" not in outcome.reason
     assert clicked == []
+
+
+def test_finish_login_retries_wrong_code_with_newly_computed_code(monkeypatch):
+    """TOTP 页显示 Wrong code 时，重新计算一个新的验证码重试，成功则完成登录。"""
+    page = _FakeLoginPage(
+        url="https://accounts.google.com/v3/signin/challenge/totp?TL=wrong-code",
+        html='<input id="totpPin" name="totpPin">',
+        text="Get a verification code from the Google Authenticator app Enter code",
+    )
+    now = {"t": 100.0}
+    calls: list[float] = []
+
+    def fake_sleep(sec):
+        now["t"] += max(sec, 0.5)
+
+    def fake_enter_totp(p, secret, timeout=5):
+        calls.append(now["t"])
+        if len(calls) == 1:
+            # 第一次提交被 Google 判定错误（页面显示 Wrong code）
+            p.text = "Get a verification code from the Google Authenticator app Wrong code. Try again."
+            return True
+        p.url = "https://myaccount.google.com/?hl=en"
+        p.html = "<meta content='user@gmail.com'>"
+        p.text = "Welcome user@gmail.com"
+        return True
+
+    monkeypatch.setattr(browser.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(browser.time, "sleep", fake_sleep)
+    monkeypatch.setattr(browser, "enter_totp", fake_enter_totp)
+    monkeypatch.setattr(browser, "wait_page_stable", lambda *a, **kw: True)
+
+    outcome = browser._finish_login_with_diagnosis(
+        page,
+        "user@gmail.com",
+        totp_secret="JBSWY3DPEHPK3PXP",
+        timeout=10.0,
+    )
+    assert outcome.success is True
+    # 首次提交失败后，等待 2.5 秒防抖并重算新验证码重试一次
+    assert len(calls) == 2
+    assert calls[1] - calls[0] >= 2.5
+
+
+def test_finish_login_wrong_code_twice_returns_invalid_credentials(monkeypatch):
+    page = _FakeLoginPage(
+        url="https://accounts.google.com/v3/signin/challenge/totp?TL=wrong-code",
+        html='<input id="totpPin" name="totpPin">',
+        text="Get a verification code from the Google Authenticator app Enter code",
+    )
+    now = {"t": 100.0}
+    calls = []
+
+    def fake_sleep(sec):
+        now["t"] += max(sec, 0.5)
+
+    def fake_enter_totp(p, secret, timeout=5):
+        calls.append(True)
+        p.text = "Get a verification code from the Google Authenticator app Wrong code. Try again."
+        return True
+
+    monkeypatch.setattr(browser.time, "monotonic", lambda: now["t"])
+    monkeypatch.setattr(browser.time, "sleep", fake_sleep)
+    monkeypatch.setattr(browser, "enter_totp", fake_enter_totp)
+    monkeypatch.setattr(browser, "wait_page_stable", lambda *a, **kw: True)
+
+    outcome = browser._finish_login_with_diagnosis(
+        page,
+        "user@gmail.com",
+        totp_secret="JBSWY3DPEHPK3PXP",
+        timeout=10.0,
+    )
+    assert outcome.success is False
+    assert outcome.error_code == "invalid_credentials"
+    assert outcome.step == "totp"
+    assert len(calls) == 2
 
 
 def test_finish_login_selection_without_authenticator_terminates_cleanly(monkeypatch):

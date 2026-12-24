@@ -28,6 +28,8 @@ export interface Account {
   password_changed_at?: string | null;
   recovery_email?: string;
   totp_secret?: string;
+  new_totp_secret?: string;
+  totp_secret_changed_at?: string | null;
   family_group_id?: number;
   family_group_name?: string;
   is_family_owner?: boolean;

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
+from services.automation.core.device_signout_ops import signout_other_devices_sync
 from services.automation.core.discover import discover_family_by_cookies
 from services.automation.core.family_ops import (
     accept_family_invite_sync,
@@ -17,6 +18,7 @@ from services.automation.core.google_one_ops import (
 from services.automation.core.login import auto_login_sync
 from services.automation.core.password_ops import change_password_sync
 from services.automation.core.payments_ops import change_payments_country_sync
+from services.automation.core.totp_rebind_ops import rebind_totp_sync
 from services.automation.types import (
     AutomationResult,
     CancellationToken,
@@ -280,6 +282,58 @@ async def run_change_password(
         new_password,
         totp_secret,
         recovery_email,
+        on_step=on_step,
+        cancel_token=cancel_token,
+    )
+
+
+async def run_rebind_totp(
+    profile_id: int,
+    email: str,
+    current_password: str,
+    old_totp_secret: str,
+    recovery_email: str = "",
+    account_id: int | None = None,
+    on_step=None,
+    cancel_token=None,
+) -> AutomationResult:
+    """在运行中的浏览器内执行 Google Authenticator 2FA 换绑。"""
+    page, err = _get_page_or_fail(profile_id)
+    if err:
+        return err
+    return await _run_sync(
+        rebind_totp_sync,
+        page,
+        email,
+        current_password,
+        old_totp_secret,
+        recovery_email,
+        account_id,
+        on_step=on_step,
+        cancel_token=cancel_token,
+    )
+
+
+async def run_signout_other_devices(
+    profile_id: int,
+    email: str,
+    current_password: str,
+    totp_secret: str = "",
+    recovery_email: str = "",
+    on_step=None,
+    cancel_token=None,
+) -> AutomationResult:
+    """在运行中的浏览器内登出除当前会话外的 Google 设备。"""
+    page, err = _get_page_or_fail(profile_id)
+    if err:
+        return err
+    return await _run_sync(
+        signout_other_devices_sync,
+        page,
+        email=email,
+        current_password=current_password,
+        totp_secret=totp_secret,
+        recovery_email=recovery_email,
         on_step=on_step,
         cancel_token=cancel_token,
     )

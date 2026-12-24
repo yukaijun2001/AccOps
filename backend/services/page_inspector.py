@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 FLOW_LABELS: dict[str, str] = {
     "payments_country": "改美区流程",
     "password_change": "修改密码流程",
+    "totp_rebind": "换绑 2FA 流程",
+    "device_signout": "登出其他设备流程",
     "oauth": "OAuth 授权流程",
     "family": "家庭组流程",
     "google_one": "Google One 流程",
@@ -46,6 +48,10 @@ STAGE_LABELS: dict[str, str] = {
     "payments_settings": "Payments 设置页",
     "ads_cancel": "Google Ads 撤销页",
     "password_form": "修改密码表单页",
+    "authenticator": "Authenticator 设置页",
+    "device_list": "Google 设备列表页",
+    "device_detail": "其他设备详情页",
+    "security_hub": "安全设置页",
     "oauth_consent": "OAuth 授权页",
     "ready": "账号主页已就绪",
     "blank": "空白页",
@@ -55,6 +61,8 @@ STAGE_LABELS: dict[str, str] = {
 _FLOW_TO_RECOMMENDED_ACTION: dict[str, str] = {
     "payments_country": "payments-country",
     "password_change": "password-change",
+    "totp_rebind": "rebind-2fa",
+    "device_signout": "signout-others",
     "oauth": "oauth",
     "login": "login",
 }
@@ -66,6 +74,14 @@ _ACTION_TO_FLOW: dict[str, str] = {
     "password-change": "password_change",
     "password_change": "password_change",
     "oauth": "oauth",
+    "rebind-2fa": "totp_rebind",
+    "rebind_2fa": "totp_rebind",
+    "rebind2fa": "totp_rebind",
+    "totp_rebind": "totp_rebind",
+    "signout-others": "device_signout",
+    "signout_others": "device_signout",
+    "signoutothers": "device_signout",
+    "device_signout": "device_signout",
     "family-share-one": "google_one",
     "login": "login",
 }
@@ -73,6 +89,8 @@ _ACTION_TO_FLOW: dict[str, str] = {
 _ACTION_RESUME_LABELS: dict[str, str] = {
     "payments-country": "我已完成验证，继续改美区",
     "password-change": "我已完成验证，继续改密",
+    "rebind-2fa": "我已完成验证，继续换绑 2FA",
+    "signout-others": "我已完成验证，继续登出其他设备",
     "oauth": "我已完成验证，继续 OAuth",
     "login": "我已完成验证，继续登录",
 }
@@ -91,6 +109,8 @@ _STAGE_PRIORITY: dict[str, int] = {
     "ads_cancel": 70,
     "payments_reauth": 68,
     "password_form": 66,
+    "authenticator": 58,
+    "security_hub": 56,
     "oauth_consent": 64,
     "payments_settings": 60,
     "interstitial": 55,
@@ -254,6 +274,15 @@ def _infer_flow_from_target_url(target_url: str) -> str:
         "/signinoptions/password" in path or "/password" in path
     ):
         return "password_change"
+    if host == "myaccount.google.com" and "/device-activity" in path:
+        return "device_signout"
+    if host == "myaccount.google.com" and (
+        "/signinoptions/authenticator" in path
+        or "/signinoptions/two-step-verification" in path
+        or "/signinoptions/totp" in path
+        or "/two-step-verification" in path
+    ):
+        return "totp_rebind"
     if "/o/oauth2/" in path or "/signin/oauth" in path or "oauthchooseaccount" in path:
         return "oauth"
     return ""
@@ -314,10 +343,14 @@ def classify_tab_state(tab: PageTabSnapshot, *, last_action: str = "") -> TabCla
         if not inferred_flow and is_oauth_path:
             inferred_flow = "oauth"
         if not inferred_flow and ("rart" in query or "/reauth" in path):
-            if fallback_flow in ("payments_country", "password_change", "oauth"):
+            if fallback_flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout"):
                 inferred_flow = fallback_flow
         if not inferred_flow:
-            inferred_flow = fallback_flow if fallback_flow in ("payments_country", "password_change", "oauth") else "login"
+            inferred_flow = (
+                fallback_flow
+                if fallback_flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout")
+                else "login"
+            )
 
         if "challenge/recaptcha" in path or "challenge/captcha" in path:
             return TabClassification(
@@ -475,6 +508,56 @@ def classify_tab_state(tab: PageTabSnapshot, *, last_action: str = "") -> TabCla
                 needs_manual=False,
                 can_auto_resume=True,
             )
+        if "device-activity" in path:
+            is_list = path.rstrip("/") == "/device-activity" or path.endswith("/device-activity")
+            return TabClassification(
+                tab_id=tab.tab_id,
+                url=clean_url,
+                title=title,
+                flow="device_signout",
+                stage="device_list" if is_list else "device_detail",
+                needs_manual=False,
+                can_auto_resume=True,
+                continue_flow=continue_flow,
+            )
+        if (fallback_flow == "device_signout") and (path == "/security" or path.startswith("/security/")):
+            return TabClassification(
+                tab_id=tab.tab_id,
+                url=clean_url,
+                title=title,
+                flow="device_signout",
+                stage="security_hub",
+                needs_manual=False,
+                can_auto_resume=True,
+                continue_flow=continue_flow,
+            )
+        if (
+            "/signinoptions/authenticator" in path
+            or "/signinoptions/two-step-verification" in path
+            or "/signinoptions/totp" in path
+            or "/two-step-verification" in path
+        ):
+            return TabClassification(
+                tab_id=tab.tab_id,
+                url=clean_url,
+                title=title,
+                flow="totp_rebind",
+                stage="authenticator",
+                needs_manual=False,
+                can_auto_resume=True,
+                continue_flow=continue_flow,
+            )
+        if (path == "/security" or path.startswith("/security/")) and fallback_flow == "totp_rebind":
+            return TabClassification(
+                tab_id=tab.tab_id,
+                url=clean_url,
+                title=title,
+                flow="totp_rebind",
+                stage="security_hub",
+                needs_manual=False,
+                can_auto_resume=True,
+                continue_flow=continue_flow,
+            )
         if "/family" in path:
             return TabClassification(
                 tab_id=tab.tab_id,
@@ -572,7 +655,7 @@ def select_primary_tab(
         classified = classify_tab_state(tab, last_action=last_action)
         score = (
             _STAGE_PRIORITY.get(classified.stage, 10),
-            1 if classified.flow in ("payments_country", "password_change", "oauth") else 0,
+            1 if classified.flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout") else 0,
         )
         if score > best_score:
             best_score = score
@@ -675,7 +758,7 @@ def classify_browser_tabs(
         classified,
         key=lambda item: (
             _STAGE_PRIORITY.get(item.stage, 10),
-            1 if item.flow in ("payments_country", "password_change", "oauth") else 0,
+            1 if item.flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout") else 0,
         ),
     )
 
@@ -683,14 +766,14 @@ def classify_browser_tabs(
     overall_flow = primary.flow
     if overall_flow in ("login", "unknown", "idle"):
         for item in classified:
-            if item.flow in ("payments_country", "password_change", "oauth"):
+            if item.flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout"):
                 overall_flow = item.flow
                 break
 
     recommended_action = _FLOW_TO_RECOMMENDED_ACTION.get(overall_flow)
     if not recommended_action and overall_flow == "logged_in":
         fallback_flow = _ACTION_TO_FLOW.get((last_action or "").strip().lower(), "")
-        if fallback_flow in ("payments_country", "password_change", "oauth"):
+        if fallback_flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout"):
             recommended_action = _FLOW_TO_RECOMMENDED_ACTION.get(fallback_flow)
         else:
             recommended_action = "login"

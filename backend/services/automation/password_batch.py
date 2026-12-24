@@ -1,9 +1,10 @@
 """单次 / 批量修改 Google 账号密码的后台任务托管。
 
 特性：
-- 支持单账号与多账号顺序执行（避免容器内同时拉起大量 Chromium 导致 OOM）
+- 支持单账号与多账号并行执行（并发数受系统设置 max_concurrent_browsers 限制，避免同时拉起过多 Chromium 导致 OOM）
 - 浏览器未启动时自动创建/复用配置并拉起，完成后按策略自动关闭新启动的浏览器
-  （原本已运行的浏览器保持不变；单账号遇到人机/人工验证时保留浏览器便于 noVNC 接管）
+  （原本已运行的浏览器保持不变；遇到人机/人工验证时保留浏览器便于 noVNC 接管）
+  （批次运行中可对单个失败/取消账号就地重新排队，不中断其他账号的并行进度）
 - 每个账号同步接入 AutomationJobManager，因此仪表盘、任务列表和页面刷新恢复均保持一致
 - 仅在 Google 明确确认改密成功后，才落库新密码并刷新 Cookies；失败绝不覆盖原密码
 """
@@ -18,12 +19,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from sqlalchemy.orm import joinedload
-
 from core.constants import ACTION_CHANGE_PASSWORD
 from models.database import get_db_session
-from models.orm import Account, BrowserProfile
+from models.orm import Account
 from services.account import update_account_fields
+from services.automation.browser_profiles import ensure_account_browser_profile
 from services.automation.job_manager import (
     AutomationJob,
     JobAlreadyRunningError,
@@ -64,42 +64,6 @@ class PasswordBatchConflictError(RuntimeError):
     """原改密批次或目标账号当前正在执行任务，暂不可重试。"""
 
 
-def ensure_account_browser_profile(account_id: int) -> tuple[BrowserProfile, bool]:
-    """查找或创建账号关联的浏览器配置，返回 (detached BrowserProfile, was_running)。"""
-    with get_db_session() as db:
-        profiles = (
-            db.query(BrowserProfile)
-            .options(joinedload(BrowserProfile.account))
-            .filter(BrowserProfile.account_id == account_id)
-            .all()
-        )
-        profile = None
-        for candidate in profiles:
-            if browser_manager.is_running(candidate.id):
-                profile = candidate
-                break
-        if profile is None and profiles:
-            profile = profiles[-1]
-        if profile is None:
-            account = db.query(Account).filter(Account.id == account_id).first()
-            profile = BrowserProfile(
-                name=account.email if account else str(account_id),
-                account_id=account_id,
-            )
-            db.add(profile)
-            db.commit()
-            db.refresh(profile)
-            profile = (
-                db.query(BrowserProfile)
-                .options(joinedload(BrowserProfile.account))
-                .filter(BrowserProfile.id == profile.id)
-                .first()
-            )
-        _ = profile.account
-        db.expunge_all()
-        return profile, browser_manager.is_running(profile.id)
-
-
 class _DualEventSink:
     """同时把步骤事件推送给 AutomationJob 和批量改密单项快照。"""
 
@@ -129,6 +93,7 @@ class PasswordBatchItem:
     started_at: float | None = None
     finished_at: float | None = None
     duration_ms: int = 0
+    _auto_launched: bool = field(default=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         running_browser = bool(
@@ -165,9 +130,11 @@ class PasswordBatchJob:
     cancel_token: CancellationToken = field(default_factory=CancellationToken)
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
-    active_account_id: int | None = None
-    _active_job: AutomationJob | None = field(default=None, repr=False)
+    _active_jobs: dict[int, AutomationJob] = field(default_factory=dict, repr=False)
     _task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    _item_tasks: dict[int, asyncio.Task[Any]] = field(default_factory=dict, repr=False)
+    _semaphore: asyncio.Semaphore | None = field(default=None, repr=False)
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
 
     @property
     def is_running(self) -> bool:
@@ -177,8 +144,23 @@ class PasswordBatchJob:
         if not self.is_running:
             return False
         self.cancel_token.cancel()
-        if self._active_job is not None and self._active_job.is_running:
-            await self._active_job.request_cancel()
+        for item in self.items:
+            if item.status == "pending":
+                item.status = "cancelled"
+                item.error_code = ErrorCode.CANCELLED.value
+                item.message = "批量任务已取消"
+                if item.finished_at is None:
+                    item.finished_at = time.time()
+        # 仍在信号量队列里排队的项直接取消任务；已开始执行的任务走 cancel_token 协作取消
+        for aid, task in list(self._item_tasks.items()):
+            if task.done():
+                continue
+            item = next((i for i in self.items if i.account_id == aid), None)
+            if item is not None and item.status == "cancelled":
+                task.cancel()
+        for job in list(self._active_jobs.values()):
+            if job.is_running:
+                await job.request_cancel()
         return True
 
     def to_snapshot(self) -> dict[str, Any]:
@@ -189,6 +171,7 @@ class PasswordBatchJob:
         running_count = sum(1 for item in self.items if item.status == "running")
         pending_count = sum(1 for item in self.items if item.status == "pending")
         completed_count = success_count + failed_count + cancelled_count
+        running_ids = [item.account_id for item in self.items if item.status == "running"]
         return {
             "batch_id": self.batch_id,
             "mode": self.mode,
@@ -202,7 +185,8 @@ class PasswordBatchJob:
             "cancelled_count": cancelled_count,
             "running_count": running_count,
             "pending_count": pending_count,
-            "active_account_id": self.active_account_id,
+            "active_account_id": running_ids[0] if running_ids else None,
+            "active_account_ids": running_ids,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "items": [item.to_dict() for item in self.items],
@@ -301,17 +285,26 @@ class PasswordBatchManager:
         *,
         account_ids: list[int] | None = None,
     ) -> PasswordBatchJob:
-        """沿用原批次的模式与密码配置，重新启动失败/取消账号的改密任务。"""
+        """沿用原批次对象、模式与密码配置，在原批次内重排队失败/取消账号。"""
         self._prune_expired()
         source = self._batches.get(batch_id)
         if source is None:
             raise PasswordBatchNotFoundError("原改密任务不存在或已过期，请重新发起改密")
-        if source.is_running:
-            raise PasswordBatchConflictError("原改密任务仍在执行中，请先等待完成或停止后再重试")
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError as exc:
+            raise PasswordBatchConflictError("批量改密任务所在事件循环不可用，无法重试") from exc
 
         source_items_by_id = {item.account_id: item for item in source.items}
+        was_running = source.is_running
+
+        if was_running and source.cancel_token.is_cancelled:
+            raise PasswordBatchConflictError("原改密任务正在取消中，请稍候")
+        if was_running and not account_ids:
+            raise PasswordBatchConflictError("原改密任务仍在执行中，请等待完成或停止后再重试全部失败账号")
+
+        target_items: list[PasswordBatchItem] = []
         if account_ids:
-            target_ids: list[int] = []
             seen: set[int] = set()
             for raw_id in account_ids:
                 aid = int(raw_id)
@@ -323,31 +316,133 @@ class PasswordBatchManager:
                     raise ValueError(f"账号 {aid} 不属于原改密任务")
                 if item.status == "success":
                     raise ValueError(f"账号 {item.email} 已完成修改密码，无需重试")
-                target_ids.append(aid)
+                if item.status in ("pending", "running"):
+                    raise PasswordBatchConflictError(
+                        f"账号 {item.email} 正在改密中，请等待本次尝试结束"
+                    )
+                target_items.append(item)
         else:
-            target_ids = [
-                item.account_id
-                for item in source.items
-                if item.status in ("failed", "cancelled")
+            target_items = [
+                item for item in source.items if item.status in ("failed", "cancelled")
             ]
-
-        if not target_ids:
+        if not target_items:
             raise ValueError("该改密任务没有可重试的失败或已取消账号")
 
-        for aid in target_ids:
-            running_job = automation_job_manager.get_job(aid)
+        for item in target_items:
+            running_job = automation_job_manager.get_job(item.account_id)
             if running_job is not None and running_job.is_running:
                 raise PasswordBatchConflictError(
-                    f"账号 {source_items_by_id[aid].email} 正在执行其他自动化任务，请稍候"
+                    f"账号 {item.email} 正在执行其他自动化任务，请稍候"
                 )
 
-        return self.start_batch(
-            account_ids=target_ids,
-            mode=source.mode,
-            length=source.password_length,
-            new_password=source.shared_password if source.mode in ("random_shared", "custom") else "",
-            auto_close_browser=source.auto_close_browser,
+        for item in target_items:
+            self._reset_item_for_retry(item)
+
+        if was_running:
+            # 批次仍在并行执行时直接重新排队，不打断其他账号。
+            for item in target_items:
+                self._schedule_item(source, item)
+            return source
+
+        # 已结束的批次同样在原批次对象上续跑：保留原批次的账号列表、成功结果、
+        # 模式与密码配置，只重置本次需要重试的账号，避免人工验证后变成新的单账号任务。
+        source.status = "running"
+        source.finished_at = None
+        source.cancel_token = CancellationToken()
+        source._loop = running_loop
+        source._semaphore = None
+        source._task = running_loop.create_task(
+            self._run_batch(source),
+            name=f"accops-password-batch-{source.batch_id[:8]}",
         )
+        return source
+
+    @staticmethod
+    def _resolve_batch_concurrency() -> int:
+        """读取系统设置中的浏览器并发上限（与浏览器池/任务槽位一致），测试替身回退为 3。"""
+        getter = getattr(browser_manager, "_get_max_concurrent_browsers", None)
+        if callable(getter):
+            try:
+                value = int(getter())
+                if value >= 1:
+                    return min(value, 10)
+            except Exception:
+                pass
+        return 3
+
+    def _ensure_semaphore(self, batch: PasswordBatchJob) -> asyncio.Semaphore:
+        if batch._semaphore is None:
+            batch._semaphore = asyncio.Semaphore(self._resolve_batch_concurrency())
+        return batch._semaphore
+
+    @staticmethod
+    def _reset_item_for_retry(item: PasswordBatchItem) -> None:
+        item.status = "pending"
+        item.new_password = ""
+        item.password_length = 0
+        item.message = ""
+        item.error_code = ""
+        item.needs_manual = False
+        item.current_url = ""
+        item.steps = []
+        item.started_at = None
+        item.finished_at = None
+        item.duration_ms = 0
+
+    @staticmethod
+    def _mark_item_cancelled(item: PasswordBatchItem) -> None:
+        if item.status in ("pending", "running"):
+            item.status = "cancelled"
+            item.error_code = ErrorCode.CANCELLED.value
+            item.message = "操作已取消"
+            if item.finished_at is None:
+                item.finished_at = time.time()
+            if item.started_at is not None:
+                item.duration_ms = int((item.finished_at - item.started_at) * 1000)
+
+    def _schedule_item(self, batch: PasswordBatchJob, item: PasswordBatchItem) -> None:
+        """把单个账号排入批次的并行调度队列（按浏览器并发上限受信号量约束）。"""
+        loop = batch._loop
+        if loop is None or loop.is_closed():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError as exc:
+                raise PasswordBatchConflictError("批量改密任务所在事件循环不可用，无法重试") from exc
+            batch._loop = loop
+        self._ensure_semaphore(batch)
+        task = loop.create_task(
+            self._run_item_guarded(batch, item),
+            name=f"accops-password-batch-{batch.batch_id[:8]}-{item.account_id}",
+        )
+        batch._item_tasks[item.account_id] = task
+
+    async def _run_item_guarded(
+        self,
+        batch: PasswordBatchJob,
+        item: PasswordBatchItem,
+    ) -> None:
+        try:
+            if batch.cancel_token.is_cancelled:
+                self._mark_item_cancelled(item)
+                return
+            async with self._ensure_semaphore(batch):
+                if batch.cancel_token.is_cancelled:
+                    self._mark_item_cancelled(item)
+                    return
+                await self._run_single_item(batch, item)
+        except asyncio.CancelledError:
+            self._mark_item_cancelled(item)
+            raise
+        except Exception as exc:
+            logger.exception("[password-batch] account=%s 调度异常", item.account_id)
+            if item.status in ("pending", "running"):
+                item.status = "failed"
+                item.message = f"执行异常: {str(exc)[:200]}"
+                item.finished_at = time.time()
+        finally:
+            current = asyncio.current_task()
+            if current is not None and batch._item_tasks.get(item.account_id) is current:
+                batch._item_tasks.pop(item.account_id, None)
 
     async def _run_single_item(
         self,
@@ -356,7 +451,6 @@ class PasswordBatchManager:
     ) -> None:
         item.status = "running"
         item.started_at = time.time()
-        batch.active_account_id = item.account_id
 
         try:
             with get_db_session() as db:
@@ -416,6 +510,7 @@ class PasswordBatchManager:
                             "status": "ok",
                             "message": "浏览器已就绪",
                         })
+                        item._auto_launched = True
 
                     acquire_act = getattr(browser_manager, "acquire_activity", None)
                     if callable(acquire_act):
@@ -531,11 +626,8 @@ class PasswordBatchManager:
                     })
                 finally:
                     unlink_batch_cancel()
-                    keep_open_for_manual = (
-                        len(batch.items) == 1
-                        and item.status == "failed"
-                        and item.needs_manual
-                    )
+                    # 无论单账号还是批量/并行，只要触发人机验证就保留浏览器等待远程桌面人工接管
+                    keep_open_for_manual = item.status == "failed" and item.needs_manual
                     release_act = getattr(browser_manager, "release_activity", None)
                     if callable(release_act):
                         release_act(
@@ -543,8 +635,9 @@ class PasswordBatchManager:
                             needs_manual=keep_open_for_manual,
                             manual_reason=item.message if keep_open_for_manual else "",
                         )
+                    owns_browser = auto_launched or item._auto_launched
                     if (
-                        auto_launched
+                        owns_browser
                         and batch.auto_close_browser
                         and not keep_open_for_manual
                         and browser_manager.is_running(profile.id)
@@ -573,17 +666,21 @@ class PasswordBatchManager:
                 item.message = str(exc)
                 return
 
-            batch._active_job = job
-            if job._task is not None:
-                await job._task
-            if item.status == "running" and (
-                job.status == "cancelled"
-                or job.cancel_token.is_cancelled
-                or batch.cancel_token.is_cancelled
-            ):
-                item.status = "cancelled"
-                item.error_code = ErrorCode.CANCELLED.value
-                item.message = "操作已取消"
+            batch._active_jobs[item.account_id] = job
+            try:
+                if job._task is not None:
+                    await job._task
+                if item.status == "running" and (
+                    job.status == "cancelled"
+                    or job.cancel_token.is_cancelled
+                    or batch.cancel_token.is_cancelled
+                ):
+                    item.status = "cancelled"
+                    item.error_code = ErrorCode.CANCELLED.value
+                    item.message = "操作已取消"
+            finally:
+                if batch._active_jobs.get(item.account_id) is job:
+                    batch._active_jobs.pop(item.account_id, None)
         except asyncio.CancelledError:
             item.status = "cancelled"
             item.error_code = ErrorCode.CANCELLED.value
@@ -594,23 +691,42 @@ class PasswordBatchManager:
             item.status = "failed"
             item.message = f"执行异常: {str(exc)[:200]}"
         finally:
-            batch._active_job = None
             item.finished_at = time.time()
             if item.started_at is not None:
                 item.duration_ms = int((item.finished_at - item.started_at) * 1000)
 
     async def _run_batch(self, batch: PasswordBatchJob) -> None:
+        batch._loop = asyncio.get_running_loop()
+        self._ensure_semaphore(batch)
         try:
-            for item in batch.items:
+            while True:
                 if batch.cancel_token.is_cancelled:
-                    item.status = "cancelled"
-                    item.error_code = ErrorCode.CANCELLED.value
-                    item.message = "批量任务已取消"
-                    item.finished_at = time.time()
-                    continue
-                await self._run_single_item(batch, item)
+                    for item in batch.items:
+                        if item.status == "pending":
+                            item.status = "cancelled"
+                            item.error_code = ErrorCode.CANCELLED.value
+                            item.message = "批量任务已取消"
+                            if item.finished_at is None:
+                                item.finished_at = time.time()
+                else:
+                    # 调度所有尚未开始的 items；并行度由信号量按浏览器上限收敛。
+                    # 运行中 retry 重新入队的 item 也会在这里被拾起。
+                    for item in batch.items:
+                        if item.status == "pending" and item.account_id not in batch._item_tasks:
+                            self._schedule_item(batch, item)
+                active_tasks = [
+                    task for task in batch._item_tasks.values() if not task.done()
+                ]
+                if not active_tasks:
+                    break
+                await asyncio.wait(active_tasks, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
             batch.cancel_token.cancel()
+            for task in list(batch._item_tasks.values()):
+                if not task.done():
+                    task.cancel()
+            if batch._item_tasks:
+                await asyncio.gather(*list(batch._item_tasks.values()), return_exceptions=True)
             for item in batch.items:
                 if item.status in ("pending", "running"):
                     item.status = "cancelled"
@@ -618,7 +734,7 @@ class PasswordBatchManager:
                     item.message = "操作已取消"
                     item.finished_at = time.time()
         finally:
-            batch.active_account_id = None
+            batch._semaphore = None
             batch.finished_at = time.time()
             success_count = sum(1 for i in batch.items if i.status == "success")
             failed_count = sum(1 for i in batch.items if i.status == "failed")

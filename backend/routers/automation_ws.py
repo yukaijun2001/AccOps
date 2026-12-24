@@ -23,11 +23,14 @@ from core.constants import (
     ACTION_OAUTH,
     ACTION_PAYMENTS_COUNTRY,
     ACTION_PHONE_VERIFY,
+    ACTION_REBIND_2FA,
+    ACTION_SIGNOUT_OTHER_DEVICES,
 )
 from models.database import get_db_session
 from models.orm import Account, BrowserProfile
 from services.account import update_account_fields
 from services.automation import (
+    AutomationResult,
     CancellationToken,
     CancelledError,
     ErrorCode,
@@ -41,8 +44,10 @@ from services.automation import (
     run_leave_family_group,
     run_oauth,
     run_phone_verify,
+    run_rebind_totp,
     run_remove_family_member,
     run_send_family_invite,
+    run_signout_other_devices,
 )
 from services.automation.job_manager import (
     AutomationJob,
@@ -71,6 +76,7 @@ from services.payment_profile import (
     profile_to_runtime_config,
 )
 from services.region import probe_region_after_cookies_saved
+from services.totp_guard import is_valid_totp_key, normalize_totp_key
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +194,8 @@ def _prepare_job_context(account_id: int, action: str, data: dict) -> tuple[dict
         ACTION_PHONE_VERIFY,
         ACTION_PAYMENTS_COUNTRY,
         ACTION_FAMILY_SWAP,
+        ACTION_REBIND_2FA,
+        ACTION_SIGNOUT_OTHER_DEVICES,
     }
     if action not in supported_actions:
         return None, f"未知操作: {action}"
@@ -196,6 +204,10 @@ def _prepare_job_context(account_id: int, action: str, data: dict) -> tuple[dict
         account = db.query(Account).filter(Account.id == account_id).first()
         if not account:
             return None, "账号不存在"
+
+        account_totp_secret = decrypt_field(account.totp_secret) or ""
+        if action == ACTION_REBIND_2FA and not is_valid_totp_key(account_totp_secret):
+            return None, "账号未配置有效的 2FA 密钥，无法换绑"
 
         profiles = (
             db.query(BrowserProfile)
@@ -251,7 +263,7 @@ def _prepare_job_context(account_id: int, action: str, data: dict) -> tuple[dict
             "email": account.email,
             "password": current_password,
             "target_password": target_password,
-            "totp_secret": decrypt_field(account.totp_secret) or "",
+            "totp_secret": account_totp_secret,
             "recovery_email": decrypt_field(account.recovery_email) or "",
             "saved_cookies": getattr(account, "cookies_json", "") or "",
             "payment_config": payment_config,
@@ -547,6 +559,31 @@ async def _execute_automation_job_body(
                 cancel_token=cancel_token,
             )
         )
+    elif action == ACTION_REBIND_2FA:
+        task = asyncio.ensure_future(
+            run_rebind_totp(
+                profile_id,
+                email,
+                password,
+                totp_secret,
+                recovery_email,
+                account_id,
+                on_step=on_step,
+                cancel_token=cancel_token,
+            )
+        )
+    elif action == ACTION_SIGNOUT_OTHER_DEVICES:
+        task = asyncio.ensure_future(
+            run_signout_other_devices(
+                profile_id,
+                email,
+                password,
+                totp_secret,
+                recovery_email,
+                on_step=on_step,
+                cancel_token=cancel_token,
+            )
+        )
     elif action == ACTION_FAMILY_SHARE_ONE:
         task = asyncio.ensure_future(
             run_enable_google_one_family_sharing(
@@ -613,6 +650,23 @@ async def _execute_automation_job_body(
             })
         return
 
+    new_totp_secret = ""
+    if action == ACTION_REBIND_2FA and result.success:
+        candidate = normalize_totp_key(
+            str((getattr(result, "private", None) or {}).get("new_totp_secret") or "")
+        )
+        if not is_valid_totp_key(candidate) or candidate == normalize_totp_key(totp_secret):
+            result = AutomationResult(
+                success=False,
+                message="换绑 2FA 结果校验失败：未拿到与旧密钥不同的有效新密钥，本地旧密钥未改动，请重试",
+                step="validate_new_key",
+                steps=getattr(result, "steps", []),
+                extra={"needs_manual": True, "resume_action": ACTION_REBIND_2FA},
+                error_code=ErrorCode.MANUAL_VERIFICATION_REQUIRED,
+            )
+        else:
+            new_totp_secret = candidate
+
     if result.success:
         if action == ACTION_LOGIN:
             handle_login_success(
@@ -632,6 +686,12 @@ async def _execute_automation_job_body(
                         password=new_pw,
                         password_changed_at=datetime.now(UTC),
                     )
+            if action == ACTION_REBIND_2FA and new_totp_secret:
+                update_account_fields(
+                    account_id,
+                    totp_secret=new_totp_secret,
+                    totp_secret_changed_at=datetime.now(UTC),
+                )
             if profile_id is not None and (
                 action != ACTION_FAMILY_SHARE_ONE or browser_manager.is_running(profile_id)
             ):

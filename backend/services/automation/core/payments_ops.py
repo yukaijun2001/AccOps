@@ -2993,6 +2993,9 @@ def _settings_snapshot_for(
     auth_attempts = 0
     signed_out_checks = 0
     auth_recovery_pending = False
+    auth_submitted_kinds: set[str] = set()
+    last_auth_submit_at = 0.0
+    totp_wrong_retries = 0
 
     def _extend_deadline(seconds: float = 30.0) -> None:
         nonlocal deadline
@@ -3026,13 +3029,28 @@ def _settings_snapshot_for(
                 raise PaymentsProtocolError(
                     "Google 登录态已退出，请先重新登录该账号后再执行切换美国地区"
                 )
-        reauth_blocker = _detect_reauth_blocker(page)
-        if reauth_blocker and reauth_blocker[0] == "captcha":
-            raise PaymentsManualVerificationError(
-                reauth_blocker[1],
-                error_code=ErrorCode.CAPTCHA_REQUIRED,
-                current_url=_first_auth_display_url(page),
-            )
+        reauth_blocker = _detect_reauth_blocker(page, submitted_kinds=auth_submitted_kinds)
+        if reauth_blocker:
+            blocker_kind, blocker_msg = reauth_blocker
+            if blocker_kind == "captcha":
+                raise PaymentsManualVerificationError(
+                    blocker_msg,
+                    error_code=ErrorCode.CAPTCHA_REQUIRED,
+                    current_url=_first_auth_display_url(page),
+                )
+            if blocker_kind == "wrong_totp":
+                # 刚提交完新验证码的 2.5 秒内，页面可能仍残留上一次的 "Wrong code" 文案
+                if last_auth_submit_at > 0 and time.monotonic() - last_auth_submit_at < 2.5:
+                    _sleep_cancel(0.5)
+                    continue
+                if totp_wrong_retries >= 1:
+                    raise PaymentsProtocolError(
+                        "Google 重验证提示 2FA 验证码错误（已自动改用新验证码重试），"
+                        "请核对账号 TOTP 密钥是否已更换或系统时间后重试"
+                    )
+                # 不复用旧验证码：交给 _enter_auth_if_present_with_context 等到下一个周期重新计算并提交
+                totp_wrong_retries += 1
+                next_auth_action = 0.0
         now = time.monotonic()
         # 重验证提交后，先等 Google 离开 accounts.google.com 回到 payments；
         # 若落到 /home/activity（reauthprompt 默认继续路由），再显式回到 Settings。
@@ -3064,6 +3082,8 @@ def _settings_snapshot_for(
                 auth_kind = _enter_auth_if_present(page, password, totp_secret)
             if auth_kind:
                 auth_attempts += 1
+                auth_submitted_kinds.add(auth_kind)
+                last_auth_submit_at = time.monotonic()
                 auth_recovery_pending = True
                 _extend_deadline(30.0)
                 logger.info(

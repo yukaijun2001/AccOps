@@ -402,6 +402,16 @@ export function useGroupDetailController(groupId: number) {
         executeViaWs(accountId, 'change-password', {}, 'change-password')
         return
       }
+      if (action === 'rebind-2fa') {
+        msg.info('正在继续换绑 2FA，请稍候...')
+        executeViaWs(accountId, 'rebind-2fa', {}, 'rebind-2fa')
+        return
+      }
+      if (action === 'signout-others') {
+        msg.info('正在继续登出其他设备，请稍候...')
+        executeViaWs(accountId, 'signout-others', {}, 'signout-others')
+        return
+      }
       msg.info('正在继续登录，请稍候...')
       executeViaWs(accountId, 'login', {}, 'login')
     },

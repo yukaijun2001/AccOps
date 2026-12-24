@@ -8,8 +8,6 @@ import json
 import logging
 import time
 
-import pyotp
-
 from core.constants import (
     SEL_PASSWORD_INPUT,
     SEL_PASSWORD_NEXT,
@@ -28,6 +26,7 @@ from services.page_wait import (
     safe_url,
     wait_page_stable,
 )
+from services.totp_guard import claim_totp_code, release_totp_code
 
 logger = logging.getLogger(__name__)
 
@@ -477,7 +476,8 @@ def _probe_visible_input_js(page, css_selector: str) -> dict | None:
           ready: ready,
           has_any: nodes.length > 0,
           has_visible: true,
-          value_len: String(n.value || '').length
+          value_len: String(n.value || '').length,
+          value: String(n.value || '').slice(0, 32)
         };
       }
       return { ready: ready, has_any: nodes.length > 0, has_visible: false, value_len: 0 };
@@ -540,7 +540,7 @@ def _set_visible_input_value_js(page, css_selector: str, value: str) -> bool:
         }
         n.dispatchEvent(new Event('input', { bubbles: true }));
         n.dispatchEvent(new Event('change', { bubbles: true }));
-        return String(n.value || '').length > 0;
+        return String(n.value || '') === val;
       }
       return false;
     })(__ACC_INPUT_SEL__, __ACC_INPUT_VAL__);
@@ -555,24 +555,34 @@ def _set_visible_input_value_js(page, css_selector: str, value: str) -> bool:
         return False
 
 
+def _probe_value_matches(probe: dict | None, expected: str) -> bool:
+    """判断输入框实际值是否等于预期值；测试替身未返回 value 时退化为非空校验。"""
+    if probe is None:
+        return True
+    if "value" in probe:
+        return str(probe.get("value") or "") == str(expected)
+    return int(probe.get("value_len") or 0) > 0
+
+
 def _fill_and_verify_input(page, ele, value: str, css_selector: str) -> bool:
-    """输入文本并在真实浏览器中核验输入框非空，防止动画/失焦导致静默写空。"""
+    """输入文本并核验实际值，防止动画/失焦写空或旧内容未清空导致验证码拼接。"""
     _focus_surface_for_input(page)
     if not safe_input(ele, value, page=page, clear_first=True):
         return False
     probe = _probe_visible_input_js(page, css_selector)
-    if probe is None:
+    if _probe_value_matches(probe, value):
         return True
-    if int(probe.get("value_len") or 0) > 0:
-        return True
-    # 首次写入在动画/焦点切换期被浏览器吞掉：短等后重试一次，仍空则 JS 兜底
+    # 首次写入可能被动画吞掉，或 Google 自定义输入框未响应 clear() 导致旧验证码残留：
+    # 短等后重试，仍不匹配则用原生 setter 一次性写入完整目标值并核验。
     sleep_active_cancel(0.25)
     _focus_surface_for_input(page)
     safe_input(ele, value, page=page, clear_first=True)
     probe = _probe_visible_input_js(page, css_selector)
-    if probe is not None and int(probe.get("value_len") or 0) > 0:
+    if _probe_value_matches(probe, value):
         return True
-    return _set_visible_input_value_js(page, css_selector, value)
+    if not _set_visible_input_value_js(page, css_selector, value):
+        return False
+    return _probe_value_matches(_probe_visible_input_js(page, css_selector), value)
 
 
 def _click_auth_next(page, next_selector: str) -> bool:
@@ -667,7 +677,13 @@ def _submit_totp_code(
     timeout: int = 5,
     current_url: str | None = None,
 ) -> bool:
-    """在已到达 TOTP 输入页后填写 6 位验证码并点击下一步。"""
+    """在已到达 TOTP 输入页后填写 6 位验证码并点击下一步。
+
+    提交的验证码必须与同一密钥上一次提交（或输入框里残留的旧验证码）不同：
+    Google 对 TOTP 实施一次性校验，重复提交同一个 6 位码会直接返回
+    "Wrong code. Try again."。若当前窗口的验证码已用过或即将过期，
+    claim_totp_code() 会等到下一个 30 秒窗口再计算新验证码。
+    """
     folded_url = (current_url if current_url is not None else _safe_url_folded(page)).casefold()
     if is_switchable_challenge_url(folded_url) or any(
         m in folded_url for m in ("challenge/pwd", "challenge/recaptcha", "challenge/captcha")
@@ -699,16 +715,41 @@ def _submit_totp_code(
     if not totp_input:
         return False
 
-    # 距离 30 秒 TOTP 周期切换不足 2 秒时等待新周期，避免刚提交就跨窗失效
-    remaining = 30.0 - (time.time() % 30.0)
-    if remaining < 2.0:
-        sleep_active_cancel(remaining + 0.3)
+    previous_code = ""
+    probe = _probe_visible_input_js(page, totp_css)
+    if isinstance(probe, dict):
+        digits = "".join(ch for ch in str(probe.get("value") or "") if ch.isdigit())
+        if len(digits) == 6:
+            previous_code = digits
 
-    code = pyotp.TOTP(totp_secret.replace(" ", "")).now()
+    def _find_totp_input():
+        ele = (
+            safe_ele(page, SEL_TOTP_INPUT, timeout=min(timeout, 2))
+            or safe_ele(page, 'css:input[name="totpPin"]', timeout=min(timeout, 2))
+            or safe_ele(page, 'css:input[autocomplete="one-time-code"]', timeout=min(timeout, 2))
+        )
+        if not ele and allow_tel_fallback:
+            ele = safe_ele(
+                page,
+                'css:input[type="tel"]:not(#phoneNumberId)',
+                timeout=min(timeout, 3),
+            )
+        return ele
+
+    code = claim_totp_code(
+        totp_secret,
+        avoid_codes={previous_code} if previous_code else (),
+    )
+    # 等待新 TOTP 周期期间页面可能已刷新，重新定位输入框再填写
+    refreshed_input = _find_totp_input()
+    if refreshed_input:
+        totp_input = refreshed_input
     if not _fill_and_verify_input(page, totp_input, code, totp_css):
+        release_totp_code(totp_secret, code)
         return False
     sleep_active_cancel(0.5)
     if not _click_auth_next(page, SEL_TOTP_NEXT):
+        release_totp_code(totp_secret, code)
         return False
     wait_page_stable(page, timeout=10)
     return True

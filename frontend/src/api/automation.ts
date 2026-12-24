@@ -122,6 +122,7 @@ export interface PasswordBatchSnapshot {
   running_count: number;
   pending_count: number;
   active_account_id: number | null;
+  active_account_ids?: number[];
   started_at: number;
   finished_at: number | null;
   items: PasswordBatchItem[];
@@ -162,5 +163,74 @@ export const cancelPasswordBatch = (batchId: string) =>
 export const retryPasswordBatch = (batchId: string, accountIds?: number[]) =>
   client.post<PasswordBatchSnapshot>(
     `${BASE}/password/batch/${batchId}/retry`,
+    accountIds && accountIds.length > 0 ? { account_ids: accountIds } : {},
+  );
+
+export type DeviceSignoutBatchStatus = PasswordBatchStatus;
+export type DeviceSignoutBatchItemStatus = PasswordBatchItemStatus;
+
+export interface DeviceSignoutBatchItem {
+  account_id: number;
+  email: string;
+  status: DeviceSignoutBatchItemStatus;
+  message: string;
+  error_code: string | null;
+  needs_manual: boolean;
+  current_url: string;
+  profile_id: number | null;
+  browser_running: boolean;
+  signed_out_count: number;
+  current_session_kept: boolean;
+  steps: StepMsg[];
+  started_at: number | null;
+  finished_at: number | null;
+  duration_ms: number;
+}
+
+export interface DeviceSignoutBatchSnapshot {
+  batch_id: string;
+  auto_close_browser: boolean;
+  status: DeviceSignoutBatchStatus;
+  total: number;
+  completed_count: number;
+  success_count: number;
+  failed_count: number;
+  cancelled_count: number;
+  running_count: number;
+  pending_count: number;
+  active_account_id: number | null;
+  active_account_ids?: number[];
+  started_at: number;
+  finished_at: number | null;
+  items: DeviceSignoutBatchItem[];
+}
+
+export interface StartDeviceSignoutBatchRequest {
+  account_ids: number[];
+  auto_close_browser?: boolean;
+}
+
+/** 启动批量登出 Google 其他设备后台任务 */
+export const startDeviceSignoutBatch = (payload: StartDeviceSignoutBatchRequest) =>
+  client.post<DeviceSignoutBatchSnapshot>(`${BASE}/signout-others/batch`, payload);
+
+/** 获取运行中及近期的批量登出任务列表 */
+export const listDeviceSignoutBatches = () =>
+  client.get<{ batches: DeviceSignoutBatchSnapshot[] }>(`${BASE}/signout-others/batch`);
+
+/** 获取指定批量登出任务的实时快照 */
+export const getDeviceSignoutBatch = (batchId: string) =>
+  client.get<DeviceSignoutBatchSnapshot>(`${BASE}/signout-others/batch/${batchId}`);
+
+/** 取消正在运行的批量登出任务 */
+export const cancelDeviceSignoutBatch = (batchId: string) =>
+  client.post<{ cancelled: boolean; batch_id: string }>(
+    `${BASE}/signout-others/batch/${batchId}/cancel`,
+  );
+
+/** 在原批次内续跑指定或全部失败/已取消账号 */
+export const retryDeviceSignoutBatch = (batchId: string, accountIds?: number[]) =>
+  client.post<DeviceSignoutBatchSnapshot>(
+    `${BASE}/signout-others/batch/${batchId}/retry`,
     accountIds && accountIds.length > 0 ? { account_ids: accountIds } : {},
   );

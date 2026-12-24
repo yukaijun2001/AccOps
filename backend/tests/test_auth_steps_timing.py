@@ -136,6 +136,44 @@ def test_submit_totp_code_returns_false_when_next_click_fails(monkeypatch):
     assert auth_steps.enter_totp(object(), "JBSWY3DPEHPK3PXP", timeout=1) is False
 
 
+def test_enter_totp_replaces_residual_digits_instead_of_appending(monkeypatch):
+    """Google 输入框残留旧验证码时，必须覆盖为单个 6 位码，不能拼接成 12/18 位。"""
+    state = {"value": "111111", "expected": "654321", "js_filled": False}
+
+    class _ResidualTotpPage:
+        def run_js(self, script: str):
+            if "has_visible" in script:
+                return {
+                    "ready": True,
+                    "has_any": True,
+                    "has_visible": True,
+                    "value_len": len(state["value"]),
+                    "value": state["value"],
+                }
+            if "HTMLInputElement.prototype" in script:
+                state["value"] = state["expected"]
+                state["js_filled"] = True
+                return True
+            return False
+
+    def fake_safe_input(ele, value, **kwargs):
+        # 模拟真实浏览器里 clear() 对 Google 自定义输入框无效，input() 追加到旧内容后
+        state["value"] += value
+        return True
+
+    monkeypatch.setattr(auth_steps, "safe_url", lambda page: "https://accounts.google.com/v3/signin/challenge/totp")
+    monkeypatch.setattr(auth_steps, "safe_ele", lambda *a, **kw: object())
+    monkeypatch.setattr(auth_steps, "safe_input", fake_safe_input)
+    monkeypatch.setattr(auth_steps, "safe_click", lambda *a, **kw: True)
+    monkeypatch.setattr(auth_steps, "wait_page_stable", lambda *a, **kw: True)
+    monkeypatch.setattr(auth_steps, "sleep_active_cancel", lambda *a, **kw: None)
+    monkeypatch.setattr(auth_steps, "claim_totp_code", lambda secret, **kw: "654321")
+
+    assert auth_steps.enter_totp(_ResidualTotpPage(), "JBSWY3DPEHPK3PXP", timeout=1) is True
+    assert state["js_filled"] is True
+    assert state["value"] == "654321"
+
+
 def test_focus_window_brings_accounts_popup_tab_to_front_last(monkeypatch):
     """存在 Google 重验证弹窗时，focus_window 必须将 accounts.google.com 弹窗最后置顶，防止主窗口盖住弹窗。"""
     order: list[str] = []
@@ -166,3 +204,35 @@ def test_focus_window_brings_accounts_popup_tab_to_front_last(monkeypatch):
 
     assert mgr.focus_window(18) is True
     assert order == ["main:Page.bringToFront", "popup:Page.bringToFront"]
+
+
+def test_focus_keeper_only_raises_existing_auth_popup(monkeypatch):
+    """周期复核时不先切回主窗口，避免人工验证弹窗每半秒闪烁一次。"""
+    order: list[str] = []
+
+    class _Tab:
+        def __init__(self, tab_id: str, url: str, label: str):
+            self.tab_id = tab_id
+            self.url = url
+            self.label = label
+
+        def run_cdp(self, cmd: str):
+            order.append(f"{self.label}:{cmd}")
+
+    popup_tab = _Tab("tab-popup", "https://accounts.google.com/v3/signin/challenge/pwd", "popup")
+    main_page = _Tab("tab-main", "https://payments.google.com", "main")
+    main_page.get_tabs = lambda: [main_page, popup_tab]
+
+    mgr = browser.BrowserManager()
+    mgr._instances[18] = SimpleNamespace(
+        profile_id=18,
+        page=main_page,
+        pid=None,
+        state="idle",
+        last_active_at=0.0,
+    )
+    monkeypatch.setattr(mgr, "is_running", lambda pid: pid == 18)
+    monkeypatch.setattr(mgr, "_instance_pid", lambda inst: None)
+
+    assert mgr.focus_window(18, only_if_needed=True) is True
+    assert order == ["popup:Page.bringToFront"]

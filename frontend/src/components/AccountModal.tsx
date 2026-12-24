@@ -4,9 +4,9 @@ import {
   GlobalOutlined,
   MailOutlined,
   LockOutlined,
-  SafetyOutlined,
   TagsOutlined,
 } from '@ant-design/icons';
+import { TotpQrIcon } from '@/components/icons/TotpQrIcon';
 import {
   createAccount,
   updateAccount,
@@ -145,7 +145,7 @@ const AccountModal: React.FC<AccountModalProps> = ({
 
         <Form.Item name="totp_secret" label="2FA 密钥">
           <Input
-            prefix={<SafetyOutlined style={{ color: '#bfbfbf' }} />}
+            prefix={<TotpQrIcon style={{ color: '#bfbfbf' }} />}
             placeholder="如: JBSWY3DPEHPK3PXP"
           />
         </Form.Item>

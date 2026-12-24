@@ -77,6 +77,7 @@ class Account(Base):
     password_changed_at = Column(TIMESTAMP(timezone=True), nullable=True)  # 最近一次改密成功时间
     recovery_email = Column(Text, default="")
     totp_secret = Column(Text, default="")
+    totp_secret_changed_at = Column(TIMESTAMP(timezone=True), nullable=True)  # 最近一次换绑 2FA 成功时间
     family_group_id = Column(Integer, ForeignKey("family_groups.id", ondelete="SET NULL"), nullable=True)
     is_family_pending = Column(Boolean, default=False)  # 家庭组邀请待接受
     subscription_status = Column(String, default="")  # 订阅状态: free / ultra

@@ -32,6 +32,7 @@ import { browserActionHint } from '@/features/browser/runtime'
 import { getAccountRegionMeta } from '@/features/region/regionUtils'
 import { buildNewPasswordTooltip } from '@/features/password/passwordUtils'
 import { maskEmail, maskSecret } from '@/utils/mask'
+import { TotpQrIcon } from '@/components/icons/TotpQrIcon'
 import type { Account } from '@/types'
 import { isAccountOpCancelling, isAccountOpQueued } from '@/types/automation'
 import { isAbnormalStatus } from '@/constants/accountStatus'
@@ -276,6 +277,51 @@ export function GroupAccountCard({
           </Flex>
         ) : null}
 
+        {account.new_totp_secret ? (
+          <Flex
+            align="center"
+            gap={6}
+            style={{
+              marginBottom: 4,
+              padding: '2px 6px',
+              borderRadius: 4,
+              background: token.colorFillQuaternary,
+            }}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <Flex align="center" gap={3} style={{ flexShrink: 0 }}>
+              <TotpQrIcon style={{ color: '#13c2c2', fontSize: 11 }} />
+              <Text type="secondary" style={{ fontSize: 11 }}>新2fa</Text>
+            </Flex>
+            <Tooltip title={isMasked ? '点击复制真实新2fa' : '点击复制新2fa'}>
+              <Text
+                ellipsis
+                style={{
+                  fontFamily: "'SF Mono', Consolas, monospace",
+                  fontSize: 11,
+                  color: '#13c2c2',
+                  cursor: 'pointer',
+                  flex: 1,
+                  minWidth: 0,
+                }}
+                onClick={() => onCopyText(account.new_totp_secret!, '新2fa')}
+              >
+                {isMasked ? maskSecret(account.new_totp_secret) : account.new_totp_secret}
+              </Text>
+            </Tooltip>
+            <Tooltip title="复制新2fa">
+              <Button
+                aria-label="复制新2fa"
+                type="text"
+                size="small"
+                icon={<CopyOutlined style={{ color: '#13c2c2', fontSize: 11 }} />}
+                style={{ padding: '0 2px', height: 18, flexShrink: 0 }}
+                onClick={() => onCopyText(account.new_totp_secret!, '新2fa')}
+              />
+            </Tooltip>
+          </Flex>
+        ) : null}
+
         <Flex gap={3} wrap onClick={(event) => event.stopPropagation()}>
           {isPending ? (
             <>
@@ -300,7 +346,7 @@ export function GroupAccountCard({
               </Tooltip>
               {account.totp_secret ? (
                 <Tooltip title="复制 2FA">
-                  <Button type="text" size="small" icon={<CopyOutlined style={{ color: '#52c41a' }} />} onClick={() => onCopyTOTP(account.totp_secret!)} style={{ padding: '0 4px' }} />
+                  <Button type="text" size="small" icon={<TotpQrIcon style={{ color: '#52c41a' }} />} onClick={() => onCopyTOTP(account.totp_secret!)} style={{ padding: '0 4px' }} />
                 </Tooltip>
               ) : null}
               {account.password ? (
@@ -378,7 +424,7 @@ export function GroupAccountCard({
               </Tooltip>
               {account.totp_secret ? (
                 <Tooltip title="复制 2FA">
-                  <Button type="text" size="small" icon={<CopyOutlined style={{ color: '#52c41a' }} />} onClick={() => onCopyTOTP(account.totp_secret!)} style={{ padding: '0 4px' }} />
+                  <Button type="text" size="small" icon={<TotpQrIcon style={{ color: '#52c41a' }} />} onClick={() => onCopyTOTP(account.totp_secret!)} style={{ padding: '0 4px' }} />
                 </Tooltip>
               ) : null}
               {account.password ? (

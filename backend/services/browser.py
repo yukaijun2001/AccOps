@@ -393,7 +393,24 @@ def diagnose_google_login_state(
             needs_manual=False,
         )
 
-    # 3. 密码错误
+    # 3. 密码错误 / Google 提示密码最近已变更（说明输入的仍是旧密码，重试没有意义）
+    if (
+        "your password was changed" in haystack
+        or (
+            "密码" in haystack
+            and ("前更改" in haystack or "前修改" in haystack or "已更改" in haystack and "前" in haystack)
+            and ("已于" in haystack or "已在" in haystack or "已更改" in haystack or "已修改" in haystack)
+        )
+    ):
+        return LoginOutcome(
+            success=False,
+            reason="Google 提示账号密码已变更，当前保存的密码无效，请更新账号密码后重试",
+            error_code="invalid_credentials",
+            step="password",
+            url=clean_url,
+            needs_manual=False,
+        )
+
     if (
         "wrong password" in haystack
         or "密码错误" in haystack
@@ -959,6 +976,9 @@ class BrowserManager:
     def __init__(self):
         self._instances: dict[int, BrowserInstance] = {}
         self._state_lock = threading.RLock()
+        # 串行化共享 X11 桌面上的窗口置顶操作，避免人工验证 keeper 与普通聚焦
+        # 请求同时调用 CDP/xdotool 时产生相反顺序的焦点切换。
+        self._focus_lock = threading.Lock()
         self._allocated_ports: set[int] = set()
         self._launching_profiles: set[int] = set()
         self._storage_lock = threading.Lock()
@@ -1749,8 +1769,17 @@ class BrowserManager:
                 self._allocated_ports.discard(reserved_port)
             raise
 
-    def focus_window(self, profile_id: int) -> bool:
-        """将指定 profile 的浏览器窗口置顶聚焦，便于在 noVNC 远程桌面中操作。"""
+    def focus_window(self, profile_id: int, *, only_if_needed: bool = False) -> bool:
+        """将指定 profile 的浏览器窗口置顶聚焦，便于在 noVNC 远程桌面中操作。
+
+        only_if_needed=True 时，如果目标 profile 的某个可见窗口已经处于前台，就
+        不再重复发送 windowactivate，避免远程桌面焦点保护任务打断用户正在进行的
+        输入；其他并发浏览器抢占焦点后，该参数仍会执行恢复。
+        """
+        with self._focus_lock:
+            return self._focus_window_locked(profile_id, only_if_needed=only_if_needed)
+
+    def _focus_window_locked(self, profile_id: int, *, only_if_needed: bool) -> bool:
         if not self.is_running(profile_id):
             return False
         with self._state_lock:
@@ -1761,13 +1790,6 @@ class BrowserManager:
         page = self._ensure_live_page(instance)
         if not page:
             return False
-
-        focused = False
-        try:
-            page.run_cdp("Page.bringToFront")
-            focused = True
-        except Exception as exc:
-            logger.debug("CDP Page.bringToFront 失败 (profile_id=%s): %s", profile_id, exc)
 
         auth_popup_tab = None
         if hasattr(page, "get_tabs"):
@@ -1786,6 +1808,16 @@ class BrowserManager:
                         break
             except Exception as exc:
                 logger.debug("扫描认证弹窗 tab 失败 (profile_id=%s): %s", profile_id, exc)
+
+        focused = False
+        # keeper 模式下认证弹窗已存在时只置顶弹窗，避免每个复核周期先切回主窗口
+        # 再切回弹窗造成画面闪烁；首次打开仍按“主窗口 -> 认证弹窗”完整置顶。
+        if auth_popup_tab is None or not only_if_needed:
+            try:
+                page.run_cdp("Page.bringToFront")
+                focused = True
+            except Exception as exc:
+                logger.debug("CDP Page.bringToFront 失败 (profile_id=%s): %s", profile_id, exc)
 
         pid = self._instance_pid(instance)
         if pid and shutil.which("xdotool"):
@@ -1808,14 +1840,36 @@ class BrowserManager:
                     )
                     window_ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
                 if window_ids:
-                    subprocess.run(
-                        ["xdotool", "windowactivate", "--sync", window_ids[-1]],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                        check=False,
-                    )
-                    focused = True
+                    should_activate = True
+                    if only_if_needed:
+                        active_res = subprocess.run(
+                            ["xdotool", "getactivewindow"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                            check=False,
+                        )
+                        active_window = active_res.stdout.strip()
+                        should_activate = active_res.returncode != 0 or active_window not in window_ids
+                    if should_activate:
+                        target_window = window_ids[-1]
+                        subprocess.run(
+                            ["xdotool", "windowraise", target_window],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                            check=False,
+                        )
+                        activation = subprocess.run(
+                            ["xdotool", "windowactivate", "--sync", target_window],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                            check=False,
+                        )
+                        focused = activation.returncode == 0 or focused
+                    else:
+                        focused = True
             except Exception as exc:
                 logger.debug("xdotool 激活窗口失败 (profile_id=%s, pid=%s): %s", profile_id, pid, exc)
 
@@ -2797,9 +2851,11 @@ def _finish_login_with_diagnosis(
 
     now_start = time.monotonic()
     deadline = now_start + timeout
-    max_deadline = now_start + max(timeout, 45.0)
+    # 等待下一个 TOTP 周期最多需要 ~30 秒，给登录后二验留出足够余量
+    max_deadline = now_start + max(timeout, 90.0)
     last_totp_at = 0.0
     last_totp_url = ""
+    totp_wrong_retries = 0
     last_try_another_at = 0.0
     last_try_another_url = ""
     try_another_attempts = 0
@@ -2836,6 +2892,29 @@ def _finish_login_with_diagnosis(
             "captcha_required",
             "login_rejected",
         }:
+            if (
+                pre_diagnosed.error_code == "invalid_credentials"
+                and pre_diagnosed.step == "totp"
+                and has_totp
+            ):
+                # 刚提交完验证码后的 2.5 秒内，页面可能仍残留上一次的 "Wrong code" 文案
+                if last_totp_at > 0 and now - last_totp_at < 2.5:
+                    sleep_active_cancel(0.5, cancel_token)
+                    continue
+                # Google 拒绝了验证码：不要原样重试，重新计算一个与旧码不同的验证码提交一次
+                if totp_wrong_retries < 1:
+                    totp_wrong_retries += 1
+                    _emit("2FA 验证码校验失败", "info", "等待下一个 TOTP 周期，重新计算新验证码后重试")
+                    logger.info(
+                        "登录 TOTP 校验失败，重新计算新验证码后重试: %s",
+                        _sanitize_url_for_display(url),
+                    )
+                    deadline = min(max_deadline, max(deadline, time.monotonic() + 45.0))
+                    if enter_totp(page, totp_secret, timeout=3):
+                        last_totp_at = time.monotonic()
+                        last_totp_url = url_lower
+                        wait_page_stable(page, timeout=10)
+                        continue
             return pre_diagnosed
 
         # 优先在已配置 TOTP 密钥时自动切换非 2FA 二验 → 选择 Google Authenticator → 提交 6 位验证码

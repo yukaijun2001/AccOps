@@ -87,20 +87,40 @@ def verify_ws_token(token: str) -> bool:
         return False
 
 
-def create_vnc_token(expires_minutes: int = 15) -> str:
-    """签发仅用于 noVNC WebSocket 代理的短期受限 Token。"""
+def create_vnc_token(
+    expires_minutes: int = 15,
+    *,
+    profile_id: int | None = None,
+    focus_lease_id: str | None = None,
+) -> str:
+    """签发仅用于 noVNC WebSocket 代理的短期受限 Token。
+
+    profile_id / focus_lease_id 用于把 WebSocket 连接绑定到本次人工操作的目标
+    浏览器窗口。远程桌面连接存活期间，后端据此持续恢复目标窗口焦点，防止并发
+    启动的其他浏览器把人工验证窗口挤到后台。
+    """
     expire = datetime.now(UTC) + timedelta(minutes=max(1, expires_minutes))
+    payload: dict = {"sub": "vnc", "scope": "vnc", "exp": expire}
+    if profile_id is not None:
+        payload["profile_id"] = int(profile_id)
+    if focus_lease_id:
+        payload["focus_lease_id"] = str(focus_lease_id)
     return jwt.encode(
-        {"sub": "vnc", "scope": "vnc", "exp": expire},
+        payload,
         config.SECRET_KEY,
         algorithm=config.ALGORITHM,
     )
 
 
-def verify_vnc_token(token: str) -> bool:
-    """校验 noVNC WebSocket 专用 Token。"""
+def decode_vnc_token(token: str) -> dict | None:
+    """校验并返回 noVNC WebSocket 专用 Token 内容；无效时返回 None。"""
     try:
         payload = jwt.decode(token, config.SECRET_KEY, algorithms=[config.ALGORITHM])
-        return payload.get("scope") == "vnc"
+        return payload if payload.get("scope") == "vnc" else None
     except Exception:
-        return False
+        return None
+
+
+def verify_vnc_token(token: str) -> bool:
+    """校验 noVNC WebSocket 专用 Token。"""
+    return decode_vnc_token(token) is not None

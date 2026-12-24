@@ -9,7 +9,7 @@ from unittest.mock import patch
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
-from models.orm import Account, Base, BrowserProfile, Group
+from models.orm import Account, Base, BrowserProfile, Group, Tag, account_tags_table
 from services import browser as browser_mod
 from services.account import AccountService
 
@@ -71,6 +71,86 @@ class AccountDeleteTests(unittest.TestCase):
 
     def test_delete_missing_account_returns_false(self) -> None:
         self.assertFalse(self.service.delete(9999))
+
+    def test_delete_many_removes_selected_accounts_and_reports_missing(self) -> None:
+        keep = Account(email="keep@example.com")
+        first = Account(email="first@example.com")
+        second = Account(email="second@example.com")
+        tag = Tag(name="batch-delete")
+        first.tags.append(tag)
+        self.session.add_all([keep, first, second, tag])
+        self.session.commit()
+        first_id, second_id, keep_id = first.id, second.id, keep.id
+
+        result = self.service.delete_many([first_id, second_id, second_id, 9999])
+
+        self.assertEqual(result, {"deleted_ids": [first_id, second_id], "missing_ids": [9999]})
+        self.assertIsNone(self.session.get(Account, first_id))
+        self.assertIsNone(self.session.get(Account, second_id))
+        self.assertIsNotNone(self.session.get(Account, keep_id))
+        tag_rows = (
+            self.session.query(account_tags_table)
+            .filter(account_tags_table.c.account_id == first_id)
+            .count()
+        )
+        self.assertEqual(tag_rows, 0)
+
+    def test_delete_many_manager_and_members_in_one_batch(self) -> None:
+        manager = Account(email="manager@example.com")
+        selected_member = Account(email="selected-member@example.com")
+        remaining_member = Account(email="remaining-member@example.com")
+        group = Group(name="manager family")
+        self.session.add_all([manager, selected_member, remaining_member, group])
+        self.session.flush()
+        group.main_account_id = manager.id
+        manager.family_group_id = group.id
+        selected_member.family_group_id = group.id
+        remaining_member.family_group_id = group.id
+        self.session.commit()
+        manager_id, member_id, remaining_id = manager.id, selected_member.id, remaining_member.id
+
+        result = self.service.delete_many([manager_id, member_id])
+
+        self.assertEqual(result["deleted_ids"], [manager_id, member_id])
+        self.assertEqual(result["missing_ids"], [])
+        self.assertIsNone(self.session.get(Account, manager_id))
+        self.assertIsNone(self.session.get(Account, member_id))
+        self.assertIsNone(self.session.get(Group, group.id))
+        remaining_after = self.session.get(Account, remaining_id)
+        self.assertIsNotNone(remaining_after)
+        self.assertIsNone(remaining_after.family_group_id)
+        self.assertEqual(remaining_after.status, "retired")
+
+    def test_delete_many_empty_list_is_noop(self) -> None:
+        self.assertEqual(self.service.delete_many([]), {"deleted_ids": [], "missing_ids": []})
+
+    def test_delete_many_rolls_back_whole_batch_on_failure(self) -> None:
+        first = Account(email="rollback-first@example.com")
+        second = Account(email="rollback-second@example.com")
+        self.session.add_all([first, second])
+        self.session.commit()
+        first_id, second_id = first.id, second.id
+
+        original_delete = self.session.delete
+        account_delete_calls = 0
+
+        def flaky_delete(obj):
+            nonlocal account_delete_calls
+            if isinstance(obj, Account):
+                account_delete_calls += 1
+                if account_delete_calls == 2:
+                    raise RuntimeError("injected delete failure")
+            return original_delete(obj)
+
+        with (
+            patch.object(self.session, "delete", side_effect=flaky_delete),
+            self.assertRaisesRegex(RuntimeError, "injected delete failure"),
+        ):
+            self.service.delete_many([first_id, second_id])
+
+        self.session.expire_all()
+        self.assertIsNotNone(self.session.get(Account, first_id))
+        self.assertIsNotNone(self.session.get(Account, second_id))
 
     def test_delete_account_cleans_stopped_profile_disk_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

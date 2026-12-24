@@ -161,6 +161,8 @@ export function GroupOperationLogPanel({
       opState?.lastOpKey === 'login' ||
       opState?.lastOpKey === 'payments-country' ||
       opState?.lastOpKey === 'oauth' ||
+      opState?.lastOpKey === 'rebind-2fa' ||
+      opState?.lastOpKey === 'signout-others' ||
       opState?.resultErrorCode === 'cookies_expired')
   const showLiveQuickResume =
     Boolean(account) &&

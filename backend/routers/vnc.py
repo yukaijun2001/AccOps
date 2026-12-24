@@ -13,6 +13,9 @@ import contextlib
 import logging
 import mimetypes
 import os
+import threading
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
@@ -21,7 +24,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from deps import create_vnc_token, verify_token, verify_vnc_token
+from deps import create_vnc_token, decode_vnc_token, verify_token
 from models.database import get_db
 from models.orm import BrowserProfile
 from services.browser import browser_manager
@@ -30,6 +33,9 @@ logger = logging.getLogger(__name__)
 
 VNC_HOST = "127.0.0.1"
 VNC_SESSION_TTL_MINUTES = 15
+# 人工验证时并发浏览器仍可能在启动。半秒一次复核可在不打断已聚焦目标窗口的
+# 前提下，把被其他浏览器抢走的焦点尽快切回当前人工会话绑定的窗口。
+VNC_FOCUS_REFRESH_SECONDS = 0.5
 
 _EXTRA_MIME_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -54,6 +60,18 @@ router = APIRouter(
 )
 assets_router = APIRouter(tags=["远程桌面"])
 ws_router = APIRouter(tags=["远程桌面"])
+
+
+@dataclass(frozen=True)
+class _FocusLease:
+    profile_id: int
+    lease_id: str
+
+
+# 同一个 X11 桌面可能被多个 noVNC 连接同时观察。最后一次显式打开的目标会话
+# 拥有焦点租约；旧连接不能在新会话打开后把它抢回去。
+_focus_session_lock = threading.Lock()
+_active_focus_lease: _FocusLease | None = None
 
 
 class VncSessionRequest(BaseModel):
@@ -119,6 +137,49 @@ def _resolve_target_profile_id(db: Session, payload: VncSessionRequest | None) -
     return None
 
 
+def _activate_focus_lease(profile_id: int, lease_id: str) -> bool:
+    """登记当前人工会话并立即聚焦目标；登记与聚焦保持原子顺序。"""
+    global _active_focus_lease
+    with _focus_session_lock:
+        _active_focus_lease = _FocusLease(profile_id=profile_id, lease_id=lease_id)
+        return browser_manager.focus_window(profile_id)
+
+
+def _clear_focus_lease() -> None:
+    global _active_focus_lease
+    with _focus_session_lock:
+        _active_focus_lease = None
+
+
+def _focus_lease_is_current(profile_id: int, lease_id: str) -> bool:
+    lease = _active_focus_lease
+    return lease is not None and lease.profile_id == profile_id and lease.lease_id == lease_id
+
+
+async def _keep_target_window_focused(profile_id: int, lease_id: str) -> None:
+    """远程桌面连接存活期间保护目标窗口焦点，失去租约后立即退出。"""
+    last_error_log_at = 0.0
+    while _focus_lease_is_current(profile_id, lease_id):
+        try:
+            await asyncio.to_thread(
+                browser_manager.focus_window,
+                profile_id,
+                only_if_needed=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            now = asyncio.get_running_loop().time()
+            if now - last_error_log_at >= 10:
+                logger.warning(
+                    "noVNC 目标窗口焦点保护异常 (profile_id=%s): %s",
+                    profile_id,
+                    exc,
+                )
+                last_error_log_at = now
+        await asyncio.sleep(VNC_FOCUS_REFRESH_SECONDS)
+
+
 @router.get("/status")
 async def get_vnc_status():
     """查询远程桌面 (noVNC) 是否可用。"""
@@ -141,10 +202,23 @@ async def create_vnc_session(
 
     target_profile_id = _resolve_target_profile_id(db, payload)
     focused = False
+    focus_lease_id: str | None = None
     if target_profile_id is not None:
-        focused = await asyncio.to_thread(browser_manager.focus_window, target_profile_id)
+        focus_lease_id = uuid.uuid4().hex
+        focused = await asyncio.to_thread(
+            _activate_focus_lease,
+            target_profile_id,
+            focus_lease_id,
+        )
+    else:
+        # 明确打开未绑定账号的通用桌面时，停止旧目标会话继续保护焦点。
+        await asyncio.to_thread(_clear_focus_lease)
 
-    vnc_token = create_vnc_token(VNC_SESSION_TTL_MINUTES)
+    vnc_token = create_vnc_token(
+        VNC_SESSION_TTL_MINUTES,
+        profile_id=target_profile_id,
+        focus_lease_id=focus_lease_id,
+    )
     ws_path = f"api/v1/ws/vnc?token={vnc_token}"
     encoded_path = quote(ws_path, safe="")
     viewer_url = (
@@ -185,7 +259,8 @@ async def serve_novnc_asset(asset_path: str = "vnc.html"):
 async def vnc_websocket_proxy(ws: WebSocket):
     """受 VNC Token 鉴权的 WebSocket <-> 127.0.0.1:5900 TCP 双向字节流代理。"""
     token = ws.query_params.get("token", "")
-    if not token or not verify_vnc_token(token):
+    token_payload = decode_vnc_token(token) if token else None
+    if token_payload is None:
         await ws.close(code=4001, reason="Invalid VNC token")
         return
 
@@ -243,12 +318,29 @@ async def vnc_websocket_proxy(ws: WebSocket):
         asyncio.create_task(ws_to_tcp()),
         asyncio.create_task(tcp_to_ws()),
     ]
+    focus_keeper: asyncio.Task | None = None
+    target_profile_id = token_payload.get("profile_id")
+    focus_lease_id = token_payload.get("focus_lease_id")
+    if (
+        isinstance(target_profile_id, int)
+        and not isinstance(target_profile_id, bool)
+        and isinstance(focus_lease_id, str)
+        and focus_lease_id
+    ):
+        focus_keeper = asyncio.create_task(
+            _keep_target_window_focused(target_profile_id, focus_lease_id),
+            name=f"accops-vnc-focus-{target_profile_id}",
+        )
     try:
         _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
     finally:
+        if focus_keeper is not None:
+            focus_keeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await focus_keeper
         writer.close()
         with contextlib.suppress(Exception):
             await writer.wait_closed()

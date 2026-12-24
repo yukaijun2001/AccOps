@@ -210,6 +210,8 @@ ACTION_OAUTH = "oauth"
 ACTION_PHONE_VERIFY = "phone-verify"
 ACTION_PAYMENTS_COUNTRY = "payments-country"
 ACTION_CHANGE_PASSWORD = "change-password"
+ACTION_REBIND_2FA = "rebind-2fa"
+ACTION_SIGNOUT_OTHER_DEVICES = "signout-others"
 
 # -- Replace workflow phase labels --
 PHASE_REMOVE_OLD = "--- 移除旧成员 ---"

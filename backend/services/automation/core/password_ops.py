@@ -737,6 +737,7 @@ def _ensure_at_password_form(
     has_totp = bool(totp_secret)
     last_pwd_at = 0.0
     last_totp_at = 0.0
+    totp_wrong_retries = 0
     tried_login = False
     more_ways_attempts = 0
     last_more_ways_at = 0.0
@@ -842,13 +843,29 @@ def _ensure_at_password_form(
 
             # 4a-totp. Authenticator 页面的明确错误处理（必须在通用诊断前，避免 "get a verification code" 误判为短信验证）
             if is_totp_page:
-                if last_totp_at > 0 and any(
+                totp_error_visible = last_totp_at > 0 and any(
                     marker in text_l
                     for marker in ("wrong code", "invalid code", "验证码有误", "代码不正确", "驗證碼有誤")
-                ):
+                )
+                # 刚提交完新验证码的 2.5 秒内，页面可能仍残留上一次的 "Wrong code" 文案
+                if totp_error_visible and time.monotonic() - last_totp_at < 2.5:
+                    _sleep_cancellable(0.5, cancel_token)
+                    continue
+                if totp_error_visible:
+                    # Google 拒绝验证码：不复用旧码，等下一个 TOTP 周期重新计算新的 6 位码重试一次
+                    if has_totp and totp_wrong_retries < 1:
+                        totp_wrong_retries += 1
+                        tracker.step("2FA 验证码校验失败", "info", "等待下一个 TOTP 周期，重新计算新验证码后重试")
+                        if enter_totp(page, totp_secret, timeout=3):
+                            last_totp_at = time.monotonic()
+                            deadline = max(deadline, last_totp_at + 45.0)
+                            manual_blocker_since = None
+                            tracker.step("身份重验证 (2FA)", "ok", "已重新提交新的 Google Authenticator 验证码")
+                            continue
                     return tracker.result(
                         False,
-                        "2FA (Google Authenticator) 验证码校验失败，请核对 TOTP 密钥或容器系统时间，也可打开远程桌面 (noVNC) 手动输入",
+                        "2FA (Google Authenticator) 验证码校验失败（已自动改用新验证码重试）；"
+                        "请核对账号 TOTP 密钥是否已更换或容器系统时间是否正确，也可打开远程桌面 (noVNC) 手动输入",
                         step="totp",
                         extra={"needs_manual": True, "current_url": _sanitize_url_for_display(url)},
                         error_code=ErrorCode.INVALID_CREDENTIALS,

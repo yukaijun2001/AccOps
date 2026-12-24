@@ -37,8 +37,10 @@ from services.automation.runners import (
     run_leave_family_group,
     run_oauth,
     run_phone_verify,
+    run_rebind_totp,
     run_remove_family_member,
     run_send_family_invite,
+    run_signout_other_devices,
 )
 from services.automation.types import (
     AutomationResult,
@@ -91,6 +93,8 @@ __all__ = [
     "run_leave_family_group",
     "run_oauth",
     "run_phone_verify",
+    "run_rebind_totp",
     "run_remove_family_member",
     "run_send_family_invite",
+    "run_signout_other_devices",
 ]

@@ -147,6 +147,8 @@ describe('passwordUtils', () => {
       onNavigateFamilyGroup: noop,
       onOpenOperationLog: noop,
       onOpenRemoteDesktop: noop,
+      onRebind2FA: noop,
+      onSignoutOtherDevices: noop,
       onShareGoogleOne: noop,
       onStopBrowser: noop,
     })
@@ -154,6 +156,8 @@ describe('passwordUtils', () => {
     expect(keys[0]).toBe('email')
     expect(keys[1]).toBe('new_password')
     expect(columns[1].title).toBe('新密码')
+    expect(keys[2]).toBe('new_totp_secret')
+    expect((columns[2] as { dataIndex?: unknown }).dataIndex).toBe('new_totp_secret')
     expect(keys).toContain('progress')
   })
 })

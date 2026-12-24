@@ -13,6 +13,8 @@ export const ACCOUNT_OP_LABELS: Record<string, string> = {
   'phone-verify': '手机验证',
   'change-password': '修改密码',
   'password-change': '修改密码',
+  'rebind-2fa': '换绑 2FA',
+  'signout-others': '登出其他设备',
   'family-discover': '同步家庭组',
   'family-create': '建立家庭组',
   'family-invite': '邀请成员',

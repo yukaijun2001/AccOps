@@ -1,7 +1,18 @@
-import type { PasswordBatchItem, PasswordBatchSnapshot } from '@/api/automation'
+import type {
+  DeviceSignoutBatchItem,
+  DeviceSignoutBatchSnapshot,
+  PasswordBatchItem,
+  PasswordBatchSnapshot,
+} from '@/api/automation'
 import type { BrowserPageState } from '@/api/browser'
 
-export type RemoteDesktopResumeAction = 'login' | 'payments-country' | 'password-change' | 'oauth'
+export type RemoteDesktopResumeAction =
+  | 'login'
+  | 'payments-country'
+  | 'password-change'
+  | 'oauth'
+  | 'rebind-2fa'
+  | 'signout-others'
 
 export type PageStateStageTone = 'warning' | 'success' | 'processing' | 'default'
 
@@ -13,6 +24,7 @@ export interface RemoteDesktopTarget {
   resumeAction?: RemoteDesktopResumeAction
   resumeLabel?: string | null
   passwordBatchId?: string | null
+  signoutBatchId?: string | null
 }
 
 const RESUME_ACTION_LABELS: Record<RemoteDesktopResumeAction, string> = {
@@ -20,6 +32,8 @@ const RESUME_ACTION_LABELS: Record<RemoteDesktopResumeAction, string> = {
   'payments-country': '我已完成验证，继续改美区',
   'password-change': '我已完成验证，继续改密',
   oauth: '我已完成验证，继续 OAuth',
+  'rebind-2fa': '我已完成验证，继续换绑 2FA',
+  'signout-others': '我已完成验证，继续登出其他设备',
 }
 
 const AUTO_RESUME_READY_STAGES = new Set([
@@ -32,6 +46,8 @@ const AUTO_RESUME_READY_STAGES = new Set([
   'payments_add_card',
   'ads_cancel',
   'password_form',
+  'authenticator',
+  'security_hub',
   'oauth_consent',
   'ready',
 ])
@@ -41,7 +57,9 @@ export function isResumeAction(value: string | null | undefined): value is Remot
     value === 'login' ||
     value === 'payments-country' ||
     value === 'password-change' ||
-    value === 'oauth'
+    value === 'oauth' ||
+    value === 'rebind-2fa' ||
+    value === 'signout-others'
   )
 }
 
@@ -54,6 +72,8 @@ export function mapOpKeyToResumeAction(
     return 'password-change'
   }
   if (key === 'oauth') return 'oauth'
+  if (key === 'rebind-2fa' || key === 'rebind_2fa' || key === 'rebind2fa') return 'rebind-2fa'
+  if (key === 'signout-others' || key === 'signout_others' || key === 'signoutothers') return 'signout-others'
   if (key === 'login') return 'login'
   return undefined
 }
@@ -66,12 +86,16 @@ export function resolveEffectiveResumeAction(
     if (pageState.flow === 'payments_country') return 'payments-country'
     if (pageState.flow === 'password_change') return 'password-change'
     if (pageState.flow === 'oauth') return 'oauth'
+    if (pageState.flow === 'totp_rebind') return 'rebind-2fa'
+    if (pageState.flow === 'device_signout') return 'signout-others'
   }
 
   if (
     target?.resumeAction === 'payments-country' ||
     target?.resumeAction === 'password-change' ||
-    target?.resumeAction === 'oauth'
+    target?.resumeAction === 'oauth' ||
+    target?.resumeAction === 'rebind-2fa' ||
+    target?.resumeAction === 'signout-others'
   ) {
     return target.resumeAction
   }
@@ -102,6 +126,8 @@ export function resolveShortResumeLabel(
   if (action === 'payments-country') return isManualResume ? '继续改美区' : '重试改美区'
   if (action === 'password-change') return isManualResume ? '继续改密' : '重试改密'
   if (action === 'oauth') return isManualResume ? '继续 OAuth' : '重试 OAuth'
+  if (action === 'rebind-2fa') return isManualResume ? '继续换绑 2FA' : '重试换绑 2FA'
+  if (action === 'signout-others') return isManualResume ? '继续登出其他设备' : '重试登出其他设备'
   return isManualResume ? '继续登录' : '重试登录'
 }
 
@@ -138,5 +164,25 @@ export function buildPasswordBatchRemoteDesktopTarget(
     resumeAction: isPasswordResume ? 'password-change' : 'login',
     resumeLabel: isPasswordResume ? '我已完成验证，继续改密' : '我已完成验证，继续登录',
     passwordBatchId: batch?.batch_id ?? null,
+  }
+}
+
+export function buildDeviceSignoutBatchRemoteDesktopTarget(
+  item: DeviceSignoutBatchItem,
+  batch: Pick<DeviceSignoutBatchSnapshot, 'batch_id'> | null,
+  fallbackProfileId: number | null = null,
+): RemoteDesktopTarget {
+  const hint = item.message
+    ? `请在下方完成验证后，点击「我已完成验证，继续登出其他设备」从当前页面继续。（上次提示：${item.message}）`
+    : '请在下方完成验证后，点击「我已完成验证，继续登出其他设备」从当前页面继续。'
+
+  return {
+    accountId: item.account_id,
+    profileId: item.profile_id ?? fallbackProfileId,
+    email: item.email,
+    hint,
+    resumeAction: 'signout-others',
+    resumeLabel: '我已完成验证，继续登出其他设备',
+    signoutBatchId: batch?.batch_id ?? null,
   }
 }

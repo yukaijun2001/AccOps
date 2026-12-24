@@ -76,6 +76,19 @@ export const updateAccount = (id: number, data: AccountInput) =>
 export const deleteAccount = (id: number) =>
   client.delete<{ message: string }>(`${API_PREFIX}/accounts/${id}`);
 
+export interface BatchDeleteAccountsResponse {
+  message: string;
+  deleted_count: number;
+  deleted_ids: number[];
+  missing_count: number;
+  missing_ids: number[];
+}
+
+export const batchDeleteAccounts = (accountIds: number[]) =>
+  client.post<BatchDeleteAccountsResponse>(`${API_PREFIX}/accounts/batch-delete`, {
+    account_ids: accountIds,
+  });
+
 export const getTOTP = (accountId: number) =>
   client.get<TOTPResponse>(`${API_PREFIX}/accounts/${accountId}/totp`);
 

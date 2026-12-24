@@ -8,15 +8,16 @@ import {
   DownloadOutlined,
   EditOutlined,
   GlobalOutlined,
-  KeyOutlined,
   LoadingOutlined,
   LockOutlined,
   LoginOutlined,
+  LogoutOutlined,
   PoweroffOutlined,
   SafetyOutlined,
   ShareAltOutlined,
   StopOutlined,
   UndoOutlined,
+  WarningOutlined,
 } from '@ant-design/icons'
 
 import type { Account } from '@/types'
@@ -31,8 +32,9 @@ import {
 } from '@/features/family/familyUtils'
 import { getAccountRegionMeta } from '@/features/region/regionUtils'
 import { isAbnormalStatus } from '@/constants/accountStatus'
-import { buildNewPasswordTooltip } from '@/features/password/passwordUtils'
+import { buildNewPasswordTooltip, formatPasswordChangedTime } from '@/features/password/passwordUtils'
 import { maskEmail, maskSecret } from '@/utils/mask'
+import { TotpQrIcon } from '@/components/icons/TotpQrIcon'
 
 const { Text } = Typography
 
@@ -44,6 +46,8 @@ interface CreateAccountTableColumnsOptions {
   browserLoading: Set<number>
   browserRunning: Set<number>
   passwordRunning: Set<number>
+  passwordNeedsManual?: Set<number>
+  signoutNeedsManual?: Set<number>
   regionLoading: Set<number>
   shareGoogleOneRunning: Set<number>
   loginFailHints: Record<number, string>
@@ -64,6 +68,10 @@ interface CreateAccountTableColumnsOptions {
   onNavigateFamilyGroup: (groupId: number) => void
   onOpenOperationLog: (account: Account) => void
   onOpenRemoteDesktop: (account: Account, hint?: string) => void
+  onOpenPasswordManualVerify?: (accountId: number) => void
+  onOpenSignoutManualVerify?: (accountId: number) => void
+  onRebind2FA: (account: Account) => void
+  onSignoutOtherDevices: (account: Account) => void
   onShareGoogleOne: (account: Account) => void
   onStopBrowser: (accountId: number) => void
 }
@@ -73,6 +81,8 @@ export function createAccountTableColumns({
   browserLoading,
   browserRunning,
   passwordRunning,
+  passwordNeedsManual,
+  signoutNeedsManual,
   regionLoading,
   shareGoogleOneRunning,
   loginFailHints,
@@ -93,6 +103,10 @@ export function createAccountTableColumns({
   onNavigateFamilyGroup,
   onOpenOperationLog,
   onOpenRemoteDesktop,
+  onOpenPasswordManualVerify,
+  onOpenSignoutManualVerify,
+  onRebind2FA,
+  onSignoutOtherDevices,
   onShareGoogleOne,
   onStopBrowser,
 }: CreateAccountTableColumnsOptions): ColumnsType<AccountTableRow> {
@@ -204,6 +218,57 @@ export function createAccountTableColumns({
       },
     },
     {
+      title: (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <TotpQrIcon style={{ color: '#13c2c2', fontSize: 13 }} />
+          新2fa
+        </span>
+      ),
+      dataIndex: 'new_totp_secret',
+      key: 'new_totp_secret',
+      width: 172,
+      render: (newTotpSecret: string | undefined, record) => {
+        if (record._rowKind === 'group-placeholder') return null
+        if (!newTotpSecret) {
+          return <Text type="secondary" style={{ fontSize: 12 }}>-</Text>
+        }
+        const displaySecret = masked ? maskSecret(newTotpSecret) : newTotpSecret
+        const timeStr = formatPasswordChangedTime(record.totp_secret_changed_at)
+        const actionTip = masked ? '点击复制真实新2fa' : '点击复制新2fa'
+        const tip = timeStr ? `${actionTip} · 换绑于 ${timeStr}` : actionTip
+        return (
+          <Flex align="center" gap={2} style={{ minWidth: 0 }}>
+            <Tooltip title={tip}>
+              <Text
+                ellipsis
+                style={{
+                  fontFamily: "'SF Mono', Consolas, monospace",
+                  fontSize: 12,
+                  color: '#13c2c2',
+                  cursor: 'pointer',
+                  minWidth: 0,
+                  flex: 1,
+                }}
+                onClick={() => onCopyText(newTotpSecret, '新2fa')}
+              >
+                {displaySecret}
+              </Text>
+            </Tooltip>
+            <Tooltip title="复制新2fa">
+              <Button
+                aria-label="复制新2fa"
+                type="text"
+                size="small"
+                icon={<CopyOutlined style={{ color: '#13c2c2', fontSize: 12 }} />}
+                style={{ padding: '0 2px', flexShrink: 0 }}
+                onClick={() => onCopyText(newTotpSecret, '新2fa')}
+              />
+            </Tooltip>
+          </Flex>
+        )
+      },
+    },
+    {
       title: '标签',
       key: 'tags',
       width: 96,
@@ -302,6 +367,8 @@ export function createAccountTableColumns({
       render: (_, record) => {
         if (record._rowKind === 'group-placeholder') return null
         const opState = opStates[record.id] ?? null
+        const needsManualPassword = passwordNeedsManual?.has(record.id) ?? false
+        const needsManualSignout = signoutNeedsManual?.has(record.id) ?? false
         const busyHint = browserLoading.has(record.id)
           ? '浏览器处理中…'
           : passwordRunning.has(record.id)
@@ -309,6 +376,28 @@ export function createAccountTableColumns({
             : regionLoading.has(record.id)
               ? '检测地区中…'
               : null
+
+        if (!opState?.runningOpKey && (needsManualPassword || needsManualSignout)) {
+          const manualLabel = needsManualPassword ? '继续改密' : '继续登出其他设备'
+          return (
+            <Tooltip title={`触发人机验证，点击打开远程桌面完成验证后${manualLabel}`}>
+              <Button
+                type="link"
+                size="small"
+                danger
+                icon={<WarningOutlined />}
+                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  if (needsManualPassword) onOpenPasswordManualVerify?.(record.id)
+                  else onOpenSignoutManualVerify?.(record.id)
+                }}
+              >
+                需人工验证
+              </Button>
+            </Tooltip>
+          )
+        }
 
         // HTTP 类操作（检测地区 / 批量改密 / 浏览器启动）不走 WebSocket opState，
         // 这里用各自的 loading 集合给出即时反馈；opState 正在运行时优先展示步骤。
@@ -359,12 +448,28 @@ export function createAccountTableColumns({
     {
       title: '操作',
       key: 'actions',
-      width: 312,
+      width: 372,
       render: (_, record) => {
         if (record._rowKind === 'group-placeholder') return null
         const isRunning = browserRunning.has(record.id)
         const isBrowserLoading = browserLoading.has(record.id)
         const isPasswordRunning = passwordRunning.has(record.id)
+        const isRebindRunning = opStates[record.id]?.runningOpKey === 'rebind-2fa'
+        const isSignoutRunning = opStates[record.id]?.runningOpKey === 'signout-others'
+        const hasAutomationRunning = Boolean(opStates[record.id]?.runningOpKey)
+        const hasTotpSecret = Boolean(record.totp_secret)
+        const rebindHint = isRebindRunning
+          ? '正在换绑 2FA...'
+          : !hasTotpSecret
+            ? '该账号未配置 2FA 密钥，无法换绑'
+            : hasAutomationRunning
+              ? '当前有其它自动化任务在运行，请稍候'
+              : '换绑 Google Authenticator 2FA'
+        const signoutHint = isSignoutRunning
+          ? '正在登出其他设备...'
+          : hasAutomationRunning
+            ? '当前有其它自动化任务在运行，请稍候'
+            : '登出除本机之外的所有 Google 设备'
         const isRegionLoading = regionLoading.has(record.id)
         const isShareGoogleOneRunning = shareGoogleOneRunning.has(record.id)
         const canShareGoogleOne = Boolean(record.has_cookies) || isRunning
@@ -467,9 +572,41 @@ export function createAccountTableColumns({
                 onClick={() => onChangePassword(record)}
               />
             </Tooltip>
+            <Tooltip title={rebindHint}>
+              <Button
+                aria-label="换绑 2FA"
+                type="text"
+                size="small"
+                disabled={isRebindRunning || hasAutomationRunning || !hasTotpSecret}
+                icon={
+                  isRebindRunning ? (
+                    <LoadingOutlined style={{ color: '#13c2c2' }} />
+                  ) : (
+                    <TotpQrIcon style={{ color: hasTotpSecret ? '#13c2c2' : '#d9d9d9' }} />
+                  )
+                }
+                onClick={() => onRebind2FA(record)}
+              />
+            </Tooltip>
+            <Tooltip title={signoutHint}>
+              <Button
+                aria-label="登出其他设备"
+                type="text"
+                size="small"
+                disabled={isSignoutRunning || hasAutomationRunning}
+                icon={
+                  isSignoutRunning ? (
+                    <LoadingOutlined style={{ color: '#1677ff' }} />
+                  ) : (
+                    <LogoutOutlined style={{ color: '#1677ff' }} />
+                  )
+                }
+                onClick={() => onSignoutOtherDevices(record)}
+              />
+            </Tooltip>
             {record.totp_secret ? (
               <Tooltip title="复制 2FA 验证码">
-                <Button type="text" size="small" icon={<KeyOutlined style={{ color: '#52c41a' }} />} onClick={() => onCopyTotpCode(record.totp_secret!)} />
+                <Button type="text" size="small" icon={<TotpQrIcon style={{ color: '#52c41a' }} />} onClick={() => onCopyTotpCode(record.totp_secret!)} />
               </Tooltip>
             ) : null}
             <Tooltip title="复制全部信息">

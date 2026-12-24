@@ -88,6 +88,8 @@ class AutomationResult:
     duration_ms: int = 0
     extra: dict = field(default_factory=dict)
     error_code: ErrorCode | None = None
+    # 仅限进程内使用，绝不由 to_dict()/WS payload 序列化（例如换绑 2FA 的新密钥）。
+    private: dict = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self):
         data = {

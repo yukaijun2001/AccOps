@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
-import type { PasswordBatchItem } from '@/api/automation'
+import type { DeviceSignoutBatchItem, PasswordBatchItem } from '@/api/automation'
 import type { BrowserPageState } from '@/api/browser'
 
 import {
+  buildDeviceSignoutBatchRemoteDesktopTarget,
   buildPasswordBatchRemoteDesktopTarget,
   getPageStateStageTone,
   mapOpKeyToResumeAction,
@@ -24,6 +25,24 @@ const SAMPLE_ITEM: PasswordBatchItem = {
   current_url: 'https://accounts.google.com/v3/signin/challenge/recaptcha',
   profile_id: 101,
   browser_running: true,
+  steps: [],
+  started_at: 1,
+  finished_at: 2,
+  duration_ms: 1000,
+}
+
+const SAMPLE_SIGNOUT_ITEM: DeviceSignoutBatchItem = {
+  account_id: 21,
+  email: 'signout.user@gmail.com',
+  status: 'failed',
+  message: '触发 Google reCAPTCHA 人机验证',
+  error_code: 'captcha_required',
+  needs_manual: true,
+  current_url: 'https://accounts.google.com/v3/signin/challenge/recaptcha',
+  profile_id: 202,
+  browser_running: true,
+  signed_out_count: 1,
+  current_session_kept: true,
   steps: [],
   started_at: 1,
   finished_at: 2,
@@ -59,6 +78,20 @@ describe('remoteDesktop helpers', () => {
     expect(target.resumeAction).toBe('login')
     expect(target.passwordBatchId).toBeNull()
     expect(resolveRemoteDesktopResumeLabel(target)).toBe('我已完成验证，继续登录')
+  })
+
+  it('批量登出抽屉打开远程桌面时携带 signoutBatchId 与继续登出上下文', () => {
+    const target = buildDeviceSignoutBatchRemoteDesktopTarget(
+      SAMPLE_SIGNOUT_ITEM,
+      { batch_id: 'signout-batch-xyz' },
+    )
+    expect(target.accountId).toBe(21)
+    expect(target.profileId).toBe(202)
+    expect(target.resumeAction).toBe('signout-others')
+    expect(target.signoutBatchId).toBe('signout-batch-xyz')
+    expect(resolveRemoteDesktopResumeLabel(target)).toBe('我已完成验证，继续登出其他设备')
+    expect(target.hint).toContain('我已完成验证，继续登出其他设备')
+    expect(target.hint).toContain('触发 Google reCAPTCHA 人机验证')
   })
 
   it('实时识别到改美区流程时自动覆盖默认登录动作为继续改美区', () => {
@@ -130,5 +163,45 @@ describe('remoteDesktop helpers', () => {
     expect(resolveShortResumeLabel('oauth', true)).toBe('继续 OAuth')
     expect(resolveShortResumeLabel('login', false)).toBe('重试登录')
     expect(getPageStateStageTone(null)).toBe('default')
+  })
+
+  it('换绑 2FA 的续跑动作、按钮文案与页面识别', () => {
+    expect(mapOpKeyToResumeAction('rebind-2fa')).toBe('rebind-2fa')
+    expect(mapOpKeyToResumeAction('rebind_2fa')).toBe('rebind-2fa')
+    expect(mapOpKeyToResumeAction('signout_others')).toBe('signout-others')
+    expect(resolveShortResumeLabel('rebind-2fa', true)).toBe('继续换绑 2FA')
+    expect(resolveShortResumeLabel('rebind-2fa', false)).toBe('重试换绑 2FA')
+    expect(resolveShortResumeLabel('signout-others', true)).toBe('继续登出其他设备')
+
+    const target = { accountId: 5, resumeAction: 'rebind-2fa' as const }
+    expect(resolveRemoteDesktopResumeLabel(target)).toBe('我已完成验证，继续换绑 2FA')
+    expect(resolveEffectiveResumeAction(target, null)).toBe('rebind-2fa')
+
+    const pageState: BrowserPageState = {
+      running: true,
+      profile_id: 5,
+      account_id: 5,
+      tab_count: 1,
+      active_url: 'https://myaccount.google.com/signinoptions/authenticator',
+      active_title: 'Authenticator app',
+      flow: 'totp_rebind',
+      flow_label: '换绑 2FA 流程',
+      stage: 'authenticator',
+      stage_label: 'Authenticator 设置页',
+      needs_manual: false,
+      can_auto_resume: true,
+      recommended_action: 'rebind-2fa',
+      recommended_label: '我已完成验证，继续换绑 2FA',
+      summary: '',
+      last_action: 'rebind-2fa',
+      tabs: [],
+    }
+    expect(resolveEffectiveResumeAction({ accountId: 5, resumeAction: 'login' }, pageState)).toBe(
+      'rebind-2fa',
+    )
+    expect(
+      resolveRemoteDesktopResumeLabel({ accountId: 5, resumeAction: 'login' }, pageState),
+    ).toBe('我已完成验证，继续换绑 2FA')
+    expect(getPageStateStageTone(pageState)).toBe('success')
   })
 })

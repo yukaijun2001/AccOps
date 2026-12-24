@@ -329,6 +329,43 @@ class BatchTagsRequest(BaseModel):
     replace_from_id: int | None = None
 
 
+class BatchDeleteRequest(BaseModel):
+    account_ids: list[int]
+
+
+@router.post("/batch-delete")
+def batch_delete_accounts(
+    data: BatchDeleteRequest,
+    svc: AccountService = Depends(get_account_service),
+):
+    """批量删除选中的账号（同一事务内删除账号及其本地关联关系）"""
+    if not data.account_ids:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="account_ids 不能为空")
+    if any(account_id <= 0 for account_id in data.account_ids):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="account_ids 只能包含正整数",
+        )
+    result = svc.delete_many(data.account_ids)
+    deleted_ids = result["deleted_ids"]
+    missing_ids = result["missing_ids"]
+    deleted_count = len(deleted_ids)
+    missing_count = len(missing_ids)
+    if deleted_count == 0:
+        message = "所选账号不存在或已被删除"
+    elif missing_count > 0:
+        message = f"已删除 {deleted_count} 个账号，另有 {missing_count} 个账号不存在或已被删除"
+    else:
+        message = f"已删除 {deleted_count} 个账号"
+    return {
+        "message": message,
+        "deleted_count": deleted_count,
+        "deleted_ids": deleted_ids,
+        "missing_count": missing_count,
+        "missing_ids": missing_ids,
+    }
+
+
 @router.post("/batch-tags")
 def batch_update_tags(
     data: BatchTagsRequest,

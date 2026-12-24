@@ -32,7 +32,9 @@ import {
   GlobalOutlined,
   ImportOutlined,
   DownloadOutlined,
+  DeleteOutlined,
   LoadingOutlined,
+  LogoutOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   SafetyOutlined,
@@ -44,6 +46,7 @@ import {
   getAccounts,
   getGroupList,
   deleteAccount,
+  batchDeleteAccounts,
   getTags,
   importAccounts,
   exportAccounts,
@@ -58,10 +61,17 @@ import {
   batchCheckRegions,
   checkAccountRegion,
   cancelPasswordBatch,
+  cancelDeviceSignoutBatch,
+  getDeviceSignoutBatch,
   getPasswordBatch,
+  listDeviceSignoutBatches,
   listPasswordBatches,
+  retryDeviceSignoutBatch,
   retryPasswordBatch,
+  startDeviceSignoutBatch,
   startPasswordBatch,
+  type DeviceSignoutBatchItem,
+  type DeviceSignoutBatchSnapshot,
   type ImportResult,
   type PasswordBatchItem,
   type PasswordBatchSnapshot,
@@ -85,7 +95,11 @@ import {
   RemoteDesktopModal,
   type RemoteDesktopTarget,
 } from '@/features/browser/components/RemoteDesktopModal';
-import { buildPasswordBatchRemoteDesktopTarget } from '@/features/browser/remoteDesktop';
+import {
+  buildDeviceSignoutBatchRemoteDesktopTarget,
+  buildPasswordBatchRemoteDesktopTarget,
+  mapOpKeyToResumeAction,
+} from '@/features/browser/remoteDesktop';
 import {
   areNumberRecordsEqual,
   areNumberSetsEqual,
@@ -103,17 +117,19 @@ import TagManageModal from '@/components/TagManageModal';
 import ResizableTitle from '@/components/ResizableTitle';
 import { generateTOTP } from '@/utils/totp';
 import { downloadAccountsTxt } from '@/utils/exportAccount';
+import { maskEmail } from '@/utils/mask';
 import { useAutomation, useAutomationEvents, useAutomationOpStates } from '@/contexts/automationContext';
 import { useOnboarding } from '@/features/onboarding/onboardingContext';
 import { IMPORT_FORMAT_SAMPLE } from '@/features/onboarding/onboardingUtils';
 import { ChangePasswordModal } from '@/features/password/ChangePasswordModal';
 import { PasswordBatchProgressDrawer } from '@/features/password/PasswordBatchProgressDrawer';
+import { DeviceSignoutBatchProgressDrawer } from '@/features/device-signout/DeviceSignoutBatchProgressDrawer';
 import { GroupOperationLogPanel } from '@/features/group-detail/components/GroupOperationLogPanel';
 
 const { Text } = Typography;
 
-// v7: 新增「新密码」列展示改密成功后的新密码，重置历史缓存列宽避免布局错位
-const COLUMN_WIDTHS_STORAGE_KEY = 'accops:accounts-column-widths-v7';
+// v8: 新增「新2fa」列展示换绑成功后的新 2FA 密钥，重置历史缓存列宽避免布局错位
+const COLUMN_WIDTHS_STORAGE_KEY = 'accops:accounts-column-widths-v8';
 const LEGACY_COLUMN_WIDTHS_KEYS = [
   'accops:accounts-column-widths',
   'accops:accounts-column-widths-v2',
@@ -121,6 +137,7 @@ const LEGACY_COLUMN_WIDTHS_KEYS = [
   'accops:accounts-column-widths-v4',
   'accops:accounts-column-widths-v5',
   'accops:accounts-column-widths-v6',
+  'accops:accounts-column-widths-v7',
 ];
 const VIEW_MODE_STORAGE_KEY = 'accops:accounts-view-mode';
 // localStorage 中保存的列宽超过默认值此倍数视为误拖, 回落默认值, 防止视觉异常
@@ -205,6 +222,7 @@ const AccountsPage: React.FC = () => {
   // 跨页保留选中账号的完整信息（解决后端分页导致 accounts 只含当前页的问题）
   const [selectedAccountsMap, setSelectedAccountsMap] = useState<Map<number, Account>>(() => new Map());
   const [exportLoading, setExportLoading] = useState(false);
+  const [batchDeleteLoading, setBatchDeleteLoading] = useState(false);
 
   // 批量标签
   const [batchTagVisible, setBatchTagVisible] = useState(false);
@@ -221,6 +239,17 @@ const AccountsPage: React.FC = () => {
   const [passwordBatchCancelling, setPasswordBatchCancelling] = useState(false);
   const [passwordBatchRetrying, setPasswordBatchRetrying] = useState(false);
   const lastBatchProgressRef = useRef<{ batchId: string; completed: number; status: string } | null>(null);
+
+  // 批量登出除本设备外的 Google 设备
+  const [activeSignoutBatch, setActiveSignoutBatch] = useState<DeviceSignoutBatchSnapshot | null>(null);
+  const [signoutDrawerOpen, setSignoutDrawerOpen] = useState(false);
+  const [signoutBatchCancelling, setSignoutBatchCancelling] = useState(false);
+  const [signoutBatchRetrying, setSignoutBatchRetrying] = useState(false);
+  const lastSignoutBatchProgressRef = useRef<{
+    batchId: string;
+    completed: number;
+    status: string;
+  } | null>(null);
 
   const { execute: executeAutomation, clearOpState, cancel: cancelAutomation } = useAutomation();
   const automationOpStates = useAutomationOpStates();
@@ -451,6 +480,80 @@ const AccountsPage: React.FC = () => {
     };
   }, [activeBatchId, activeBatchRunning, loadAccounts, loadBrowserStatus, msg]);
 
+  // 页面加载或刷新后自动恢复进行中或近期的批量登出任务
+  useEffect(() => {
+    let cancelled = false;
+    void listDeviceSignoutBatches()
+      .then(({ data }) => {
+        if (cancelled || !data?.batches?.length) return;
+        const running = data.batches.find((batch) => batch.status === 'running');
+        const latest = running ?? data.batches[0];
+        if (latest) {
+          lastSignoutBatchProgressRef.current = {
+            batchId: latest.batch_id,
+            completed: latest.completed_count,
+            status: latest.status,
+          };
+          setActiveSignoutBatch(latest);
+        }
+      })
+      .catch(() => { /* silent */ });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activeSignoutBatchId = activeSignoutBatch?.batch_id ?? null;
+  const activeSignoutBatchRunning = activeSignoutBatch?.status === 'running';
+
+  useEffect(() => {
+    if (!activeSignoutBatchId || !activeSignoutBatchRunning) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const { data } = await getDeviceSignoutBatch(activeSignoutBatchId);
+        if (cancelled) return;
+        setActiveSignoutBatch(data);
+
+        const prev = lastSignoutBatchProgressRef.current;
+        const progressed =
+          !prev ||
+          prev.batchId !== data.batch_id ||
+          prev.completed !== data.completed_count ||
+          prev.status !== data.status;
+        if (progressed) {
+          lastSignoutBatchProgressRef.current = {
+            batchId: data.batch_id,
+            completed: data.completed_count,
+            status: data.status,
+          };
+          void loadAccounts();
+          void loadBrowserStatus();
+        }
+        if (prev?.status === 'running' && data.status !== 'running') {
+          if (data.status === 'completed') {
+            msg.success(`批量登出完成：全部成功 (${data.success_count}/${data.total})`);
+          } else if (data.status === 'partial') {
+            msg.warning(`批量登出完成：成功 ${data.success_count} 个，失败 ${data.failed_count} 个`);
+          } else if (data.status === 'cancelled') {
+            msg.info('批量登出任务已取消');
+          } else {
+            msg.warning(`批量登出失败 (${data.failed_count}/${data.total})，请查看详情`);
+          }
+        }
+      } catch {
+        // 轮询瞬时错误不打断下一次拉取
+      }
+    };
+    const timer = setInterval(() => {
+      void poll();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeSignoutBatchId, activeSignoutBatchRunning, loadAccounts, loadBrowserStatus, msg]);
+
   const passwordRunningSet = useMemo(() => {
     const set = new Set<number>();
     if (activePasswordBatch?.status === 'running') {
@@ -462,6 +565,27 @@ const AccountsPage: React.FC = () => {
     }
     return set;
   }, [activePasswordBatch]);
+
+  // 批量改密中触发人机验证、浏览器已保留等待人工处理的账号
+  const passwordNeedsManualSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const item of activePasswordBatch?.items ?? []) {
+      if (item.status === 'failed' && item.needs_manual) {
+        set.add(item.account_id);
+      }
+    }
+    return set;
+  }, [activePasswordBatch]);
+
+  const signoutNeedsManualSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const item of activeSignoutBatch?.items ?? []) {
+      if (item.status === 'failed' && item.needs_manual) {
+        set.add(item.account_id);
+      }
+    }
+    return set;
+  }, [activeSignoutBatch]);
 
   const tableRows = useMemo<AccountTableRow[]>(
     () => (viewMode === 'grouped' ? buildGroupedAccountRows(accounts) : buildFlatAccountRows(accounts)),
@@ -588,7 +712,29 @@ const AccountsPage: React.FC = () => {
     }
   };
 
+  const handleOpenRemoteDesktopFromSignoutBatch = (item: DeviceSignoutBatchItem) => {
+    setRemoteDesktopTarget(
+      buildDeviceSignoutBatchRemoteDesktopTarget(
+        item,
+        activeSignoutBatch,
+        profileMap[item.account_id] ?? null,
+      ),
+    );
+  };
+
   const handleOpenRemoteDesktop = (record: Account, hint?: string) => {
+    if (!hint && !loginFailHints[record.id] && activeSignoutBatch) {
+      const pendingManualSignoutItem = activeSignoutBatch.items.find(
+        (item) =>
+          item.account_id === record.id
+          && item.status === 'failed'
+          && item.needs_manual,
+      );
+      if (pendingManualSignoutItem) {
+        handleOpenRemoteDesktopFromSignoutBatch(pendingManualSignoutItem);
+        return;
+      }
+    }
     if (!hint && !loginFailHints[record.id] && activePasswordBatch) {
       const pendingManualPasswordItem = activePasswordBatch.items.find(
         (item) =>
@@ -601,12 +747,18 @@ const AccountsPage: React.FC = () => {
         return;
       }
     }
+    const opState = automationOpStates[record.id];
+    const extraAction =
+      typeof opState?.resultExtra?.resume_action === 'string'
+        ? mapOpKeyToResumeAction(opState.resultExtra.resume_action)
+        : undefined;
+    const resumeAction = extraAction ?? mapOpKeyToResumeAction(opState?.lastOpKey) ?? 'login';
     setRemoteDesktopTarget({
       accountId: record.id,
       profileId: profileMap[record.id] ?? null,
       email: record.email,
       hint: hint ?? null,
-      resumeAction: 'login',
+      resumeAction,
     });
   };
 
@@ -628,6 +780,16 @@ const AccountsPage: React.FC = () => {
     },
     [accounts, selectedAccountsMap],
   );
+
+  const handleSignoutBatchStarted = (batch: DeviceSignoutBatchSnapshot) => {
+    lastSignoutBatchProgressRef.current = {
+      batchId: batch.batch_id,
+      completed: batch.completed_count,
+      status: batch.status,
+    };
+    setActiveSignoutBatch(batch);
+    setSignoutDrawerOpen(true);
+  };
 
   const handleResumeLogin = async (accountId: number, target?: RemoteDesktopTarget) => {
     if (target?.resumeAction === 'password-change') {
@@ -664,6 +826,35 @@ const AccountsPage: React.FC = () => {
       }
     }
 
+    if (target?.resumeAction === 'signout-others' && target.signoutBatchId) {
+      setSignoutBatchRetrying(true);
+      try {
+        const { data } = await retryDeviceSignoutBatch(target.signoutBatchId, [accountId]);
+        handleSignoutBatchStarted(data);
+        msg.success('已继续批量登出任务，正在从当前页面续跑...');
+        return;
+      } catch (error: unknown) {
+        if (getHttpStatus(error) === 404) {
+          try {
+            const { data } = await startDeviceSignoutBatch({
+              account_ids: [accountId],
+              auto_close_browser: activeSignoutBatch?.auto_close_browser ?? true,
+            });
+            handleSignoutBatchStarted(data);
+            msg.success('原批量登出任务已过期，已重新启动该账号...');
+            return;
+          } catch (fallbackError: unknown) {
+            msg.error(getErrorMessage(fallbackError, '继续批量登出失败'));
+            throw fallbackError;
+          }
+        }
+        msg.error(getErrorMessage(error, '继续批量登出失败'));
+        throw error;
+      } finally {
+        setSignoutBatchRetrying(false);
+      }
+    }
+
     setLoginFailHints((prev) => {
       if (!(accountId in prev)) return prev;
       const next = { ...prev };
@@ -678,6 +869,16 @@ const AccountsPage: React.FC = () => {
     if (target?.resumeAction === 'oauth') {
       msg.info('正在继续 OAuth 授权，请稍候...');
       executeAutomation(accountId, 'oauth', {}, 'oauth');
+      return;
+    }
+    if (target?.resumeAction === 'rebind-2fa') {
+      msg.info('正在继续换绑 2FA，请稍候...');
+      executeAutomation(accountId, 'rebind-2fa', {}, 'rebind-2fa');
+      return;
+    }
+    if (target?.resumeAction === 'signout-others') {
+      msg.info('正在继续登出其他设备，请稍候...');
+      executeAutomation(accountId, 'signout-others', {}, 'signout-others');
       return;
     }
     msg.info('正在继续登录，请稍候...');
@@ -772,6 +973,100 @@ const AccountsPage: React.FC = () => {
     openChangePasswordFor(retryAccounts);
   };
 
+  const handleOpenBatchDeviceSignout = () => {
+    const selected: Account[] = [];
+    const fallbackById = new Map(accounts.map((account) => [account.id, account]));
+    for (const key of selectedRowKeys) {
+      const id = Number(key);
+      const account = selectedAccountsMap.get(id) ?? fallbackById.get(id);
+      if (account) selected.push(account);
+    }
+    if (selected.length === 0) {
+      msg.warning('请先勾选要登出其他设备的账号');
+      return;
+    }
+    Modal.confirm({
+      title: `批量登出其他设备（${selected.length} 个账号）`,
+      content: (
+        <div style={{ lineHeight: 1.7, fontSize: 13 }}>
+          <p style={{ marginBottom: 6 }}>
+            将按浏览器并发上限并行执行，每个账号都只登出其他设备，并保留该账号当前浏览器里的登录会话。
+          </p>
+          <p style={{ marginBottom: 6 }}>
+            每个账号独立记录进度与结果；触发人机验证时会保留对应浏览器和人工验证入口，其他账号继续执行。
+          </p>
+          <p style={{ marginBottom: 0 }}>
+            关闭进度面板不会中断后台任务，刷新页面后仍可继续查看。
+          </p>
+        </div>
+      ),
+      okText: `开始批量登出（${selected.length}）`,
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          const { data } = await startDeviceSignoutBatch({
+            account_ids: selected.map((account) => account.id),
+            auto_close_browser: true,
+          });
+          handleSignoutBatchStarted(data);
+          msg.success(`已启动 ${selected.length} 个账号的并行登出任务`);
+        } catch (error: unknown) {
+          msg.error(getErrorMessage(error, '启动批量登出失败'));
+          throw error;
+        }
+      },
+    });
+  };
+
+  const handleCancelSignoutBatch = async (batchId: string) => {
+    setSignoutBatchCancelling(true);
+    try {
+      await cancelDeviceSignoutBatch(batchId);
+      msg.info('已发送取消指令，正在停止批量登出任务...');
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '取消批量登出任务失败'));
+    } finally {
+      setSignoutBatchCancelling(false);
+    }
+  };
+
+  const handleRetryFailedSignoutItems = async (items: DeviceSignoutBatchItem[]) => {
+    if (items.length === 0 || !activeSignoutBatch) return;
+    const accountIds = items.map((item) => item.account_id);
+    setSignoutBatchRetrying(true);
+    try {
+      const { data } = await retryDeviceSignoutBatch(activeSignoutBatch.batch_id, accountIds);
+      handleSignoutBatchStarted(data);
+      msg.success(`已重新启动 ${items.length} 个账号的登出任务`);
+    } catch (error: unknown) {
+      if (getHttpStatus(error) === 404) {
+        try {
+          const { data } = await startDeviceSignoutBatch({
+            account_ids: accountIds,
+            auto_close_browser: activeSignoutBatch.auto_close_browser,
+          });
+          handleSignoutBatchStarted(data);
+          msg.success(`已重新启动 ${items.length} 个账号的登出任务`);
+        } catch (fallbackError: unknown) {
+          msg.error(getErrorMessage(fallbackError, '重试批量登出失败'));
+        }
+      } else {
+        msg.error(getErrorMessage(error, '重试批量登出失败'));
+      }
+    } finally {
+      setSignoutBatchRetrying(false);
+    }
+  };
+
+  const handleOpenSignoutManualVerify = (accountId: number) => {
+    const manualItem = activeSignoutBatch?.items.find(
+      (item) => item.account_id === accountId && item.status === 'failed' && item.needs_manual,
+    );
+    if (manualItem) {
+      handleOpenRemoteDesktopFromSignoutBatch(manualItem);
+    }
+  };
+
   const handleOpenRemoteDesktopFromBatch = (item: PasswordBatchItem) => {
     setRemoteDesktopTarget(
       buildPasswordBatchRemoteDesktopTarget(
@@ -781,6 +1076,130 @@ const AccountsPage: React.FC = () => {
       ),
     );
   };
+  const handleOpenPasswordManualVerify = (accountId: number) => {
+    const manualItem = activePasswordBatch?.items.find(
+      (item) => item.account_id === accountId && item.status === 'failed' && item.needs_manual,
+    );
+    if (manualItem) {
+      handleOpenRemoteDesktopFromBatch(manualItem);
+      return;
+    }
+    const account = accounts.find((a) => a.id === accountId);
+    if (account) handleOpenRemoteDesktop(account);
+  };
+
+  const startBrowserAutomation = async (
+    account: Account,
+    action: 'rebind-2fa' | 'signout-others',
+    startMessage: string,
+  ) => {
+    const accountId = account.id;
+    if (!browserRunning.has(accountId)) {
+      setBrowserLoading((prev) => updateLoadingAccountSet(prev, accountId, true));
+      try {
+        let profileId = profileMap[accountId];
+        if (!profileId) {
+          const res = await createBrowserProfile(createDefaultBrowserProfile(accountId, account.email));
+          profileId = res.data.id;
+          setProfileMap((prev) => ({ ...prev, [accountId]: profileId }));
+        }
+        await launchBrowser(profileId);
+        setBrowserRunning((prev) => updateRunningAccountSet(prev, accountId, true));
+        void loadBrowserStatus();
+      } catch (error: unknown) {
+        if (isBrowserPoolBusyError(error)) {
+          msg.warning({
+            content: getErrorMessage(error, '浏览器并发已满或内存不足，请稍候重试'),
+            duration: 6,
+          });
+        } else {
+          msg.error(getErrorMessage(error, '启动浏览器失败'));
+        }
+        void loadBrowserStatus();
+        return;
+      } finally {
+        setBrowserLoading((prev) => updateLoadingAccountSet(prev, accountId, false));
+      }
+    }
+    setLoginFailHints((prev) => {
+      if (!(accountId in prev)) return prev;
+      const next = { ...prev };
+      delete next[accountId];
+      return next;
+    });
+    msg.info(startMessage);
+    setOperationLogAccountId(accountId);
+    executeAutomation(accountId, action, {}, action);
+  };
+
+  const startRebind2FA = async (account: Account) => {
+    await startBrowserAutomation(
+      account,
+      'rebind-2fa',
+      '开始换绑 2FA，可在操作进展中查看步骤...',
+    );
+  };
+
+  const startSignoutOtherDevices = async (account: Account) => {
+    await startBrowserAutomation(
+      account,
+      'signout-others',
+      '开始登出其他设备，可在操作进展中查看步骤...',
+    );
+  };
+
+  const handleRebind2FA = (account: Account) => {
+    if (!account.totp_secret) {
+      msg.warning('该账号未配置 2FA 密钥，无法换绑');
+      return;
+    }
+    Modal.confirm({
+      title: '换绑 Google Authenticator 2FA',
+      content: (
+        <div style={{ lineHeight: 1.7, fontSize: 13 }}>
+          <p style={{ marginBottom: 6 }}>
+            将自动进入 Google 安全设置 → Authenticator → Change authenticator app，读取新的 setup key 并完成验证。
+          </p>
+          <p style={{ marginBottom: 6 }}>
+            仅当 Google 明确确认换绑成功后，才会用新密钥覆盖本地 2FA 密钥；失败、超时或人机验证都不会改动旧密钥。
+          </p>
+          <p style={{ marginBottom: 0 }}>
+            若中途触发人机验证，请按提示打开远程桌面完成验证，再点击「继续换绑 2FA」。
+          </p>
+        </div>
+      ),
+      okText: '开始换绑 2FA',
+      cancelText: '取消',
+      onOk: async () => {
+        await startRebind2FA(account);
+      },
+    });
+  };
+
+  const handleSignoutOtherDevices = (account: Account) => {
+    Modal.confirm({
+      title: '登出其他设备',
+      content: (
+        <div style={{ lineHeight: 1.7, fontSize: 13 }}>
+          <p style={{ marginBottom: 6 }}>
+            将自动进入 Google「您的设备」页面，逐个登出其他活跃设备，并保留当前浏览器里的登录会话。
+          </p>
+          <p style={{ marginBottom: 6 }}>
+            当前会话会再次校验并跳过；若 Google 要求重新验证或人机验证，请打开远程桌面完成后再点击「继续登出其他设备」。
+          </p>
+          <p style={{ marginBottom: 0 }}>
+            完成后会返回设备列表复核；若某台设备登出后仍显示活跃，会自动停止，不会反复点击。
+          </p>
+        </div>
+      ),
+      okText: '开始登出其他设备',
+      cancelText: '取消',
+      onOk: async () => {
+        await startSignoutOtherDevices(account);
+      },
+    });
+  };
+
   const handleDelete = (id: number) => {
     Modal.confirm({
       title: '确认删除', content: '确定要删除这个账号吗？',
@@ -800,6 +1219,83 @@ const AccountsPage: React.FC = () => {
           void loadGroups();
           void refreshOnboarding({ silent: true });
         } catch { msg.error('删除失败'); }
+      },
+    });
+  };
+
+  const handleBatchDelete = () => {
+    const ids = Array.from(
+      new Set(
+        selectedRowKeys
+          .map(Number)
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    );
+    if (ids.length === 0) {
+      msg.warning('请先勾选要删除的账号');
+      return;
+    }
+
+    const idSet = new Set(ids);
+    const selectedAccounts = ids
+      .map((id) => selectedAccountsMap.get(id) ?? accounts.find((account) => account.id === id))
+      .filter((account): account is Account => Boolean(account));
+    const previewEmails = selectedAccounts
+      .slice(0, 5)
+      .map((account) => (masked ? maskEmail(account.email) : account.email));
+    const selectedOnCurrentPage = accounts.length > 0 && accounts.every((account) => idSet.has(account.id));
+
+    Modal.confirm({
+      title: `确认删除选中的 ${ids.length} 个账号？`,
+      width: 520,
+      content: (
+        <div>
+          <Text type="secondary">
+            将永久删除这些账号，并移除其标签绑定、家庭组关联和浏览器 Profile 配置，此操作不可恢复。
+          </Text>
+          {previewEmails.length > 0 ? (
+            <div
+              style={{
+                marginTop: 10,
+                padding: '8px 10px',
+                borderRadius: 6,
+                background: 'rgba(0, 0, 0, 0.03)',
+                wordBreak: 'break-all',
+              }}
+            >
+              {previewEmails.join('、')}
+              {ids.length > previewEmails.length ? ` 等 ${ids.length} 个账号` : ''}
+            </div>
+          ) : null}
+        </div>
+      ),
+      okText: `删除 ${ids.length} 个账号`,
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        setBatchDeleteLoading(true);
+        try {
+          const { data } = await batchDeleteAccounts(ids);
+          if (data.missing_count > 0 || data.deleted_count === 0) {
+            msg.warning(data.message);
+          } else {
+            msg.success(data.message);
+          }
+          setSelectedRowKeys([]);
+          setSelectedAccountsMap(new Map());
+          if (selectedOnCurrentPage && currentPage > 1) {
+            setCurrentPage(1);
+          } else {
+            void loadAccounts();
+          }
+          void loadGroups();
+          void loadBrowserStatus();
+          void refreshOnboarding({ silent: true });
+        } catch (error: unknown) {
+          msg.error(getErrorMessage(error, '批量删除失败'));
+        } finally {
+          setBatchDeleteLoading(false);
+        }
       },
     });
   };
@@ -1095,6 +1591,8 @@ const AccountsPage: React.FC = () => {
     browserLoading,
     browserRunning,
     passwordRunning: passwordRunningSet,
+    passwordNeedsManual: passwordNeedsManualSet,
+    signoutNeedsManual: signoutNeedsManualSet,
     regionLoading,
     shareGoogleOneRunning: shareGoogleOneRunningSet,
     loginFailHints,
@@ -1113,6 +1611,10 @@ const AccountsPage: React.FC = () => {
     onNavigateFamilyGroup: handleNavigateFamilyGroup,
     onOpenOperationLog: openOperationLog,
     onOpenRemoteDesktop: handleOpenRemoteDesktop,
+    onOpenPasswordManualVerify: handleOpenPasswordManualVerify,
+    onOpenSignoutManualVerify: handleOpenSignoutManualVerify,
+    onRebind2FA: handleRebind2FA,
+    onSignoutOtherDevices: handleSignoutOtherDevices,
     onShareGoogleOne: handleShareGoogleOne,
     onStopBrowser: handleStopBrowser,
     onMarkUnusable: handleMarkUnusable,
@@ -1411,6 +1913,44 @@ const AccountsPage: React.FC = () => {
               {selectedRowKeys.length > 0 ? `改密 ${selectedRowKeys.length}` : null}
             </Button>
           </Tooltip>
+          <Tooltip
+            title={
+              selectedRowKeys.length === 0
+                ? '勾选账号后批量登出其他设备'
+                : `并行登出已选 ${selectedRowKeys.length} 个账号的其他设备，保留各自当前会话`
+            }
+          >
+            <Button
+              type={selectedRowKeys.length > 0 ? 'primary' : 'text'}
+              ghost={selectedRowKeys.length > 0}
+              icon={<LogoutOutlined />}
+              disabled={selectedRowKeys.length === 0}
+              onClick={handleOpenBatchDeviceSignout}
+              aria-label="批量登出其他设备"
+            >
+              {selectedRowKeys.length > 0 ? `批量登出 ${selectedRowKeys.length}` : null}
+            </Button>
+          </Tooltip>
+          <Tooltip
+            title={
+              selectedRowKeys.length === 0
+                ? '勾选账号后批量删除'
+                : `永久删除已选 ${selectedRowKeys.length} 个账号`
+            }
+          >
+            <Button
+              danger
+              type={selectedRowKeys.length > 0 ? 'primary' : 'text'}
+              ghost={selectedRowKeys.length > 0}
+              icon={<DeleteOutlined />}
+              disabled={selectedRowKeys.length === 0}
+              loading={batchDeleteLoading}
+              onClick={handleBatchDelete}
+              aria-label="批量删除账号"
+            >
+              {selectedRowKeys.length > 0 ? `删除 ${selectedRowKeys.length}` : null}
+            </Button>
+          </Tooltip>
           {activePasswordBatch ? (
             <Tooltip title="查看修改密码进度与结果">
               <Button
@@ -1429,6 +1969,27 @@ const AccountsPage: React.FC = () => {
                 {activePasswordBatch.status === 'running'
                   ? `改密中 ${activePasswordBatch.completed_count}/${activePasswordBatch.total}`
                   : `改密结果 ${activePasswordBatch.success_count}/${activePasswordBatch.total}`}
+              </Button>
+            </Tooltip>
+          ) : null}
+          {activeSignoutBatch ? (
+            <Tooltip title="查看批量登出设备进度与结果">
+              <Button
+                size="small"
+                type={activeSignoutBatch.status === 'running' ? 'primary' : 'default'}
+                ghost={activeSignoutBatch.status === 'running'}
+                icon={
+                  activeSignoutBatch.status === 'running' ? (
+                    <LoadingOutlined />
+                  ) : (
+                    <LogoutOutlined style={{ color: '#1677ff' }} />
+                  )
+                }
+                onClick={() => setSignoutDrawerOpen(true)}
+              >
+                {activeSignoutBatch.status === 'running'
+                  ? `登出中 ${activeSignoutBatch.completed_count}/${activeSignoutBatch.total}`
+                  : `登出结果 ${activeSignoutBatch.success_count}/${activeSignoutBatch.total}`}
               </Button>
             </Tooltip>
           ) : null}
@@ -1775,6 +2336,16 @@ const AccountsPage: React.FC = () => {
         onCancelBatch={(batchId) => { void handleCancelPasswordBatch(batchId); }}
         onRetryFailed={(items) => { void handleRetryFailedPasswordItems(items); }}
         onOpenRemoteDesktop={handleOpenRemoteDesktopFromBatch}
+      />
+      <DeviceSignoutBatchProgressDrawer
+        open={signoutDrawerOpen}
+        batch={activeSignoutBatch}
+        cancelling={signoutBatchCancelling}
+        retrying={signoutBatchRetrying}
+        onClose={() => setSignoutDrawerOpen(false)}
+        onCancelBatch={(batchId) => { void handleCancelSignoutBatch(batchId); }}
+        onRetryFailed={(items) => { void handleRetryFailedSignoutItems(items); }}
+        onOpenRemoteDesktop={handleOpenRemoteDesktopFromSignoutBatch}
       />
       <Drawer
         open={operationLogAccount !== null}

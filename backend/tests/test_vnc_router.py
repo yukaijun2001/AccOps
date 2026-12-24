@@ -1,6 +1,7 @@
 """noVNC 静态服务、受限 VNC Token 鉴权与 WS-to-TCP 代理测试。"""
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 
@@ -9,7 +10,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from deps import create_access_token, create_vnc_token, verify_vnc_token, verify_ws_token
+from deps import (
+    create_access_token,
+    create_vnc_token,
+    decode_vnc_token,
+    verify_vnc_token,
+    verify_ws_token,
+)
 from models.database import get_db
 from routers import vnc
 
@@ -83,6 +90,16 @@ def test_vnc_token_scope_is_isolated():
     assert verify_ws_token(vnc_tok) is False
 
 
+def test_vnc_token_carries_target_focus_lease():
+    token = create_vnc_token(10, profile_id=23, focus_lease_id="lease-abc")
+
+    payload = decode_vnc_token(token)
+    assert payload is not None
+    assert payload["profile_id"] == 23
+    assert payload["focus_lease_id"] == "lease-abc"
+    assert verify_vnc_token(token) is True
+
+
 def test_vnc_status_and_session_require_normal_jwt(vnc_app):
     access = create_access_token({"sub": "admin"})
     vnc_tok = create_vnc_token(10)
@@ -112,6 +129,59 @@ def test_vnc_status_and_session_require_normal_jwt(vnc_app):
         assert body["available"] is True
         assert body["viewer_url"].startswith("/api/v1/novnc/vnc.html#autoconnect=1")
         assert "api%2Fv1%2Fws%2Fvnc%3Ftoken%3D" in body["viewer_url"]
+
+
+def test_vnc_session_binds_focus_lease_to_running_target(vnc_app, monkeypatch):
+    calls: list[tuple[int, bool]] = []
+
+    async def _available():
+        return True, ""
+
+    def _focus(profile_id: int, **kwargs):
+        calls.append((profile_id, kwargs.get("only_if_needed", False)))
+        return True
+
+    monkeypatch.setattr(vnc, "check_vnc_available", _available)
+    monkeypatch.setattr(vnc.browser_manager, "focus_window", _focus)
+
+    access = create_access_token({"sub": "admin"})
+    with TestClient(vnc_app) as client:
+        res = client.post(
+            "/api/v1/vnc/session",
+            headers={"Authorization": f"Bearer {access}"},
+            json={"profile_id": 7},
+        )
+
+    assert res.status_code == 200
+    assert res.json()["focused"] is True
+    assert res.json()["profile_id"] == 7
+    assert calls == [(7, False)]
+
+    encoded_path = res.json()["viewer_url"].split("path=", 1)[1]
+    from urllib.parse import unquote
+
+    token = unquote(encoded_path).split("token=", 1)[1]
+    payload = decode_vnc_token(token)
+    assert payload is not None
+    assert payload["profile_id"] == 7
+    assert payload["focus_lease_id"]
+
+
+def test_focus_keeper_keeps_refocusing_until_lease_lost(monkeypatch):
+    current = iter([True, True, False])
+    calls: list[tuple[int, bool]] = []
+
+    monkeypatch.setattr(vnc, "_focus_lease_is_current", lambda *_: next(current))
+    monkeypatch.setattr(vnc, "VNC_FOCUS_REFRESH_SECONDS", 0)
+
+    def _focus(profile_id: int, **kwargs):
+        calls.append((profile_id, kwargs.get("only_if_needed", False)))
+        return True
+
+    monkeypatch.setattr(vnc.browser_manager, "focus_window", _focus)
+    asyncio.run(vnc._keep_target_window_focused(11, "lease-current"))
+
+    assert calls == [(11, True), (11, True)]
 
 
 def test_novnc_static_assets_mime_and_traversal_blocked(vnc_app):

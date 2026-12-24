@@ -209,7 +209,7 @@ export function ChangePasswordModal({
           type="info"
           showIcon
           title="仅在 Google 确认改密成功后才会更新本地密码"
-          description="未启动的浏览器会自动拉起并复用登录态；进入改密页触发 Verify it's you 时会自动提交 2FA 验证码或当前密码，失败绝不覆盖原密码。"
+          description="未启动的浏览器会自动拉起并复用登录态；进入改密页触发 Verify it's you 时会自动提交 2FA 验证码或当前密码，失败绝不覆盖原密码。若仍触发人机验证，会保留浏览器并可在进度面板点击「人工验证」打开远程桌面处理。"
         />
 
         {/* 目标账号摘要 */}
@@ -223,7 +223,7 @@ export function ChangePasswordModal({
             }}
           >
             <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-              将按顺序逐个修改以下 {targets.length} 个账号（避免同时开启过多浏览器占用内存）：
+              将并行修改以下 {targets.length} 个账号（并发数受系统设置中的浏览器并发上限控制，触发人机验证的账号会保留浏览器等待人工处理）：
             </Text>
             <Flex gap={4} wrap>
               {previewAccounts.map((acc) => (
@@ -447,7 +447,7 @@ export function ChangePasswordModal({
             完成后自动关闭本次新启动的浏览器
           </Text>
           <Text type="secondary" style={{ fontSize: 11.5, marginLeft: 6 }}>
-            （原本已运行的浏览器保持打开；单次改密遇人工验证会自动保留以便远程桌面处理）
+            （原本已运行的浏览器保持打开；遇人机验证会保留本次启动的浏览器，便于通过远程桌面人工处理）
           </Text>
         </Checkbox>
 
