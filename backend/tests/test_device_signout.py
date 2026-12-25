@@ -185,9 +185,15 @@ class _FakeSignoutPage:
             rows = []
             for index, device in enumerate(self.devices):
                 current = bool(device["current"]) and not self.hide_current_marker
+                href = (
+                    device.get("href")
+                    or f"https://myaccount.google.com/device-activity/{device['id']}?hl=en"
+                )
                 status = (
                     "Signed out"
                     if not device.get("active")
+                    else device.get("status")
+                    if device.get("status")
                     else "Your current session"
                     if current
                     else "Recent activity"
@@ -195,6 +201,7 @@ class _FakeSignoutPage:
                 rows.append(
                     {
                         "id": device["id"],
+                        "href": href,
                         "index": index,
                         "text": f"{device['name']} {status}",
                         "current": current,
@@ -262,6 +269,62 @@ def test_signout_other_devices_keeps_current_session_and_signs_out_all_others(mo
     assert page.clicks.count("confirm-signout") == 2
     assert any(step["name"] == "保留当前设备会话" and step["status"] == "skip" for step in steps)
     assert any(step["name"] == "登出其他设备" and step["status"] == "ok" for step in steps)
+
+
+def test_signout_logs_out_all_grouped_sessions_including_inactive(monkeypatch):
+    """同一电脑分组中的全部子会话都必须处理，包括长期 Inactive 的历史会话。"""
+    grouped_sessions = [
+        {
+            "id": "windows-tiktok-aug17",
+            "name": "Windows Aug 17 TikTok",
+            "status": "Inactive for 129 days",
+            "current": False,
+            "active": True,
+        },
+        {
+            "id": "windows-tiktok-aug15",
+            "name": "Windows Aug 15 TikTok",
+            "status": "Inactive for 131 days",
+            "current": False,
+            "active": True,
+        },
+        {
+            "id": "windows-openai-nov12",
+            "name": "Windows Last activity Nov 12 OpenAI",
+            "status": "Last activity: Nov 12",
+            "current": False,
+            "active": True,
+        },
+    ]
+    page = _FakeSignoutPage(extra_rows=grouped_sessions)
+
+    result = _run(page, monkeypatch)
+
+    assert result.success is True
+    assert result.extra == {"signed_out_count": 5, "current_session_kept": True}
+    assert page.devices[0]["active"] is True
+    assert page.devices[0].get("signed_out_once") is None
+    for session_id in (
+        "windows-tiktok-aug17",
+        "windows-tiktok-aug15",
+        "windows-openai-nov12",
+    ):
+        session = page._device(session_id)
+        assert session is not None
+        assert session["active"] is False
+        assert session["signed_out_once"] is True
+    assert page.clicks.count("detail-signout") == 5
+    assert page.clicks.count("confirm-signout") == 5
+
+
+def test_device_list_js_prefers_grouped_session_links_over_wrapper_cards():
+    """分组容器与内部会话链接同时存在时，只把最内层会话候选交给状态机。"""
+    script = device_signout_ops._JS_LIST_DEVICES
+
+    assert '[data-device-id], a[href*="device-activity/"]' in script
+    assert "rawDeviceRows.some((other) => other !== el && el.contains && el.contains(other))" in script
+    assert "href: detailHrefFor(el)" in script
+    assert _contains_any("Windows Aug 17 TikTok Inactive for 129 days", _SIGNED_OUT_MARKERS) is False
 
 
 def test_signout_skips_current_device_even_when_list_marker_is_missing(monkeypatch):

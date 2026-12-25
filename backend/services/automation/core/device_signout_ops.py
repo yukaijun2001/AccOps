@@ -2,7 +2,7 @@
 
 流程：
 1. 进入 myaccount.google.com/device-activity；
-2. 读取当前会话与其他活跃设备；
+2. 读取当前会话，以及同一电脑分组内的全部子会话（含 Inactive 历史会话）；
 3. 逐个打开详情页，避开 ``Your current session``，点击 Sign out 并确认；
 4. 返回设备列表复核，直到只剩当前会话。
 
@@ -168,44 +168,76 @@ def _js_norm_helper() -> str:
     )
 
 
+_JS_DEVICE_ROWS_HELPER = (
+    _js_norm_helper()
+    + r"""
+  // Google 会把同一台电脑下的多条会话放在同一个分组卡片中；每条会话右侧
+  // 通常各有指向 device-activity/<id> 的链接，其中也包含 "Inactive for N days"
+  // 的历史会话。先收集详情链接，再补上仅通过 data-device-id 暴露的会话卡片，
+  // 并剔除包含其他候选节点的父级容器，避免分组标题覆盖内部会话。
+  const detailHrefFor = (el) => {
+    if (!el || !el.getAttribute) return '';
+    const anchor = el.tagName === 'A' ? el : (el.closest ? el.closest('a[href]') : null);
+    if (!anchor) return '';
+    let url;
+    try {
+      url = new URL(anchor.getAttribute('href') || '', window.location.href);
+    } catch (_) {
+      return '';
+    }
+    if (url.hostname !== window.location.hostname) return '';
+    const path = (url.pathname || '').replace(/\/+$/, '');
+    if (!path.includes('/device-activity/') || path === '/device-activity') return '';
+    return url.href;
+  };
+
+  const rawDeviceRows = Array.from(
+    document.querySelectorAll('[data-device-id], a[href*="device-activity/"]')
+  ).filter(isVisible).filter((el) => {
+    const isDetailLink = el.matches && el.matches('a[href*="device-activity/"]');
+    return !isDetailLink || Boolean(detailHrefFor(el));
+  });
+  const source = rawDeviceRows.filter((el) => {
+    return !rawDeviceRows.some((other) => other !== el && el.contains && el.contains(other));
+  });
+
+  const deviceIdFor = (el) => {
+    const own = el.getAttribute ? el.getAttribute('data-device-id') : '';
+    if (own) return String(own);
+    const wrapper = el.closest ? el.closest('[data-device-id]') : null;
+    return wrapper ? String(wrapper.getAttribute('data-device-id') || '') : '';
+  };
+
+  const rowText = (el) => {
+    let node = el;
+    for (let depth = 0; depth < 5; depth += 1) {
+      const parent = node.parentElement;
+      if (!parent) break;
+      if (source.some((other) => other !== node && parent.contains(other))) break;
+      node = parent;
+    }
+    const visibleText = node.innerText || node.textContent || '';
+    const aria = node.getAttribute ? (node.getAttribute('aria-label') || '') : '';
+    return (visibleText + ' ' + aria).trim();
+  };
+"""
+)
+
+
 _JS_LIST_DEVICES = (
     "/* accops-signout-list */ return (() => {\n"
-    + _js_norm_helper()
+    + _JS_DEVICE_ROWS_HELPER
     + r"""
   const currentMarkers = __CURRENT__;
   const signedOutMarkers = __SIGNED_OUT__;
   const readyMarkers = __READY__;
   const emptyMarkers = __EMPTY__;
 
-  const allDataRows = Array.from(document.querySelectorAll('[data-device-id]')).filter(isVisible);
-  let source = allDataRows;
-  if (!source.length) {
-    source = Array.from(
-      document.querySelectorAll('a[href*="device-activity/"], a[href*="/device-activity"]')
-    ).filter(isVisible).filter((el) => {
-      const href = norm(el.getAttribute('href') || '');
-      return href !== '/device-activity' && !href.endsWith('/device-activity');
-    });
-  }
-
-  const rowText = (el) => {
-    let node = el;
-    for (let depth = 0; depth < 4; depth += 1) {
-      const parent = node.parentElement;
-      if (!parent) break;
-      const deviceNodes = parent.querySelectorAll('[data-device-id]');
-      if (deviceNodes.length !== 1) break;
-      node = parent;
-    }
-    const visibleText = node.innerText || node.textContent || '';
-    const aria = node.getAttribute('aria-label') || '';
-    return (visibleText + ' ' + aria).trim();
-  };
-
   const rows = source.map((el, index) => {
     const text = rowText(el);
     return {
-      id: String(el.getAttribute('data-device-id') || ''),
+      id: deviceIdFor(el),
+      href: detailHrefFor(el),
       index: index,
       text: text.slice(0, 500),
       current: hasAny(text, currentMarkers),
@@ -251,6 +283,7 @@ def _device_list_rows(page) -> dict:
         rows.append(
             {
                 "id": str(item.get("id") or ""),
+                "href": str(item.get("href") or ""),
                 "index": index,
                 "text": text[:500],
                 "current": bool(item.get("current")) or _contains_any(text, _CURRENT_MARKERS),
@@ -262,36 +295,40 @@ def _device_list_rows(page) -> dict:
 
 _JS_MARK_DEVICE_ROW = (
     "/* accops-signout-row-target */ return (() => {\n"
-    + _JS_HELPERS
+    + _JS_DEVICE_ROWS_HELPER
     + r"""
   for (const el of document.querySelectorAll('[data-accops-signout-row]')) {
     el.removeAttribute('data-accops-signout-row');
   }
-  const allDataRows = Array.from(document.querySelectorAll('[data-device-id]')).filter(isVisible);
-  let source = allDataRows;
-  if (!source.length) {
-    source = Array.from(
-      document.querySelectorAll('a[href*="device-activity/"], a[href*="/device-activity"]')
-    ).filter(isVisible).filter((el) => {
-      const href = norm(el.getAttribute('href') || '');
-      return href !== '/device-activity' && !href.endsWith('/device-activity');
-    });
-  }
   const targetId = __DEVICE_ID__;
+  const targetHref = __ROW_HREF__;
+  const targetText = __ROW_TEXT__;
   const targetIndex = __ROW_INDEX__;
+  const matchesIdentity = (el) => {
+    const id = deviceIdFor(el);
+    const href = detailHrefFor(el);
+    if (targetId && id !== targetId) return false;
+    if (targetHref && href !== targetHref) return false;
+    return true;
+  };
   let target = null;
-  // 同一设备可能包含多个会话行并共用 data-device-id；优先按扫描时的行序号定位，
-  // 避免登出后仍反复点到同一行。
-  if (targetIndex >= 0 && targetIndex < source.length) {
-    const indexed = source[targetIndex];
-    if (!targetId || String(indexed.getAttribute('data-device-id') || '') === targetId) {
-      target = indexed;
-    }
+  // 同一电脑分组内可能有多条会话，且部分会话共用 data-device-id。扫描与点击
+  // 使用完全相同的候选集合，优先按原序号定位，再用详情链接、设备 ID 和文本复核。
+  if (
+    targetIndex >= 0
+    && targetIndex < source.length
+    && matchesIdentity(source[targetIndex])
+    && (!targetText || rowText(source[targetIndex]).slice(0, 500) === targetText)
+  ) {
+    target = source[targetIndex];
   }
-  if (!target && targetId) {
-    target = source.find((el) => String(el.getAttribute('data-device-id') || '') === targetId) || null;
+  if (!target && (targetId || targetHref)) {
+    const matches = source.filter(matchesIdentity);
+    target = matches.find((el) => rowText(el).slice(0, 500) === targetText) || matches[0] || null;
   }
-  if (!target && targetIndex < 0) target = source[0] || null;
+  if (!target && !targetId && !targetHref && targetIndex >= 0 && targetIndex < source.length) {
+    target = source[targetIndex];
+  }
   if (!target) return false;
   target.setAttribute('data-accops-signout-row', '1');
   target.scrollIntoView({ block: 'center', inline: 'center' });
@@ -303,8 +340,11 @@ _JS_MARK_DEVICE_ROW = (
 
 def _click_device_row(page, row: dict) -> bool:
     """点击设备列表中的指定行，优先使用浏览器真实点击。"""
-    script = _JS_MARK_DEVICE_ROW.replace("__DEVICE_ID__", json.dumps(row.get("id") or "")).replace(
-        "__ROW_INDEX__", str(int(row.get("index", -1)))
+    script = (
+        _JS_MARK_DEVICE_ROW.replace("__DEVICE_ID__", json.dumps(row.get("id") or ""))
+        .replace("__ROW_HREF__", json.dumps(row.get("href") or ""))
+        .replace("__ROW_TEXT__", json.dumps(row.get("text") or ""))
+        .replace("__ROW_INDEX__", str(int(row.get("index", -1))))
     )
     try:
         marked = bool(page.run_js(script))
@@ -655,7 +695,13 @@ def signout_other_devices_sync(
     no_progress_rounds = 0
 
     def _row_signature(row: dict) -> str:
-        return f"{row.get('id') or 'no-id'}|{int(row.get('index', -1))}|{_norm(row.get('text') or '')[:300]}"
+        # 不包含 index：登出任意一条会话后列表都会重排。详情链接与文本在刷新后
+        # 保持稳定，可在分组页中可靠追踪当前会话并识别剩余的每一条子会话。
+        return (
+            f"{row.get('id') or 'no-id'}|"
+            f"{row.get('href') or 'no-href'}|"
+            f"{_norm(row.get('text') or '')[:300]}"
+        )
 
     try:
         if cancel_token:
