@@ -20,7 +20,6 @@ from core.constants import (
 )
 from models.database import get_db_session
 from models.orm import Account, BrowserProfile
-from services.automation.core.discover import discover_family_by_cookies
 from services.automation.persistence import (
     decrypt_field,
     save_browser_cookies,
@@ -433,9 +432,7 @@ async def _swap_phase_discover_sync(
             if dr is None and discover_err:
                 raise RuntimeError(discover_err)
         else:
-            dr = await asyncio.get_running_loop().run_in_executor(
-                None,
-                discover_family_by_cookies,
+            dr = await run_discover_family(
                 account_id,
                 main_info["cookies_json"],
                 profile_id,
@@ -443,6 +440,7 @@ async def _swap_phase_discover_sync(
                 main_info["password"],
                 main_info["totp_secret"],
                 main_info["recovery_email"],
+                cancel_token=cancel_token,
             )
 
         if dr and dr.success:

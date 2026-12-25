@@ -55,6 +55,7 @@ class ErrorCode(StrEnum):
     INVALID_CREDENTIALS = "invalid_credentials"
     LOGIN_REJECTED = "login_rejected"
     NO_GOOGLE_ONE_SUBSCRIPTION = "no_google_one_subscription"
+    HOME_ADDRESS_PREFLIGHT_FAILED = "home_address_preflight_failed"
 
 
 @dataclass
@@ -197,6 +198,8 @@ class FamilyDiscoverResult:
     cookies_expired: bool = False
     subscription_status: str = ""
     subscription_expiry: str = ""
+    error_code: ErrorCode | None = None
+    extra: dict = field(default_factory=dict)
 
     def to_dict(self):
         data = {
@@ -210,4 +213,8 @@ class FamilyDiscoverResult:
         }
         if self.cookies_expired:
             data["cookies_expired"] = True
+        if self.error_code is not None:
+            data["error_code"] = self.error_code.value
+        if self.extra:
+            data["extra"] = self.extra
         return data

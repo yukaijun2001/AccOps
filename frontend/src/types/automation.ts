@@ -87,6 +87,7 @@ const MANUAL_INTERVENTION_ERROR_CODES = new Set([
   'captcha_required',
   'manual_verification_required',
   'login_rejected',
+  'home_address_preflight_failed',
 ])
 
 const ERROR_CODE_LABELS: Record<string, string> = {
@@ -94,10 +95,12 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   manual_verification_required: '需人工确认',
   invalid_credentials: '凭据异常',
   login_rejected: '登录受限',
+  home_address_preflight_failed: '住址检查失败',
   cookies_expired: '登录态失效',
   no_google_one_subscription: '未订阅 Google One',
   browser_pool_full: '浏览器并发已满',
   memory_pressure: '容器内存告急',
+  network_error: '网络异常',
   cancelled: '已取消',
 }
 

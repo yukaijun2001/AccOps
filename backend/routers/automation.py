@@ -1,5 +1,4 @@
 """自动化操作路由 - Google 登录 / 家庭组管理 (REST 端点)"""
-import asyncio
 import json
 import logging
 from datetime import UTC, datetime
@@ -22,11 +21,11 @@ from models.database import get_db
 from models.orm import Account, BrowserProfile
 from services.account import update_account_fields
 from services.automation import (
-    discover_family_by_cookies,
     run_accept_family_invite,
     run_auto_login,
     run_change_password,
     run_create_family_group,
+    run_discover_family,
     run_enable_google_one_family_sharing,
     run_leave_family_group,
     run_remove_family_member,
@@ -299,17 +298,14 @@ async def discover_family(req: AccountActionRequest, db: Session = Depends(get_d
     totp_secret = decrypt_field(account.totp_secret) or ""
     recovery_email = decrypt_field(account.recovery_email) or ""
 
-    loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        None,
-        discover_family_by_cookies,
-        req.account_id,
-        account.cookies_json or "",
-        browser_profile_id,
-        email,
-        password,
-        totp_secret,
-        recovery_email,
+    result = await run_discover_family(
+        account_id=req.account_id,
+        saved_cookies_json=account.cookies_json or "",
+        profile_id=browser_profile_id,
+        email=email,
+        password=password,
+        totp_secret=totp_secret,
+        recovery_email=recovery_email,
     )
 
     # 同步分组关系

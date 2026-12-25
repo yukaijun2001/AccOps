@@ -1403,17 +1403,16 @@ def test_swap_closes_auto_launched_main_browser_before_launching_sub_browser(
             "recovery_email": "",
         },
     )
-    monkeypatch.setattr(
-        swap_mod,
-        "discover_family_by_cookies",
-        lambda *args, **kwargs: SimpleNamespace(
+    async def fake_discover_family(*args, **kwargs):
+        return SimpleNamespace(
             success=True,
             members=[{"email": "newsub@gmail.com", "role": "member"}],
             subscription_status="ultra",
             subscription_expiry="",
             message="ok",
-        ),
-    )
+        )
+
+    monkeypatch.setattr(swap_mod, "run_discover_family", fake_discover_family)
     monkeypatch.setattr(swap_mod, "sync_group_from_discover", lambda *args, **kwargs: None)
     monkeypatch.setattr(swap_mod, "save_subscription_status", lambda *args, **kwargs: None)
 

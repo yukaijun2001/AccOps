@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 from core.parsing import with_google_hl
 from services.automation.core.totp_rebind_ops import (
@@ -43,9 +45,7 @@ from services.page_wait import (
 
 logger = logging.getLogger(__name__)
 
-GOOGLE_DEVICE_ACTIVITY_URL = (
-    "https://myaccount.google.com/device-activity?continue=https%3A%2F%2Fmyaccount.google.com%2Fsecurity%3Fhl%3Den"
-)
+GOOGLE_DEVICE_ACTIVITY_URL = "https://myaccount.google.com/device-activity"
 SIGNOUT_OTHER_DEVICES_ACTION = "signout-others"
 SIGNOUT_TASK_LABEL = "登出其他设备"
 
@@ -58,6 +58,96 @@ MAX_TOTAL_SECONDS = 300.0
 MAX_SIGN_OUT_DEVICES = 50
 MAX_REAUTH_ATTEMPTS = 3
 MAX_NO_PROGRESS = 2
+# 详情页连续加载失败（400 Bad Request / 超时）时，单台设备在一轮里最多重试次数
+MAX_DETAIL_FAILURES = 3
+# 一轮里所有设备都处理完后，对仍加载失败的设备最多再重试几轮
+MAX_DETAIL_RETRY_PASSES = 2
+# 主循环最大迭代次数（含重试），避免异常页面导致死循环
+MAX_LOOP_ITERATIONS = 200
+# 设备详情页点击后，连续确认仍在设备列表才判定没有发生跳转，
+# 避免 Google 单页应用尚未完成路由时过早回到列表重复点击。
+LIST_CONFIRM_POLLS = 4
+# 详情页 URL 已切换后，多确认一次 DOM 状态，避免把尚未替换掉的旧列表内容
+# 误判成当前会话或已登出。
+DETAIL_CONFIRM_POLLS = 2
+# Google 的 continue 参数被反复嵌套时 URL 会急剧膨胀（线上已出现 14KB+），
+# 正常详情链接远小于该阈值。
+URL_CLEANUP_LENGTH_THRESHOLD = 1024
+
+# Google 的 400 Bad Request 错误页（详情 URL 被判定为 malformed）。
+# 这是网络/链接层面的临时失败，不是人机验证，必须回到设备列表重新定位后重试。
+_BAD_REQUEST_MARKERS = (
+    "400. that's an error",
+    "400. that’s an error",
+    "error 400 (bad request)",
+    "the server cannot process the request because it is malformed",
+    "400. 这是一个错误",
+    "400. 這是一個錯誤",
+    "400. エラーが発生しました",
+    "400. 오류입니다",
+    "400. une erreur s'est produite",
+    "400. une erreur s’est produite",
+    "400. se ha producido un error",
+    "400. es ist ein fehler aufgetreten",
+    "400. ocorreu um erro",
+    "400. произошла ошибка",
+    "400. bir hata oluştu",
+    "400. đã xảy ra lỗi",
+    "400. เกิดข้อผิดพลาด",
+    "400. si è verificato un errore",
+    "400. er is een fout opgetreden",
+    "400. wystąpił błąd",
+    "400. حدث خطأ",
+    "400. यह एक त्रुटि है",
+    "服务器无法处理该请求",
+    "伺服器無法處理該請求",
+    "リクエストの形式が正しくない",
+    "요청 형식이 잘못되어",
+)
+
+_BAD_REQUEST_TITLE_MARKERS = (
+    "error 400 (bad request)",
+    "400 (bad request)",
+    "400（错误请求）",
+    "400 (错误请求)",
+    "400（錯誤要求）",
+    "400 (錯誤要求)",
+    "400 (不正なリクエスト)",
+    "400（不正なリクエスト）",
+    "400 (잘못된 요청)",
+    "400（잘못된 요청）",
+    "400 (requête incorrecte)",
+    "400 (ungültige anfrage)",
+    "400 (solicitud incorrecta)",
+    "400 (solicitação inválida)",
+    "400 (неверный запрос)",
+    "400 (yêu cầu không hợp lệ)",
+    "400 (permintaan tidak valid)",
+    "400 (คำขอไม่ถูกต้อง)",
+)
+
+_BAD_REQUEST_ERROR_WORDS = (
+    "error",
+    "错误",
+    "錯誤",
+    "エラー",
+    "오류",
+    "erreur",
+    "fehler",
+    "erro",
+    "ошибка",
+    "lỗi",
+    "kesalahan",
+    "ข้อผิดพลาด",
+    "errore",
+    "fout",
+    "błąd",
+    "hata",
+    "خطأ",
+    "त्रुटि",
+)
+
+_BAD_REQUEST_LINE_RE = re.compile(r"(?m)^\s*400\s*[.。]")
 
 _CURRENT_MARKERS = (
     "your current session",
@@ -81,7 +171,6 @@ _SIGNED_OUT_MARKERS = (
     "已退出",
     "已登出",
     "已注销",
-    "退出登录",
     "登出成功",
     "ログアウトしました",
     "로그아웃됨",
@@ -154,6 +243,104 @@ def _norm(value: str) -> str:
 def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
     lowered = _norm(text)
     return any(_norm(marker) in lowered for marker in markers)
+
+
+def _is_bad_request_text(text: str) -> bool:
+    """判断文本是否为 Google 的 400 Bad Request 错误页。"""
+    lowered = (text or "").casefold()
+    if not lowered:
+        return False
+    if any(marker in lowered for marker in _BAD_REQUEST_MARKERS):
+        return True
+    # 本地化兜底：Google 错误页正文以 "400." 开头，并带对应语言的“错误”字样。
+    return bool(_BAD_REQUEST_LINE_RE.search(lowered)) and any(
+        word in lowered for word in _BAD_REQUEST_ERROR_WORDS
+    )
+
+
+def _is_bad_request_page(screen: dict) -> bool:
+    """识别 Google 的 400 Bad Request 错误页（详情 URL 被判定为 malformed）。"""
+    if _is_bad_request_text(screen.get("combined_l") or ""):
+        return True
+    html = (screen.get("html") or "").casefold()
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.S)
+    if not title_match:
+        return False
+    return any(marker in title_match.group(1) for marker in _BAD_REQUEST_TITLE_MARKERS)
+
+
+def _is_device_detail_path(path: str) -> bool:
+    """判断当前路径是否为设备详情页（/device-activity/id/<id>），而非设备列表页。"""
+    cleaned = (path or "").rstrip("/")
+    return cleaned.startswith("/device-activity/") and cleaned != "/device-activity"
+
+
+def _clean_detail_url(href: str) -> str:
+    """从设备详情链接提取不带嵌套 continue 参数的干净详情 URL。"""
+    raw = (href or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").casefold()
+    if host and host != "myaccount.google.com":
+        return ""
+    path = parsed.path or ""
+    if "/device-activity/" not in path:
+        return ""
+    return with_google_hl(urlunsplit(("https", "myaccount.google.com", path, "", "")))
+
+
+def _needs_url_cleanup(url: str) -> bool:
+    """判断 Google 链接是否带有嵌套 continue 或异常长度，需先清理再访问。"""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    folded = raw.casefold()
+    return len(raw) >= URL_CLEANUP_LENGTH_THRESHOLD or folded.count("continue") > 1
+
+
+_JS_DETAIL_STATUS_TEXT = r"""
+return (() => {
+  const parts = [];
+  const push = (value) => {
+    if (value) parts.push(String(value));
+  };
+  if (document.body) push(document.body.innerText || '');
+  if (document.title) push(document.title);
+  const nodes = document.querySelectorAll('[aria-label], [title], [role="status"], [role="alert"]');
+  for (const el of nodes) {
+    push(el.getAttribute('aria-label'));
+    push(el.getAttribute('title'));
+  }
+  const walkShadow = (root, depth) => {
+    if (!root || depth > 4 || !root.querySelectorAll) return;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        push(el.shadowRoot.textContent || '');
+        walkShadow(el.shadowRoot, depth + 1);
+      }
+    }
+  };
+  walkShadow(document, 0);
+  return parts.join('\n').slice(0, 20000);
+})()
+"""
+
+
+def _read_detail_status_text(page) -> str:
+    """补充读取 aria-label / title / shadow DOM 文本，避免 innerText 漏掉状态。"""
+    if not hasattr(page, "run_js"):
+        return ""
+    try:
+        return str(page.run_js(_JS_DETAIL_STATUS_TEXT) or "")
+    except CancelledError:
+        raise
+    except Exception:
+        check_active_cancel()
+        return ""
 
 
 def _js_norm_helper() -> str:
@@ -441,13 +628,15 @@ def _click_manage_all_devices(page) -> bool:
 
 
 def _wait_device_list(page, tracker: StepTracker, timeout: float = LIST_READY_TIMEOUT) -> dict:
-    """等待设备列表加载；返回 ready / auth / timeout。"""
+    """等待设备列表加载；返回 ready / auth / bad_request / timeout。"""
     attempts = max(1, int(timeout / POLL_SECONDS))
     for _ in range(attempts):
         check_active_cancel()
         screen = _read_screen(page)
         if screen["host"] == "accounts.google.com":
             return {"status": "auth", "rows": []}
+        if _is_bad_request_page(screen):
+            return {"status": "bad_request", "rows": []}
         if screen["host"] == "myaccount.google.com" and "device-activity" in screen["path"]:
             info = _device_list_rows(page)
             if info.get("ready"):
@@ -457,19 +646,51 @@ def _wait_device_list(page, tracker: StepTracker, timeout: float = LIST_READY_TI
 
 
 def _wait_detail_state(page, timeout: float = DETAIL_READY_TIMEOUT) -> str:
-    """识别设备详情页：current / signed_out / action / auth / loading。"""
+    """识别设备详情页：current / signed_out / action / auth / bad_request / loading。"""
     attempts = max(1, int(timeout / POLL_SECONDS))
-    for _ in range(attempts):
+    list_confirmations = 0
+    detail_confirmations = 0
+    list_polls_needed = min(LIST_CONFIRM_POLLS, attempts)
+    detail_polls_needed = min(DETAIL_CONFIRM_POLLS, attempts)
+    for attempt in range(attempts):
         check_active_cancel()
         screen = _read_screen(page)
         if screen["host"] == "accounts.google.com":
             return "auth"
-        if _contains_any(screen["combined_l"], _CURRENT_MARKERS):
-            return "current"
+        if _is_bad_request_page(screen):
+            return "bad_request"
+        if not (screen["host"] == "myaccount.google.com" and _is_device_detail_path(screen["path"])):
+            if screen["host"] == "myaccount.google.com" and screen["path"].rstrip("/") == "/device-activity":
+                list_confirmations += 1
+                if list_confirmations >= list_polls_needed:
+                    return "list"
+            else:
+                list_confirmations = 0
+            detail_confirmations = 0
+            # 还没跳到详情页（或已回到设备列表）：继续等待，避免把列表页的
+            # "Your current session" 误判成详情页状态。
+            _sleep_cancellable(POLL_SECONDS)
+            continue
+        detail_confirmations += 1
+        if detail_confirmations < detail_polls_needed:
+            _sleep_cancellable(POLL_SECONDS)
+            continue
         if _contains_any(screen["combined_l"], _SIGNED_OUT_MARKERS):
             return "signed_out"
+        if _contains_any(screen["combined_l"], _CURRENT_MARKERS):
+            return "current"
         if _has_signout_button(page):
             return "action"
+        # 兜底：部分页面把状态放在 aria-label / title / shadow DOM 里，innerText 读不到。
+        if attempt % 4 == 0:
+            probe = _read_detail_status_text(page)
+            if probe:
+                if _is_bad_request_text(probe):
+                    return "bad_request"
+                if _contains_any(probe, _SIGNED_OUT_MARKERS):
+                    return "signed_out"
+                if _contains_any(probe, _CURRENT_MARKERS):
+                    return "current"
         _sleep_cancellable(POLL_SECONDS)
     return "loading"
 
@@ -482,6 +703,8 @@ def _wait_after_signout(page, timeout: float = SIGN_OUT_SETTLE_TIMEOUT) -> str:
         screen = _read_screen(page)
         if screen["host"] == "accounts.google.com":
             return "auth"
+        if _is_bad_request_page(screen):
+            return "bad_request"
         if _contains_any(screen["combined_l"], _SIGNED_OUT_MARKERS):
             return "done"
         if screen["host"] == "myaccount.google.com" and "device-activity" in screen["path"]:
@@ -512,6 +735,8 @@ def _sign_out_detail(page) -> str:
             screen = _read_screen(page)
             if screen["host"] == "accounts.google.com":
                 return "auth"
+            if _is_bad_request_page(screen):
+                return "bad_request"
             if screen["has_dialog"] and _contains_any(screen["dialog_text"], _SIGN_OUT_LABELS):
                 dialog_seen = True
                 break
@@ -535,10 +760,12 @@ def _sign_out_detail(page) -> str:
 
         # 没有确认弹窗但页面已经稳定，不把一次空点击当成功。
         state = _wait_detail_state(page, timeout=2.0)
-        if state == "signed_out":
+        if state in ("signed_out", "list"):
             return "done"
         if state == "auth":
             return "auth"
+        if state == "bad_request":
+            return "bad_request"
     return "timeout"
 
 
@@ -559,7 +786,30 @@ def _open_device_list(
             cancel_token.check()
 
         screen = _read_screen(page)
-        if screen["host"] == "myaccount.google.com" and "device-activity" in screen["path"]:
+        on_device_list = (
+            screen["host"] == "myaccount.google.com"
+            and "device-activity" in screen["path"]
+            and not _is_device_detail_path(screen["path"])
+            and not _is_bad_request_page(screen)
+        )
+        if on_device_list:
+            if _needs_url_cleanup(screen["url"]):
+                tracker.step(
+                    "清理设备列表链接",
+                    "info",
+                    "设备列表链接含嵌套 continue 参数，先重新载入干净列表",
+                )
+                safe_navigate(
+                    page,
+                    with_google_hl(GOOGLE_DEVICE_ACTIVITY_URL),
+                    timeout=30.0,
+                    min_wait=1.0,
+                )
+                cleaned = _wait_device_list(page, tracker)
+                if cleaned["status"] == "ready":
+                    tracker.step("到达设备管理页", "ok", "已读取当前会话与其他设备")
+                    return cleaned, None
+                continue
             existing = _wait_device_list(page, tracker, timeout=3.0)
             if existing["status"] == "ready":
                 tracker.step("到达设备管理页", "ok", "已读取当前会话与其他设备")
@@ -595,7 +845,7 @@ def _open_device_list(
         tracker.step("打开 Google 设备管理页", "info", "点击 Manage all devices")
         clicked = _click_manage_all_devices(page)
         if not clicked:
-            # 页面慢加载时刷新安全设置页再找一次，最后才使用带 continue 的回退 URL。
+            # 页面慢加载时刷新安全设置页再找一次，最后才直接打开干净的设备列表 URL。
             safe_navigate(
                 page,
                 with_google_hl("https://myaccount.google.com/security"),
@@ -614,6 +864,22 @@ def _open_device_list(
         if wait_result["status"] == "ready":
             tracker.step("到达设备管理页", "ok", "已读取当前会话与其他设备")
             return wait_result, None
+        if wait_result["status"] == "bad_request":
+            tracker.step(
+                "设备列表返回 400，清理链接重试",
+                "info",
+                "去掉嵌套 continue 参数后重新载入设备列表",
+            )
+            safe_navigate(
+                page,
+                with_google_hl(GOOGLE_DEVICE_ACTIVITY_URL),
+                timeout=30.0,
+                min_wait=1.0,
+            )
+            wait_result = _wait_device_list(page, tracker)
+            if wait_result["status"] == "ready":
+                tracker.step("到达设备管理页", "ok", "已读取当前会话与其他设备")
+                return wait_result, None
 
         if wait_result["status"] == "auth":
             ready = _ensure_ready_for_rebind(
@@ -643,11 +909,11 @@ def _open_device_list(
         "Google 设备列表未能加载，请打开远程桌面 (noVNC) 检查网络或页面后重试",
         step="device_list",
         extra={
-            "needs_manual": True,
+            "needs_manual": False,
             "current_url": clean_url,
             "resume_action": SIGNOUT_OTHER_DEVICES_ACTION,
         },
-        error_code=ErrorCode.MANUAL_VERIFICATION_REQUIRED,
+        error_code=ErrorCode.NETWORK_ERROR,
     )
 
 
@@ -693,6 +959,12 @@ def signout_other_devices_sync(
     signed_out_count = 0
     ignored_current_rows: set[str] = set()
     no_progress_rounds = 0
+    # 详情页加载失败（400 Bad Request / 超时）的重试状态：按设备签名计数，
+    # 连续失败达到上限后先跳过该设备，处理完其他设备后再整轮重试。
+    detail_failures: dict[str, int] = {}
+    skipped_devices: set[str] = set()
+    detail_retry_passes = 0
+    clean_detail_tried: set[str] = set()
 
     def _row_signature(row: dict) -> str:
         # 不包含 index：登出任意一条会话后列表都会重排。详情链接与文本在刷新后
@@ -702,6 +974,19 @@ def signout_other_devices_sync(
             f"{row.get('href') or 'no-href'}|"
             f"{_norm(row.get('text') or '')[:300]}"
         )
+
+    def _device_key(row: dict) -> str:
+        # 详情页重试计数用的稳定键：只取设备 ID 与详情路径，忽略会随跳转变化的
+        # query（嵌套 continue）和可能随时间变化的 “Last activity” 文案。
+        href = str(row.get("href") or "")
+        path = ""
+        if href:
+            try:
+                path = urlsplit(href).path
+            except ValueError:
+                path = ""
+        key = f"{row.get('id') or ''}|{path or href}"
+        return key if key != "|" else _row_signature(row)
 
     try:
         if cancel_token:
@@ -722,7 +1007,7 @@ def signout_other_devices_sync(
             return failure
         assert list_result is not None
 
-        for _ in range(MAX_SIGN_OUT_DEVICES):
+        for _ in range(MAX_LOOP_ITERATIONS):
             if time.monotonic() >= deadline:
                 return tracker.result(
                     False,
@@ -745,11 +1030,46 @@ def signout_other_devices_sync(
                 tracker.step("保留当前设备会话", "skip", "当前会话不会被登出")
 
             candidates = [
-                row for row in active_rows if not row.get("current") and _row_signature(row) not in ignored_current_rows
+                row
+                for row in active_rows
+                if not row.get("current")
+                and _row_signature(row) not in ignored_current_rows
+                and _device_key(row) not in skipped_devices
             ]
             active_signatures = {_row_signature(row) for row in candidates}
 
             if not candidates:
+                skipped_active = [
+                    row
+                    for row in active_rows
+                    if not row.get("current")
+                    and _row_signature(row) not in ignored_current_rows
+                    and _device_key(row) in skipped_devices
+                ]
+                if skipped_active:
+                    if detail_retry_passes < MAX_DETAIL_RETRY_PASSES and time.monotonic() < deadline:
+                        detail_retry_passes += 1
+                        skipped_devices.clear()
+                        detail_failures.clear()
+                        clean_detail_tried.clear()
+                        tracker.step(
+                            "重试加载失败的设备",
+                            "info",
+                            f"第 {detail_retry_passes} 轮重试 {len(skipped_active)} 台详情页加载失败的设备",
+                        )
+                        continue
+                    return tracker.result(
+                        False,
+                        f"仍有 {len(skipped_active)} 台设备详情页加载失败（400/超时），"
+                        f"已重试 {detail_retry_passes} 轮，请稍后重试",
+                        step="device_detail",
+                        extra={
+                            "needs_manual": False,
+                            "current_url": _read_screen(page)["url"],
+                            "resume_action": SIGNOUT_OTHER_DEVICES_ACTION,
+                        },
+                        error_code=ErrorCode.NETWORK_ERROR,
+                    )
                 identified_current = bool(current_rows) or any(
                     _row_signature(row) in ignored_current_rows for row in active_rows
                 )
@@ -808,7 +1128,20 @@ def signout_other_devices_sync(
                 "info",
                 f"正在检查第 {signed_out_count + 1} 台；只处理非当前会话",
             )
-            if not _click_device_row(page, target):
+            target_href = str(target.get("href") or "")
+            clean_detail_url = _clean_detail_url(target_href)
+            opened_via_clean = False
+            # 列表中的详情链接可能已经携带多层 continue；提前去掉 query，
+            # 避免点击后直接落入 Google 的 400 Bad Request 页面。
+            if clean_detail_url and _needs_url_cleanup(target_href):
+                tracker.step(
+                    "清理详情页链接",
+                    "info",
+                    "详情链接含嵌套 continue 参数，直接打开清理后的详情页",
+                )
+                safe_navigate(page, clean_detail_url, timeout=30.0, min_wait=1.0)
+                opened_via_clean = True
+            elif not _click_device_row(page, target):
                 return tracker.result(
                     False,
                     "无法打开其他设备详情页，请稍后重试",
@@ -821,6 +1154,29 @@ def signout_other_devices_sync(
                 )
             wait_page_stable(page, timeout=8)
             detail_state = _wait_detail_state(page)
+
+            # 400 Bad Request 通常是详情链接里的嵌套 continue 参数被 Google 判为 malformed；
+            # 先尝试去掉 query 直接打开干净的详情 URL，再决定是否回列表重试。
+            if detail_state == "bad_request":
+                target_sig = _device_key(target)
+                clean_url = clean_detail_url
+                if (
+                    clean_url
+                    and not opened_via_clean
+                    and target_sig not in clean_detail_tried
+                ):
+                    clean_detail_tried.add(target_sig)
+                    tracker.step(
+                        "清理详情页链接后重试",
+                        "info",
+                        "详情页返回 400，去掉嵌套 continue 参数后重新打开",
+                    )
+                    safe_navigate(page, clean_url, timeout=30.0, min_wait=1.0)
+                    wait_page_stable(page, timeout=8)
+                    detail_state = _wait_detail_state(page)
+
+            if detail_state == "list":
+                tracker.step("返回设备列表", "info", "详情页已跳回设备列表，重新读取未登出设备")
 
             if detail_state == "auth":
                 reauth_failure = _complete_device_reauth(
@@ -835,7 +1191,7 @@ def signout_other_devices_sync(
                 if reauth_failure is not None:
                     return reauth_failure
                 detail_state = _wait_detail_state(page, timeout=10.0)
-                if detail_state in ("auth", "loading"):
+                if detail_state in ("auth", "loading", "bad_request", "list"):
                     tracker.step(
                         "重新读取设备列表",
                         "info",
@@ -870,22 +1226,48 @@ def signout_other_devices_sync(
                     return failure
                 assert list_result is not None
                 continue
-            if detail_state == "loading":
-                return tracker.result(
-                    False,
-                    "其他设备详情页加载超时，请打开远程桌面 (noVNC) 检查后重试",
-                    step="device_detail",
-                    extra={
-                        "needs_manual": True,
-                        "current_url": _read_screen(page)["url"],
-                        "resume_action": SIGNOUT_OTHER_DEVICES_ACTION,
-                    },
-                    error_code=ErrorCode.MANUAL_VERIFICATION_REQUIRED,
+            if detail_state in ("bad_request", "loading", "list"):
+                # 400 Bad Request / 加载超时 / 点击后仍停留在列表都是临时失败：
+                # 回到设备列表重新定位未登出设备，不能当成“需要人工验证”，
+                # 也不能反复卡在同一台设备而饿死其他设备。
+                target_sig = _device_key(target)
+                detail_failures[target_sig] = detail_failures.get(target_sig, 0) + 1
+                if detail_failures[target_sig] >= MAX_DETAIL_FAILURES:
+                    skipped_devices.add(target_sig)
+                    tracker.step(
+                        "跳过加载失败的设备",
+                        "info",
+                        f"该设备详情页连续 {detail_failures[target_sig]} 次加载失败（400/超时/未打开），先处理其他设备",
+                    )
+                else:
+                    reason = {
+                        "bad_request": "返回 400 Bad Request",
+                        "loading": "加载超时",
+                        "list": "点击后仍停留在设备列表",
+                    }[detail_state]
+                    tracker.step(
+                        "设备详情页加载失败，返回列表重试",
+                        "info",
+                        f"详情页{reason}，回到设备列表重新定位未登出设备（第 {detail_failures[target_sig]} 次）",
+                    )
+                list_result, failure = _open_device_list(
+                    page,
+                    email=email,
+                    current_password=current_password,
+                    totp_secret=totp_secret,
+                    recovery_email=recovery_email,
+                    tracker=tracker,
+                    cancel_token=cancel_token,
                 )
+                if failure is not None:
+                    return failure
+                assert list_result is not None
+                continue
 
             if detail_state == "action":
                 outcome = _sign_out_detail(page)
             else:
+                # signed_out：详情页已显示 Signed out，直接按已登出处理
                 outcome = "done"
 
             if outcome == "auth":
@@ -903,19 +1285,38 @@ def signout_other_devices_sync(
                 assert list_result is not None
                 continue
             if outcome != "done":
-                return tracker.result(
-                    False,
-                    "Google 未确认该设备已登出，请打开远程桌面 (noVNC) 检查后重试",
-                    step="signout_detail",
-                    extra={
-                        "needs_manual": True,
-                        "current_url": _read_screen(page)["url"],
-                        "resume_action": SIGNOUT_OTHER_DEVICES_ACTION,
-                    },
-                    error_code=ErrorCode.MANUAL_VERIFICATION_REQUIRED,
+                # 未确认登出（弹窗未出现/页面未刷新）：回设备列表重新定位后重试，不直接判人工验证。
+                target_sig = _device_key(target)
+                detail_failures[target_sig] = detail_failures.get(target_sig, 0) + 1
+                if detail_failures[target_sig] >= MAX_DETAIL_FAILURES:
+                    skipped_devices.add(target_sig)
+                    tracker.step(
+                        "跳过未确认登出的设备",
+                        "info",
+                        f"该设备连续 {detail_failures[target_sig]} 次未确认登出，先处理其他设备",
+                    )
+                else:
+                    tracker.step(
+                        "未确认登出，返回列表重试",
+                        "info",
+                        f"Google 未确认该设备已登出，回到设备列表重新定位后重试（第 {detail_failures[target_sig]} 次）",
+                    )
+                list_result, failure = _open_device_list(
+                    page,
+                    email=email,
+                    current_password=current_password,
+                    totp_secret=totp_secret,
+                    recovery_email=recovery_email,
+                    tracker=tracker,
+                    cancel_token=cancel_token,
                 )
+                if failure is not None:
+                    return failure
+                assert list_result is not None
+                continue
 
             signed_out_count += 1
+            detail_failures.pop(_device_key(target), None)
             tracker.step(
                 "登出其他设备",
                 "ok",
@@ -954,19 +1355,18 @@ def signout_other_devices_sync(
                     "设备在登出后仍显示为活跃会话，已停止操作以避免重复点击",
                     step="verify_signout",
                     extra={
-                        "needs_manual": True,
+                        "needs_manual": False,
                         "current_url": _read_screen(page)["url"],
                         "resume_action": SIGNOUT_OTHER_DEVICES_ACTION,
                     },
-                    error_code=ErrorCode.MANUAL_VERIFICATION_REQUIRED,
                 )
 
         return tracker.result(
             False,
-            f"达到单次最多处理 {MAX_SIGN_OUT_DEVICES} 台上限，已登出 {signed_out_count} 台",
+            f"达到单次处理上限，已登出 {signed_out_count} 台，请稍后重试",
             step="limit",
             extra={
-                "needs_manual": True,
+                "needs_manual": False,
                 "current_url": _read_screen(page)["url"],
                 "resume_action": SIGNOUT_OTHER_DEVICES_ACTION,
             },

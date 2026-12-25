@@ -42,3 +42,19 @@ def ensure_account_browser_profile(account_id: int) -> tuple[BrowserProfile, boo
         _ = profile.account
         db.expunge_all()
         return profile, browser_manager.is_running(profile.id)
+
+
+def get_browser_profile(profile_id: int) -> BrowserProfile | None:
+    """按 profile id 读取带账号关系的 detached 配置，供浏览器启动使用。"""
+    with get_db_session() as db:
+        profile = (
+            db.query(BrowserProfile)
+            .options(joinedload(BrowserProfile.account))
+            .filter(BrowserProfile.id == profile_id)
+            .first()
+        )
+        if profile is None:
+            return None
+        _ = profile.account
+        db.expunge_all()
+        return profile

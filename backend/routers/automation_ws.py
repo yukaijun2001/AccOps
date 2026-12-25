@@ -518,12 +518,17 @@ async def _execute_automation_job_body(
             save_subscription_status(account_id, dr.subscription_status, dr.subscription_expiry)
             if not cancel_token.is_cancelled:
                 await loop.run_in_executor(None, probe_region_after_cookies_saved, account_id)
-        await job.send_json({
+        discover_payload = {
             "type": "result",
             "success": dr.success if dr else False,
             "message": dr.message if dr else "未知错误",
             "duration_ms": 0,
-        })
+        }
+        if dr and dr.error_code is not None:
+            discover_payload["error_code"] = dr.error_code.value
+        if dr and dr.extra:
+            discover_payload["extra"] = dr.extra
+        await job.send_json(discover_payload)
         return
     elif action == ACTION_OAUTH:
         task = asyncio.ensure_future(

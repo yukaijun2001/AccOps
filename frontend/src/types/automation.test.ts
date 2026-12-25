@@ -78,6 +78,7 @@ describe('automation state helpers', () => {
 
   it('formats known error badges and ignores unknown codes', () => {
     expect(formatAutomationErrorBadge('captcha_required')).toBe('人机验证')
+    expect(formatAutomationErrorBadge('home_address_preflight_failed')).toBe('住址检查失败')
     expect(formatAutomationErrorBadge('invalid_credentials')).toBe('凭据异常')
     expect(formatAutomationErrorBadge('cancelled')).toBe('已取消')
     expect(formatAutomationErrorBadge('unknown_code')).toBeNull()
@@ -159,6 +160,7 @@ describe('automation state helpers', () => {
     expect(formatAutomationErrorBadge('no_google_one_subscription')).toBe('未订阅 Google One')
     expect(formatAutomationErrorBadge('browser_pool_full')).toBe('浏览器并发已满')
     expect(formatAutomationErrorBadge('memory_pressure')).toBe('容器内存告急')
+    expect(formatAutomationErrorBadge('network_error')).toBe('网络异常')
   })
 
   it('treats queued job snapshots as active and preserves queued indicator', () => {

@@ -62,11 +62,21 @@ class _FakeSignoutPage:
         ignore_signout: bool = False,
         extra_rows: list[dict] | None = None,
         detail_requires_reauth: bool = False,
+        detail_bad_request_times: dict[str, int] | None = None,
+        detail_loading_times: dict[str, int] | None = None,
+        detail_stays_on_list_times: dict[str, int] | None = None,
     ):
         self.hide_current_marker = hide_current_marker
         self.ignore_signout = ignore_signout
         self.detail_requires_reauth = detail_requires_reauth
         self.detail_reauth_done = False
+        # 设备详情页在成功加载前先返回 N 次 400 Bad Request / 空白加载页
+        self.detail_bad_request_times = dict(detail_bad_request_times or {})
+        self.detail_loading_times = dict(detail_loading_times or {})
+        self.detail_stays_on_list_times = dict(detail_stays_on_list_times or {})
+        # 列表仍显示活跃、但详情页已经显示 Signed out 的设备
+        self.detail_shows_signed_out: set[str] = set()
+        self.navigated_urls: list[str] = []
         self.devices = [
             {"id": "current-mac", "name": "This Mac", "current": True, "active": True},
             {"id": "other-mac", "name": "MacBook Pro", "current": False, "active": True},
@@ -132,6 +142,23 @@ class _FakeSignoutPage:
             self.url = "https://accounts.google.com/v3/signin/challenge/totp?hl=en"
             self.html = "<div>Verify it's you</div>"
             self.text = "Verify it's you\nGet a verification code from the Google Authenticator app\nEnter code"
+        elif state == "bad_request":
+            device = self._selected_device()
+            self.url = (
+                f"https://myaccount.google.com/device-activity/id/{device['id']}"
+                "?continue=https%3A%2F%2Fmyaccount.google.com%2Fdevice-activity"
+            )
+            self.html = "<title>Error 400 (Bad Request)!!1</title><div>400. That's an error.</div>"
+            self.text = (
+                "400. That's an error.\n"
+                "The server cannot process the request because it is malformed. "
+                "It should not be retried. That's all we know."
+            )
+        elif state == "loading":
+            device = self._selected_device()
+            self.url = f"https://myaccount.google.com/device-activity/id/{device['id']}?hl=en"
+            self.html = "<div></div>"
+            self.text = ""
         else:  # pragma: no cover
             raise AssertionError(state)
 
@@ -160,10 +187,17 @@ class _FakeSignoutPage:
             self._apply_state("list")
 
     def get(self, url: str):
+        self.navigated_urls.append(url)
         if "myaccount.google.com/security" in url:
             self._apply_state("security")
         elif "myaccount.google.com/device-activity" in url:
-            self._apply_state("list")
+            match = re.search(r"/device-activity/(?:id/)?([^/?#]+)", url)
+            device = self._device(match.group(1)) if match else None
+            if device is not None:
+                self.current_device_id = device["id"]
+                self._open_selected_device()
+            else:
+                self._apply_state("list")
         return True
 
     def ele(self, selector: str, timeout: float = 0):
@@ -175,9 +209,27 @@ class _FakeSignoutPage:
         return None
 
     def _open_selected_device(self):
+        device = self._selected_device()
         if self.detail_requires_reauth and not self.detail_reauth_done:
             self._apply_state("auth")
             return
+        remaining = self.detail_bad_request_times.get(device["id"], 0)
+        if remaining > 0:
+            self.detail_bad_request_times[device["id"]] = remaining - 1
+            self._apply_state("bad_request")
+            return
+        remaining = self.detail_loading_times.get(device["id"], 0)
+        if remaining > 0:
+            self.detail_loading_times[device["id"]] = remaining - 1
+            self._apply_state("loading")
+            return
+        remaining = self.detail_stays_on_list_times.get(device["id"], 0)
+        if remaining > 0:
+            self.detail_stays_on_list_times[device["id"]] = remaining - 1
+            self._apply_state("list")
+            return
+        if device["id"] in self.detail_shows_signed_out:
+            device["active"] = False
         self._apply_state("detail")
 
     def run_js(self, script: str):
@@ -416,6 +468,240 @@ def test_signout_stops_after_same_active_device_survives_two_attempts(monkeypatc
     assert "仍显示为活跃会话" in result.message
     assert page.clicks.count("confirm-signout") == 2
     assert page.devices[0]["active"] is True
+
+
+def test_signout_retries_after_400_bad_request_and_succeeds(monkeypatch):
+    """详情页返回 400 Bad Request 时回到设备列表重新定位并重试，不跳人工验证。"""
+    page = _FakeSignoutPage(detail_bad_request_times={"other-mac": 2})
+    steps: list[dict] = []
+
+    result = _run(page, monkeypatch, steps)
+
+    assert result.success is True
+    assert result.extra == {"signed_out_count": 2, "current_session_kept": True}
+    assert page.devices[0]["active"] is True
+    assert page.devices[1]["active"] is False
+    assert page.devices[2]["active"] is False
+    assert any(step.get("name") == "设备详情页加载失败，返回列表重试" for step in steps)
+    assert any(step.get("name") == "清理详情页链接后重试" for step in steps)
+    assert all(step.get("status") != "fail" for step in steps)
+
+
+def test_signout_precleans_nested_detail_url_before_opening(monkeypatch):
+    """详情链接已出现多层 continue 时，提前打开干净 URL，避免进入 400 页面。"""
+    page = _FakeSignoutPage()
+    page.devices[1]["href"] = (
+        "https://myaccount.google.com/device-activity/id/other-mac"
+        "?continue=https%3A%2F%2Fmyaccount.google.com%2Fdevice-activity"
+        "%3Fcontinue%253Dhttps%25253A%25252F%25252Fmyaccount.google.com%25252Fsecurity"
+    )
+    steps: list[dict] = []
+
+    result = _run(page, monkeypatch, steps)
+
+    assert result.success is True
+    assert result.extra["signed_out_count"] == 2
+    assert (
+        "https://myaccount.google.com/device-activity/id/other-mac?hl=en"
+        in page.navigated_urls
+    )
+    assert any(step.get("name") == "清理详情页链接" for step in steps)
+    assert not any(step.get("name") == "清理详情页链接后重试" for step in steps)
+
+
+def test_signout_400_clean_url_fallback_avoids_list_retry(monkeypatch):
+    """400 后先尝试去掉嵌套 continue 的干净详情 URL，成功则直接继续登出。"""
+    page = _FakeSignoutPage(detail_bad_request_times={"other-mac": 1})
+    steps: list[dict] = []
+
+    result = _run(page, monkeypatch, steps)
+
+    assert result.success is True
+    assert result.extra["signed_out_count"] == 2
+    assert any(step.get("name") == "清理详情页链接后重试" for step in steps)
+    assert not any(step.get("name") == "设备详情页加载失败，返回列表重试" for step in steps)
+
+
+def test_signout_400_persistent_returns_retryable_network_error_not_manual(monkeypatch):
+    """同一设备持续 400 时，重试耗尽后返回可重试的网络错误，而不是人工验证。"""
+    page = _FakeSignoutPage(detail_bad_request_times={"other-mac": 999})
+    steps: list[dict] = []
+
+    result = _run(page, monkeypatch, steps)
+
+    assert result.success is False
+    assert result.error_code == ErrorCode.NETWORK_ERROR
+    assert result.extra["needs_manual"] is False
+    assert "详情页加载失败" in result.message
+    assert page.devices[0]["active"] is True
+    assert page.devices[2]["active"] is False
+    assert any(step.get("name") == "跳过加载失败的设备" for step in steps)
+    assert any(step.get("name") == "重试加载失败的设备" for step in steps)
+
+
+def test_signout_loading_timeout_retries_from_list_instead_of_manual_verification(monkeypatch):
+    """详情页加载超时回到设备列表重试，不返回人工验证。"""
+    page = _FakeSignoutPage(detail_loading_times={"other-mac": 1})
+    steps: list[dict] = []
+
+    result = _run(page, monkeypatch, steps)
+
+    assert result.success is True
+    assert result.extra["signed_out_count"] == 2
+    assert any(step.get("name") == "设备详情页加载失败，返回列表重试" for step in steps)
+    assert all(step.get("status") != "fail" for step in steps)
+
+
+def test_signout_click_that_stays_on_list_retries_without_manual_verification(monkeypatch):
+    """点击设备行后仍停在设备列表时，直接重新读取列表重试，不误判详情页状态。"""
+    page = _FakeSignoutPage(detail_stays_on_list_times={"other-mac": 1})
+    steps: list[dict] = []
+
+    result = _run(page, monkeypatch, steps)
+
+    assert result.success is True
+    assert result.extra["signed_out_count"] == 2
+    assert any(step.get("name") == "返回设备列表" for step in steps)
+    assert all(step.get("status") != "fail" for step in steps)
+
+
+def test_signout_persistent_list_state_does_not_starve_other_devices(monkeypatch):
+    """某台设备点击后始终停留列表时，跳过它并继续登出其他设备，不误报人工验证。"""
+    page = _FakeSignoutPage(detail_stays_on_list_times={"other-mac": 999})
+    steps: list[dict] = []
+
+    result = _run(page, monkeypatch, steps)
+
+    assert result.success is False
+    assert result.error_code == ErrorCode.NETWORK_ERROR
+    assert result.extra["needs_manual"] is False
+    assert page.devices[0]["active"] is True
+    assert page.devices[2]["active"] is False
+    assert any(step.get("name") == "跳过加载失败的设备" for step in steps)
+    assert any(step.get("name") == "重试加载失败的设备" for step in steps)
+
+
+def test_signout_signed_out_detail_page_counts_as_done(monkeypatch):
+    """详情页已经显示 Signed out 时直接算登出成功，不重复点击也不报人工验证。"""
+    page = _FakeSignoutPage()
+    page.detail_shows_signed_out.add("other-mac")
+    steps: list[dict] = []
+
+    result = _run(page, monkeypatch, steps)
+
+    assert result.success is True
+    assert result.extra["signed_out_count"] == 2
+    assert page.devices[0]["active"] is True
+    assert page.devices[1]["active"] is False
+    assert page.devices[2]["active"] is False
+    assert page.clicks.count("detail-signout") == 1
+    assert all(step.get("status") != "fail" for step in steps)
+
+
+def test_bad_request_page_detection_supports_localized_error_pages():
+    english = {
+        "combined_l": "400. that's an error.\nthe server cannot process the request because it is malformed.",
+        "html": "<title>Error 400 (Bad Request)!!1</title>",
+    }
+    assert device_signout_ops._is_bad_request_page(english) is True
+    chinese = {
+        "combined_l": "400. 这是一个错误。\n服务器无法处理该请求，因为该请求的格式不正确。",
+        "html": "<title>错误 400（错误请求）!!1</title>",
+    }
+    assert device_signout_ops._is_bad_request_page(chinese) is True
+    japanese = {
+        "combined_l": "400. エラーが発生しました。\nリクエストの形式が正しくないため、サーバーはリクエストを処理できません。",
+        "html": "",
+    }
+    assert device_signout_ops._is_bad_request_page(japanese) is True
+    normal_detail = {
+        "combined_l": "linux\nlast activity: 2 hours ago\nsigned out\nfirst sign-in: 2 hours ago",
+        "html": "<div>Linux</div>",
+    }
+    assert device_signout_ops._is_bad_request_page(normal_detail) is False
+
+
+def test_clean_detail_url_strips_nested_continue_parameter():
+    href = (
+        "https://myaccount.google.com/device-activity/id/abc123"
+        "?continue=https%3A%2F%2Fmyaccount.google.com%2Fdevice-activity%3Fcontinue%253Dhttps%25253A"
+    )
+    assert (
+        device_signout_ops._clean_detail_url(href)
+        == "https://myaccount.google.com/device-activity/id/abc123?hl=en"
+    )
+    assert device_signout_ops._clean_detail_url("https://evil.example/device-activity/id/abc") == ""
+    assert device_signout_ops._clean_detail_url("") == ""
+
+
+def test_url_cleanup_detection_and_clean_device_activity_fallback():
+    nested = (
+        "https://myaccount.google.com/device-activity/id/abc"
+        "?continue=https%3A%2F%2Fmyaccount.google.com%2Fdevice-activity%3Fcontinue%253Dhttps"
+    )
+    assert device_signout_ops._needs_url_cleanup(nested) is True
+    assert device_signout_ops._needs_url_cleanup(
+        "https://myaccount.google.com/device-activity?hl=en"
+    ) is False
+    assert "continue" not in device_signout_ops.GOOGLE_DEVICE_ACTIVITY_URL.casefold()
+
+
+def test_open_device_list_cleans_nested_list_url(monkeypatch):
+    """已停留的列表 URL 若被嵌套 continue 污染，先切回干净列表再读取。"""
+    page = _FakeSignoutPage()
+    page._apply_state("list")
+    page.url = (
+        "https://myaccount.google.com/device-activity?hl=en"
+        "&continue=https%3A%2F%2Fmyaccount.google.com%2Fdevice-activity"
+        "%3Fcontinue%253Dhttps%25253A%25252F%25252Fmyaccount.google.com%25252Fsecurity"
+    )
+    navigated: list[str] = []
+    monkeypatch.setattr(
+        device_signout_ops,
+        "safe_navigate",
+        lambda p, url, **kwargs: navigated.append(url) or p.get(url),
+    )
+
+    result = signout_other_devices_sync(
+        page,
+        email="owner@gmail.com",
+    )
+
+    assert result.success is True
+    assert "https://myaccount.google.com/device-activity?hl=en" in navigated
+
+
+def test_chinese_signout_button_is_not_treated_as_already_signed_out():
+    """中文“退出登录”既是按钮文案，不能被误当成 Signed out 状态。"""
+    assert _contains_any("退出登录", _SIGNED_OUT_MARKERS) is False
+    page = _FakeSignoutPage()
+    page.current_device_id = "other-mac"
+    page._apply_state("detail")
+    page.text = "MacBook Pro\n退出登录"
+
+    state = device_signout_ops._wait_detail_state(page, timeout=0.1)
+    assert state == "action"
+
+
+def test_signed_out_detail_text_takes_precedence_over_this_device_phrase():
+    """已登出文案即使含 This device，也必须先识别为 signed_out。"""
+    page = _FakeSignoutPage()
+    page.current_device_id = "other-mac"
+    page._apply_state("detail")
+    page.text = "This device was signed out\nMacBook Pro"
+
+    state = device_signout_ops._wait_detail_state(page, timeout=0.1)
+    assert state == "signed_out"
+
+
+def test_wait_detail_state_ignores_device_list_page_current_marker(monkeypatch):
+    """设备列表页也包含 Your current session，不能被误判成详情页状态。"""
+    page = _FakeSignoutPage()
+    page._apply_state("list")
+
+    state = device_signout_ops._wait_detail_state(page, timeout=1.0)
+    assert state == "list"
+    assert state != "current"
 
 
 def test_signout_preserves_retry_action_when_google_requires_manual_verification(monkeypatch):
