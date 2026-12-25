@@ -416,6 +416,7 @@ cookies 过期时的自动恢复机制 (4 级回退):
 ./start.sh                 # 自动拉取最新代码 + 自检补齐 macOS 依赖 + 构建并无损启动/重启服务
 ./start.sh --check-only    # 仅检测 macOS 宿主机依赖是否就绪
 ./stop.sh                  # 彻底删除本机本项目容器、镜像、网络、数据库卷及本地运行数据
+./update.sh                # 彻底清理旧部署与源码 → 重新 clone 最新仓库到原路径 → 启动部署
 docker compose logs -f --tail=100
 ```
 

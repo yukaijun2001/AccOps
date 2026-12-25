@@ -23,7 +23,10 @@ docker compose ps
 docker compose logs --tail=100 backend frontend postgres
 ./start.sh   # 无损重建并应用配置
 ./stop.sh    # 停止并彻底删除本机本项目容器、镜像与数据库所有数据
+./update.sh  # 彻底清理旧部署和源码，重新 clone origin 最新仓库到原路径并部署
 ```
+
+`update.sh` 会根据脚本自身位置识别项目绝对路径，并读取当前仓库的 `origin` 地址，因此同一脚本可在不同 macOS 设备的任意安装目录运行。它会删除本项目全部本地数据、旧镜像和旧源码，不保留未提交改动。
 
 ```bat
 rem Windows
