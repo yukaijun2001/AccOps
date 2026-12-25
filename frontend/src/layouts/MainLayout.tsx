@@ -23,6 +23,7 @@ import { OnboardingProvider } from '@/features/onboarding/OnboardingProvider';
 import { useOnboarding } from '@/features/onboarding/onboardingContext';
 import { OnboardingDrawer } from '@/features/onboarding/OnboardingDrawer';
 import { OnboardingTour } from '@/features/onboarding/OnboardingTour';
+import UpdateBanner from '@/features/update/UpdateBanner';
 import './MainLayout.css';
 
 const { Header, Sider, Content } = Layout;
@@ -247,6 +248,7 @@ const MainLayoutShell: React.FC<MainLayoutShellProps> = ({
         </Header>
 
         <Content className="content-wrapper">
+          <UpdateBanner />
           <div
             className="site-layout-content"
             style={{

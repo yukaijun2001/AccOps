@@ -76,6 +76,11 @@ for img_id in "${container_images[@]+"${container_images[@]}"}"; do
   docker image rm "$img_id" >/dev/null 2>&1 || true
 done
 
+# 停止后台更新检测，避免清理 .accops 后 LaunchAgent 再次创建状态目录。
+if [[ -f scripts/uninstall-update-agent.sh ]]; then
+  /bin/bash ./scripts/uninstall-update-agent.sh >/dev/null 2>&1 || true
+fi
+
 # 5. 清理宿主机项目目录下的本地运行数据（不触碰源码与依赖目录）
 rm -rf \
   .accops \

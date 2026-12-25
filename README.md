@@ -103,9 +103,32 @@
 ./start.sh --check-only   # 仅检测当前设备依赖是否齐全（不自动下载、不启动容器）
 ./stop.sh                 # 停止并彻底删除本机的本项目容器、镜像、网络、数据库及本地运行数据
 ./update.sh               # 彻底清理旧容器/镜像/数据与源码 → 重新 clone 最新仓库 → 启动部署
+./scripts/update-safe.sh  # 快进最新源码并重建容器，保留数据库、账号和浏览器数据
 ```
 
 需要从零重装更新时，在任意 macOS 设备上执行 `./update.sh` 即可。脚本会根据自身位置动态识别项目绝对路径，并从当前 Git 配置读取 `origin` 地址，不依赖固定的用户名或安装目录。**该命令会清空本项目全部本地数据并丢弃未提交改动，且不会保留旧源码。**
+
+### 页面更新提醒与无损更新（macOS）
+
+`./start.sh` 部署成功后会安装当前用户的 LaunchAgent `com.accops.update-check`，约每 5 分钟检查一次 GitHub `main`。检测器只执行 `git ls-remote`，**不会自动拉取或重启**；结果写入项目下的 `.accops/updater/update-status.json`，再通过只读挂载提供给后端。页面会对比“实际部署 SHA”和“GitHub 最新 SHA”，因此即使宿主机源码已经手动 `git pull`，容器仍运行旧镜像时也不会误报为已更新。
+
+发现新提交后，登录后的页面顶部会显示更新横幅，并提供可复制的安全更新命令。在项目根目录执行：
+
+```bash
+./scripts/update-safe.sh
+```
+
+脚本会先确认代码没有未提交改动、分支没有分叉，并检查自动化任务、批量任务和人工接管浏览器是否仍在运行；确认空闲后要求人工输入 `y`，再快进 Git 源码并调用 `start.sh` 重建容器。PostgreSQL、`app-config`、账号、支付资料、浏览器 Profile 和自动化日志都会保留。无人值守且已明确确认时可加 `--yes`。**不要用会清空数据的 `./update.sh` 作为日常更新入口。**
+
+管理后台检测任务：
+
+```bash
+./scripts/install-update-agent.sh     # 重新安装/刷新 LaunchAgent
+./scripts/uninstall-update-agent.sh   # 卸载，不再定时检测（不删除业务数据）
+ACCOPS_INSTALL_UPDATE_AGENT=0 ./start.sh  # 本次部署不重新安装 LaunchAgent
+```
+
+`stop.sh` 在彻底清理本机数据前也会卸载这个 LaunchAgent，避免后台任务在清理完成后重新创建状态目录；下次执行 `start.sh` 会重新安装。
 
 **Windows**（原生批处理 + PowerShell，纯命令行 Docker，不安装桌面端：优先使用 Scoop，无则自动安装 `scoop`，自动补齐 `docker` / `docker-compose` CLI 并通过无头 WSL2 运行原生 `dockerd`）：
 

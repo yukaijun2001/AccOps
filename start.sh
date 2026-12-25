@@ -154,11 +154,22 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0:-}" ]]; then
     exit $?
   fi
 
+  # 宿主机状态目录会以只读方式挂载进 backend；提前创建可避免 Docker 创建成 root 所有的空目录。
+  mkdir -p -- .accops/updater
+  chmod a+x .accops 2>/dev/null || true
+  chmod 0755 .accops/updater 2>/dev/null || true
+
   auto_update_repo "$@"
 
   if [[ "${ACCOPS_SKIP_ENV_CHECK:-0}" != "1" ]]; then
     ensure_host_env
   fi
+
+  DEPLOYED_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+  if [[ ! "$DEPLOYED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+    DEPLOYED_SHA=""
+  fi
+  export ACCOPS_DEPLOYED_SHA="$DEPLOYED_SHA"
 
   compose() { "${DOCKER_CMD[@]}" compose -f docker-compose.yml "$@"; }
   export DOCKER_BUILDKIT=1
@@ -192,4 +203,15 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0:-}" ]]; then
     if [ -s /app/.accops/recovery-code ]; then
       printf "数据库连接失败，请在页面输入本次恢复码：%s\n" "$(cat /app/.accops/recovery-code)"
     fi'
+
+  if [[ -n "$DEPLOYED_SHA" ]]; then
+    if ! /bin/bash ./scripts/check-update.sh --record-deployment "$DEPLOYED_SHA"; then
+      _warn "已启动服务，但写入实际部署版本失败；页面更新提示可能暂不可用。"
+    fi
+    if [[ "${ACCOPS_INSTALL_UPDATE_AGENT:-1}" != "0" ]]; then
+      if ! /bin/bash ./scripts/install-update-agent.sh; then
+        _warn "服务已启动，但更新检测 LaunchAgent 安装失败；可稍后手动运行 ./scripts/install-update-agent.sh。"
+      fi
+    fi
+  fi
 fi

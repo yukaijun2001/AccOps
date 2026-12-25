@@ -12,4 +12,5 @@ export * from './tags';
 export * from './cliproxy';
 export * from './payments';
 export * from './vnc';
+export * from './update';
 export { default as client } from './client';

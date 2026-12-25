@@ -1,0 +1,101 @@
+.update-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 0 0 auto;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+}
+
+.update-banner__icon {
+  flex: none;
+  margin-top: 2px;
+  font-size: 20px;
+}
+
+.update-banner__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.update-banner__title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  line-height: 1.4;
+}
+
+.update-banner__revisions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+  opacity: 0.86;
+}
+
+.update-banner__revisions code,
+.update-banner__code {
+  font-family: 'SF Mono', 'Consolas', 'Monaco', monospace;
+  font-size: 12px;
+}
+
+.update-banner__description {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.update-banner__command {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.update-banner__code {
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.update-banner__actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+
+@media (max-width: 900px) {
+  .update-banner {
+    flex-wrap: wrap;
+  }
+
+  .update-banner__actions {
+    width: 100%;
+    padding-left: 30px;
+  }
+}
+
+@media (max-width: 767px) {
+  .update-banner {
+    padding: 8px 10px;
+  }
+
+  .update-banner__actions {
+    flex-wrap: wrap;
+    padding-left: 0;
+  }
+
+  .update-banner__command > span:first-child {
+    display: none;
+  }
+}

@@ -24,6 +24,7 @@ from routers import (
     settings,
     sms,
     tags,
+    update,
     vnc,
 )
 
@@ -83,6 +84,8 @@ def create_app() -> FastAPI:
     business.include_router(settings.router)
     business.include_router(sms.router)
     business.include_router(tags.router)
+    business.include_router(update.router)
+    business.include_router(update.readiness_router)
     business.include_router(cliproxy.router)
     business.include_router(vnc.router)
     business.include_router(vnc.assets_router)
