@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
-import { PAYMENTS_COUNTRY_OPERATION, getVisibleAutomationOperations } from './operationMeta'
+import {
+  PAYMENTS_CLOSE_PROFILE_OPERATION,
+  PAYMENTS_COUNTRY_OPERATION,
+  getVisibleAutomationOperations,
+} from './operationMeta'
 
 describe('getVisibleAutomationOperations', () => {
   it('只允许未入组账号看到建组和接受邀请', () => {
@@ -14,6 +18,7 @@ describe('getVisibleAutomationOperations', () => {
       'family-create',
       'family-accept',
       'payments-country',
+      'payments-close-profile',
     ])
   })
 
@@ -31,6 +36,7 @@ describe('getVisibleAutomationOperations', () => {
       'family-swap',
       'family-share-one',
       'payments-country',
+      'payments-close-profile',
     ])
 
     const shareOp = operations.find((operation) => operation.key === 'family-share-one')
@@ -56,6 +62,7 @@ describe('getVisibleAutomationOperations', () => {
       'family-swap',
       'family-share-one',
       'payments-country',
+      'payments-close-profile',
     ])
   })
 
@@ -76,12 +83,25 @@ describe('getVisibleAutomationOperations', () => {
       family_member_count: 4,
     })
 
-    expect(operations.map((operation) => operation.key)).toEqual(['payments-country'])
+    expect(operations.map((operation) => operation.key)).toEqual([
+      'payments-country',
+      'payments-close-profile',
+    ])
   })
 
   it('Payments 地区操作需要浏览器并采用危险操作样式', () => {
     expect(PAYMENTS_COUNTRY_OPERATION).toMatchObject({
       key: 'payments-country',
+      needBrowser: true,
+      danger: true,
+      role: 'any',
+    })
+  })
+
+  it('关闭支付资料操作需要浏览器并采用危险操作样式', () => {
+    expect(PAYMENTS_CLOSE_PROFILE_OPERATION).toMatchObject({
+      key: 'payments-close-profile',
+      label: '关闭支付资料',
       needBrowser: true,
       danger: true,
       role: 'any',

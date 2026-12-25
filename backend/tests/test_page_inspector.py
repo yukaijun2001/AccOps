@@ -59,6 +59,94 @@ def test_classify_payments_password_reauth_after_recaptcha():
     assert "继续改美区" in state.summary
 
 
+def test_classify_payments_close_profile_reauth_continue_prefers_close_flow():
+    raw_url = (
+        "https://accounts.google.com/v3/signin/challenge/pwd"
+        "?TL=secret-close&authuser=0"
+        "&continue=https%3A%2F%2Fpayments.google.com%2Fgp%2Fw%2Frl%3Fruls%3Dtrue"
+        "&rart=ANgoxclose"
+    )
+    state = classify_browser_tabs(
+        [PageTabSnapshot(tab_id="C1", url=raw_url, title="Sign in - Google Accounts", is_active=True)],
+        profile_id=19,
+        account_id=19,
+        last_action="payments-close-profile",
+        running=True,
+    )
+
+    assert state.flow == "payments_close_profile"
+    assert state.flow_label == "关闭支付资料流程"
+    assert state.stage == "password"
+    assert state.recommended_action == "payments-close-profile"
+    assert state.recommended_label == "我已完成验证，继续关闭支付资料"
+    assert "关闭支付资料" in state.summary
+    assert "改美区" not in state.summary
+    assert state.active_url == "https://accounts.google.com/v3/signin/challenge/pwd"
+    tab = classify_tab_state(
+        PageTabSnapshot(tab_id="C1", url=raw_url, title="Sign in"),
+        last_action="payments-close-profile",
+    )
+    assert tab.flow == "payments_close_profile"
+    assert tab.continue_flow == "payments_close_profile"
+
+
+def test_classify_payments_close_profile_reauth_without_continue_and_empty_tabs():
+    raw_url = (
+        "https://accounts.google.com/v3/signin/challenge/totp"
+        "?TL=secret&rart=close-reauth"
+    )
+    tab = classify_tab_state(
+        PageTabSnapshot(tab_id="C2", url=raw_url, title="2-Step Verification"),
+        last_action="payments_close_profile",
+    )
+    assert tab.flow == "payments_close_profile"
+    assert tab.stage == "totp"
+
+    state = classify_browser_tabs(
+        [],
+        profile_id=19,
+        account_id=19,
+        last_action="payments_close_profile",
+        running=True,
+    )
+    assert state.flow == "payments_close_profile"
+    assert state.flow_label == "关闭支付资料流程"
+    assert state.recommended_action == "payments-close-profile"
+    assert state.recommended_label == "我已完成验证，继续关闭支付资料"
+
+
+@pytest.mark.parametrize(
+    ("url", "stage"),
+    [
+        ("https://payments.google.com/payments/u/0/wipeout?hl=en", "payments_close_profile"),
+        ("https://payments.google.com/gp/w/u/0/home/settings?hl=en", "payments_settings"),
+        ("https://ads.google.com/aw/settings/account?authuser=0", "ads_cancel"),
+    ],
+)
+def test_close_profile_action_reclassifies_payments_hosts_without_breaking_country_flow(url, stage):
+    tab = PageTabSnapshot(tab_id="P1", url=url, title="Google Payments")
+
+    close_state = classify_browser_tabs(
+        [tab],
+        last_action="payments-close-profile",
+        running=True,
+    )
+    assert close_state.flow == "payments_close_profile"
+    assert close_state.stage == stage
+    assert close_state.recommended_action == "payments-close-profile"
+    assert close_state.recommended_label == "我已完成验证，继续关闭支付资料"
+
+    country_state = classify_browser_tabs(
+        [tab],
+        last_action="payments-country",
+        running=True,
+    )
+    assert country_state.flow == "payments_country"
+    assert country_state.flow_label == "改美区流程"
+    assert country_state.recommended_action == "payments-country"
+    assert country_state.recommended_label == "我已完成验证，继续改美区"
+
+
 def test_classify_recaptcha_and_nested_continue_password_change():
     nested = (
         "https://accounts.google.com/v3/signin/challenge/recaptcha"

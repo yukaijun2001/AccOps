@@ -2,6 +2,7 @@ import {
   CheckCircleOutlined,
   ClockCircleOutlined,
   CloseCircleOutlined,
+  CreditCardOutlined,
   GlobalOutlined,
   LoadingOutlined,
   ShareAltOutlined,
@@ -27,6 +28,7 @@ const OPERATION_ICON_MAP: Record<AutomationOperationDefinition['key'], ReactNode
   'family-swap': <SwapOutlined />,
   'family-share-one': <ShareAltOutlined />,
   'payments-country': <GlobalOutlined />,
+  'payments-close-profile': <CreditCardOutlined />,
 }
 
 export function getAutomationOperationIcon(key: AutomationOperationDefinition['key']): ReactNode {

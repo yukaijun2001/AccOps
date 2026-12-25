@@ -27,6 +27,8 @@ class SettingsResponse(BaseModel):
     card_zip: str
     cliproxy_base_url: str
     cliproxy_api_key: str
+    nocaptcha_enabled: bool
+    nocaptcha_api_key: str
     max_concurrent_browsers: int
     browser_idle_timeout_minutes: int
     browser_manual_wait_minutes: int
@@ -45,13 +47,21 @@ class SettingsUpdateRequest(BaseModel):
     card_zip: str | None = None
     cliproxy_base_url: str | None = None
     cliproxy_api_key: str | None = None
+    nocaptcha_enabled: bool | None = None
+    nocaptcha_api_key: str | None = None
     max_concurrent_browsers: int | None = Field(default=None, ge=1, le=10)
     browser_idle_timeout_minutes: int | None = Field(default=None, ge=0, le=120)
     browser_manual_wait_minutes: int | None = Field(default=None, ge=5, le=120)
     browser_max_rss_mb: int | None = Field(default=None, ge=0, le=8192)
 
 
-_BOOL_KEYS = ("debug_mode", "headless_mode", "age_verify_enabled", "auto_clean_storage")
+_BOOL_KEYS = (
+    "debug_mode",
+    "headless_mode",
+    "age_verify_enabled",
+    "auto_clean_storage",
+    "nocaptcha_enabled",
+)
 _STR_KEYS = (
     "default_sms_provider_id",
     "card_number",
@@ -60,6 +70,7 @@ _STR_KEYS = (
     "card_zip",
     "cliproxy_base_url",
     "cliproxy_api_key",
+    "nocaptcha_api_key",
 )
 _INT_KEYS = (
     "max_concurrent_browsers",
@@ -82,6 +93,8 @@ def _build_response() -> SettingsResponse:
         card_zip=runtime_config.get_str("card_zip"),
         cliproxy_base_url=runtime_config.get_str("cliproxy_base_url"),
         cliproxy_api_key=runtime_config.get_str("cliproxy_api_key"),
+        nocaptcha_enabled=runtime_config.get_bool("nocaptcha_enabled"),
+        nocaptcha_api_key=runtime_config.get_str("nocaptcha_api_key"),
         max_concurrent_browsers=runtime_config.get_int(
             "max_concurrent_browsers", min_value=1, max_value=10
         ),

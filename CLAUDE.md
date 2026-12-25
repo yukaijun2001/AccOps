@@ -356,6 +356,8 @@ cookies 过期时的自动恢复机制 (4 级回退):
 | `default_sms_provider_id` | 默认接码提供商 ID                                      |
 | `cliproxy_base_url`       | CLIProxyAPI 部署地址 (含 `https://`，不带尾斜杠)       |
 | `cliproxy_api_key`        | CLIProxyAPI Bearer 认证密钥                            |
+| `nocaptcha_enabled`       | noCaptcha 人机验证自动打码开关 (默认关闭)              |
+| `nocaptcha_api_key`       | noCaptcha User-Token                                   |
 
 ---
 

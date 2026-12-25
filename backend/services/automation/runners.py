@@ -17,7 +17,10 @@ from services.automation.core.google_one_ops import (
 )
 from services.automation.core.login import auto_login_sync
 from services.automation.core.password_ops import change_password_sync
-from services.automation.core.payments_ops import change_payments_country_sync
+from services.automation.core.payments_ops import (
+    change_payments_country_sync,
+    close_payments_profile_sync,
+)
 from services.automation.core.totp_rebind_ops import rebind_totp_sync
 from services.automation.types import (
     AutomationResult,
@@ -203,6 +206,33 @@ async def run_change_payments_country(
         password,
         totp_secret,
         target_country=target_country,
+        account_id=account_id,
+        email=email,
+        on_step=on_step,
+        cancel_token=cancel_token,
+    )
+
+
+async def run_close_payments_profile(
+    profile_id: int,
+    email: str,
+    pwd: str,
+    totp_secret: str = "",
+    recovery_email: str = "",
+    account_id: int | None = None,
+    on_step=None,
+    cancel_token=None,
+) -> AutomationResult:
+    """关闭 Payments profile；不要求或提交任何银行卡/账单配置。"""
+    page, err = _get_page_or_fail(profile_id)
+    if err:
+        return err
+    return await _run_sync(
+        close_payments_profile_sync,
+        page,
+        pwd,
+        totp_secret,
+        recovery_email=recovery_email,
         account_id=account_id,
         email=email,
         on_step=on_step,

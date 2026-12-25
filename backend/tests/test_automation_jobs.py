@@ -613,3 +613,142 @@ def test_browser_prune_is_running_and_force_clear_clean_job_snapshots(monkeypatc
         await j_live._task
 
     asyncio.run(_run())
+
+
+def test_ws_dispatches_close_payments_profile_job(ws_test_app, monkeypatch):
+    called: dict = {}
+    saved_cookies: list[tuple[int, int]] = []
+
+    async def fake_close_payments_profile(
+        profile_id,
+        email,
+        pwd,
+        totp_secret="",
+        recovery_email="",
+        *,
+        account_id=None,
+        on_step=None,
+        cancel_token=None,
+    ):
+        called.update(
+            {
+                "profile_id": profile_id,
+                "email": email,
+                "pwd": pwd,
+                "totp_secret": totp_secret,
+                "recovery_email": recovery_email,
+                "account_id": account_id,
+            }
+        )
+        on_step({
+            "type": "step",
+            "step": 1,
+            "name": "关闭支付资料",
+            "status": "ok",
+            "message": "支付资料已关闭",
+        })
+        return AutomationResult(
+            True,
+            "支付资料已关闭",
+            step="verified",
+            extra={"profile_closed": True, "noop": False},
+        )
+
+    monkeypatch.setattr(
+        automation_ws,
+        "_prepare_job_context",
+        lambda account_id, action, data: (_fake_ctx(account_id), None),
+    )
+    monkeypatch.setattr(
+        automation_ws,
+        "run_close_payments_profile",
+        fake_close_payments_profile,
+    )
+    monkeypatch.setattr(
+        automation_ws,
+        "save_browser_cookies",
+        lambda account_id, profile_id: saved_cookies.append((account_id, profile_id)),
+    )
+
+    token = _auth_token()
+    messages: list[dict] = []
+    with TestClient(ws_test_app) as client, client.websocket_connect(
+        f"/api/v1/ws/automation?token={token}"
+    ) as ws:
+        ws.send_json({
+            "action": "payments-close-profile",
+            "account_id": 42,
+            "op_key": "payments-close-profile",
+        })
+        while True:
+            message = ws.receive_json()
+            messages.append(message)
+            if message.get("type") in ("result", "error"):
+                break
+
+    assert called == {
+        "profile_id": 9,
+        "email": "worker@gmail.com",
+        "pwd": "pw",
+        "totp_secret": "",
+        "recovery_email": "",
+        "account_id": 42,
+    }
+    assert saved_cookies == [(42, 9)]
+    assert messages[-1]["type"] == "result"
+    assert messages[-1]["success"] is True
+    assert messages[-1]["extra"]["profile_closed"] is True
+
+
+def test_prepare_job_context_accepts_close_profile_without_saved_card(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from models.orm import Account, BrowserProfile
+
+    class _FakeQuery:
+        def __init__(self, result):
+            self._result = result
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def first(self):
+            return self._result if not isinstance(self._result, list) else None
+
+        def all(self):
+            return self._result if isinstance(self._result, list) else [self._result]
+
+    class _FakeDb:
+        def query(self, model):
+            if model is Account:
+                return _FakeQuery(account)
+            if model is BrowserProfile:
+                return _FakeQuery([profile])
+            raise AssertionError(f"关闭支付资料不应查询或要求付款配置: {model}")
+
+    account = SimpleNamespace(
+        id=7,
+        email="owner@gmail.com",
+        password="pw",
+        totp_secret="",
+        recovery_email="",
+        notes="",
+        cookies_json="",
+    )
+    profile = SimpleNamespace(id=11, account_id=7)
+
+    @contextmanager
+    def fake_db_session():
+        yield _FakeDb()
+
+    monkeypatch.setattr(automation_ws, "get_db_session", fake_db_session)
+    monkeypatch.setattr(automation_ws.browser_manager, "is_running", lambda profile_id: True)
+
+    ctx, err = automation_ws._prepare_job_context(7, "payments-close-profile", {})
+
+    assert err is None
+    assert ctx is not None
+    assert ctx["profile_id"] == 11
+    assert ctx["payment_config"] is None
+    assert ctx["password"] == "pw"

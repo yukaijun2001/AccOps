@@ -185,6 +185,76 @@ def test_login_reuses_dotted_gmail_session_on_myaccount(monkeypatch):
     assert page.navigated == ["https://myaccount.google.com/?hl=en"]
 
 
+def test_login_waits_for_delayed_myaccount_identity_before_reusing_session(monkeypatch):
+    class _DelayedIdentityPage(_FakeLoginPage):
+        def __init__(self):
+            super().__init__(url="about:blank", html="", text="")
+            self.myaccount_reads = 0
+            self._html = ""
+
+        @property
+        def html(self):
+            if self.url.startswith("https://myaccount.google.com/"):
+                self.myaccount_reads += 1
+                if self.myaccount_reads >= 3:
+                    return "<meta content='owneruser517@gmail.com'>"
+            return self._html
+
+        @html.setter
+        def html(self, value):
+            self._html = value
+
+    page = _DelayedIdentityPage()
+    steps: list[tuple[str, str, str]] = []
+    polls: list[float] = []
+
+    def _fake_navigate(p, target, **kw):
+        p.navigated.append(target)
+        if "myaccount.google.com" in target:
+            p.url = "https://myaccount.google.com/?hl=en"
+
+    monkeypatch.setattr(browser, "safe_navigate", _fake_navigate)
+    monkeypatch.setattr(browser, "sleep_active_cancel", lambda sec, token=None: polls.append(sec))
+
+    outcome = browser.login_with_detail(
+        page,
+        "Owner.User517@gmail.com",
+        "secret-pass",
+        on_step=lambda name, status, msg: steps.append((name, status, msg)),
+    )
+
+    assert outcome.success is True
+    assert page.navigated == ["https://myaccount.google.com/?hl=en"]
+    assert len(polls) == 2
+    assert ("检查已有会话", "ok", "复用有效会话") in steps
+
+
+def test_login_does_not_reuse_session_when_myaccount_shows_other_account(monkeypatch):
+    page = _FakeLoginPage(url="about:blank", html="", text="")
+
+    def _fake_navigate(p, target, **kw):
+        p.navigated.append(target)
+        if "myaccount.google.com" in target:
+            p.url = "https://myaccount.google.com/"
+            p.html = "<meta content='someone.else@gmail.com'>"
+        elif "accounts.google.com/signin" in target:
+            p.url = "https://accounts.google.com/v3/signin/identifier"
+            p.html = ""
+            p.text = "Sign in"
+
+    monkeypatch.setattr(browser, "safe_navigate", _fake_navigate)
+    monkeypatch.setattr(browser, "_MYACCOUNT_IDENTITY_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(browser, "sleep_active_cancel", lambda *a, **kw: None)
+
+    outcome = browser.login_with_detail(page, "Owner.User517@gmail.com", "secret-pass")
+
+    assert outcome.success is False
+    assert page.navigated == [
+        "https://myaccount.google.com/?hl=en",
+        "https://accounts.google.com/signin?hl=en",
+    ]
+
+
 def test_get_rapt_sync_appends_hl_en(monkeypatch):
     navigated: list[str] = []
     monkeypatch.setattr(browser, "safe_navigate", lambda p, url, **kw: navigated.append(url))
@@ -308,6 +378,11 @@ def test_build_chromium_options_docker_fingerprint_and_profile_fields():
     assert "--ignore-gpu-blocklist" in args_docker
     assert "--window-size=1440,900" in args_docker
     assert "--window-position=0,0" in args_docker
+    # 必须关闭 Chrome 自带的「登录 Chrome」(DICE 账号一致性)：
+    # Google 登录可能返回 no_authorization_code，Chrome 端没有 refresh token 时
+    # AccountReconcilor 会在浏览器重启后把网页端 Google 会话登出（SID=EXPIRED），
+    # 导致每个后续操作都要重新登录。
+    assert "--allow-browser-signin=false" in args_docker
     assert "--webrtc-ip-handling-policy=disable_non_proxied_udp" in args_docker
     assert "--proxy-server=http://127.0.0.1:7890" in args_docker
 
@@ -322,6 +397,7 @@ def test_build_chromium_options_docker_fingerprint_and_profile_fields():
     assert "--no-sandbox" not in args_local
     assert "--use-angle=swiftshader" not in args_local
     assert "--window-size=1920,1080" in args_local
+    assert "--allow-browser-signin=false" in args_local
 
 
 def test_diagnose_does_not_misclassify_recaptcha_script_or_authenticator_text():

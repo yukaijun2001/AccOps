@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
+from core.constants import ACTION_PAYMENTS_CLOSE_PROFILE
 from core.parsing import with_google_hl
 from services.auth_steps import (
     enter_password,
@@ -32,9 +33,13 @@ from services.automation.types import (
     get_active_cancel_token,
     sleep_active_cancel,
 )
+from services.browser import login_with_detail
 from services.page_inspector import sanitize_url_for_display
 from services.page_wait import safe_navigate, safe_url
-from services.payment_profile import record_payment_profile_result
+from services.payment_profile import (
+    mark_payment_profile_closed,
+    record_payment_profile_result,
+)
 from services.payments_api import (
     PAYMENTS_BASE_URL,
     PAYMENTS_SETTINGS_PATH,
@@ -57,6 +62,7 @@ from services.payments_api import (
     rebuild_close_payload,
     rebuild_instrument_payload,
 )
+from services.recaptcha_solver import solve_recaptcha_if_enabled
 from services.region import REGION_SOURCE_VERIFIED, record_account_region
 
 logger = logging.getLogger(__name__)
@@ -682,6 +688,27 @@ def _bring_auth_tab_to_front(surface, main_page) -> None:
             raise
         except Exception:
             pass
+
+
+def _try_solve_recaptcha(
+    surface,
+    *,
+    task_label: str = "改美区",
+    on_step=None,
+) -> bool:
+    """按系统设置尝试 noCaptcha；关闭或失败时交回原人工接管流程。"""
+    try:
+        return solve_recaptcha_if_enabled(
+            surface,
+            task_label=task_label,
+            on_step=on_step,
+            cancel_token=get_active_cancel_token(),
+        )
+    except CancelledError:
+        raise
+    except Exception:
+        logger.exception("[payments] noCaptcha 自动打码异常，回退人工接管")
+        return False
 
 
 def _is_surface_document_loading(surface) -> bool:
@@ -2345,6 +2372,8 @@ def _detect_reauth_blocker(
     page,
     *,
     submitted_kinds: set[str] | None = None,
+    on_step=None,
+    task_label: str = "改美区",
 ) -> tuple[str, str] | None:
     """检测重验证弹窗中的明确阻塞态（reCAPTCHA、密码或验证码报错等），避免静默空等超时。"""
     kinds = submitted_kinds or set()
@@ -2357,6 +2386,12 @@ def _detect_reauth_blocker(
             m in text for m in _REAUTH_CAPTCHA_TEXT_MARKERS
         ):
             _bring_auth_tab_to_front(surface, page)
+            if _try_solve_recaptcha(
+                surface,
+                task_label=task_label,
+                on_step=on_step,
+            ):
+                return None
             return (
                 "captcha",
                 "Google 重验证触发人机验证 (reCAPTCHA)，请打开远程桌面 (noVNC) 完成验证后重试",
@@ -2480,6 +2515,8 @@ def _authenticate_until(
     frame_pattern: str = "",
     cancel_token=None,
     email: str = "",
+    on_step=None,
+    task_label: str = "改美区",
 ):
     """处理密码 / TOTP / 确认弹窗，直到目标 iframe 出现。"""
     start_time = time.monotonic()
@@ -2502,7 +2539,12 @@ def _authenticate_until(
             if frame:
                 return frame
 
-        blocker = _detect_reauth_blocker(page, submitted_kinds=submitted_kinds)
+        blocker = _detect_reauth_blocker(
+            page,
+            submitted_kinds=submitted_kinds,
+            on_step=on_step,
+            task_label=task_label,
+        )
         if blocker:
             kind, msg = blocker
             if kind == "captcha":
@@ -2970,6 +3012,9 @@ def _settings_snapshot_for(
     cancel_token=None,
     *,
     email: str = "",
+    on_step=None,
+    task_label: str = "改美区",
+    resume_label: str = "继续改美区",
 ) -> tuple[PaymentsSettingsSnapshot, str]:
     """加载 Settings iframe 并处理可能出现的 TOTP 验证。"""
     authuser = _navigate_payments_wrapper(page, PAYMENTS_SETTINGS_PATH, authuser, cancel_token)
@@ -3010,8 +3055,16 @@ def _settings_snapshot_for(
         current_url_folded = current_url.casefold()
         if "accounts.google.com" in current_url_folded:
             if "challenge/recaptcha" in current_url_folded or "challenge/captcha" in current_url_folded:
+                if _try_solve_recaptcha(
+                    page,
+                    task_label=task_label,
+                    on_step=on_step,
+                ):
+                    deadline = max(deadline, time.monotonic() + 30.0)
+                    _sleep_cancel(0.3)
+                    continue
                 raise PaymentsManualVerificationError(
-                    "Google 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成验证后点击「继续改美区」",
+                    f"Google 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成验证后点击「{resume_label}」",
                     error_code=ErrorCode.CAPTCHA_REQUIRED,
                     current_url=sanitize_url_for_display(current_url),
                 )
@@ -3021,15 +3074,20 @@ def _settings_snapshot_for(
                     signed_out_checks += 1
                     if signed_out_checks >= 2:
                         raise PaymentsProtocolError(
-                            "Google 登录态已退出，请先重新登录该账号后再执行切换美国地区"
+                            f"Google 登录态已退出，请先重新登录该账号后再执行{task_label}"
                         )
         elif _has_expired_settings_iframe_session(page):
             signed_out_checks += 1
             if signed_out_checks >= 2:
                 raise PaymentsProtocolError(
-                    "Google 登录态已退出，请先重新登录该账号后再执行切换美国地区"
+                    f"Google 登录态已退出，请先重新登录该账号后再执行{task_label}"
                 )
-        reauth_blocker = _detect_reauth_blocker(page, submitted_kinds=auth_submitted_kinds)
+        reauth_blocker = _detect_reauth_blocker(
+            page,
+            submitted_kinds=auth_submitted_kinds,
+            on_step=on_step,
+            task_label=task_label,
+        )
         if reauth_blocker:
             blocker_kind, blocker_msg = reauth_blocker
             if blocker_kind == "captcha":
@@ -3869,6 +3927,8 @@ def _cancel_single_google_ads_account(
     authuser: str = "",
     cancel_token=None,
     allow_selectaccount: bool = True,
+    on_step=None,
+    resume_label: str = "继续改美区",
 ) -> str:
     """在当前 Google Ads 标签页撤销单个账号。
 
@@ -3890,8 +3950,12 @@ def _cancel_single_google_ads_account(
         folded_url = current_url.casefold()
         if "accounts.google.com" in folded_url:
             if "challenge/recaptcha" in folded_url or "challenge/captcha" in folded_url:
+                if _try_solve_recaptcha(tab, task_label="撤销 Google Ads", on_step=on_step):
+                    deadline = max(deadline, time.monotonic() + 30.0)
+                    _sleep_cancel(0.3)
+                    continue
                 raise PaymentsManualVerificationError(
-                    "Google Ads 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成后点击「继续改美区」",
+                    f"Google Ads 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成后点击「{resume_label}」",
                     error_code=ErrorCode.CAPTCHA_REQUIRED,
                     current_url=sanitize_url_for_display(current_url),
                 )
@@ -4034,6 +4098,8 @@ def _cancel_google_ads_accounts(
     *,
     authuser: str = "",
     cancel_token=None,
+    on_step=None,
+    resume_label: str = "继续改美区",
 ) -> dict[str, int]:
     """打开 Google Ads 账号设置页并自动撤销所有仍有效的 Ads 账号。"""
     start_url = _build_ads_settings_url(authuser=authuser)
@@ -4061,6 +4127,8 @@ def _cancel_google_ads_accounts(
             authuser=authuser,
             cancel_token=cancel_token,
             allow_selectaccount=True,
+            on_step=on_step,
+            resume_label=resume_label,
         )
         if outcome == "cancelled":
             raise CancelledError("操作已被用户取消")
@@ -4084,6 +4152,8 @@ def _cancel_google_ads_accounts(
                     authuser=authuser,
                     cancel_token=cancel_token,
                     allow_selectaccount=False,
+                    on_step=on_step,
+                    resume_label=resume_label,
                 )
                 if sub_outcome == "cancelled":
                     raise CancelledError("操作已被用户取消")
@@ -4165,6 +4235,8 @@ def _close_old_profile(
     cancel_token=None,
     tracker: StepTracker | None = None,
     email: str = "",
+    task_label: str = "改美区",
+    resume_label: str = "继续改美区",
 ) -> tuple[str, int | None]:
     max_attempts = 4
     ads_cancel_attempted = False
@@ -4191,6 +4263,8 @@ def _close_old_profile(
                     frame_pattern="/wipeout?",
                     cancel_token=cancel_token,
                     email=email,
+                    on_step=tracker.step if tracker else None,
+                    task_label=task_label,
                 )
                 if not frame:
                     if cancel_token is not None and cancel_token.is_cancelled:
@@ -4250,6 +4324,8 @@ def _close_old_profile(
                 frame_pattern="/wipeout?",
                 cancel_token=cancel_token,
                 email=email,
+                on_step=tracker.step if tracker else None,
+                task_label=task_label,
             )
             if not frame:
                 if cancel_token is not None and cancel_token.is_cancelled:
@@ -4306,6 +4382,8 @@ def _close_old_profile(
                     totp_secret,
                     authuser=authuser,
                     cancel_token=cancel_token,
+                    on_step=tracker.step if tracker else None,
+                    resume_label=resume_label,
                 )
                 if tracker:
                     if ads_result.get("canceled", 0) > 0:
@@ -5546,6 +5624,7 @@ def _open_instrument_manager(
     password: str = "",
     totp_secret: str = "",
     cancel_token=None,
+    on_step=None,
 ):
     current_url = safe_url(page).casefold()
     already_on_signup = "payments.google.com" in current_url and "/signup" in current_url
@@ -5579,7 +5658,7 @@ def _open_instrument_manager(
         if attempt == 0 and already_on_signup:
             authuser = _navigate_payments_wrapper(page, "home/signup", authuser, cancel_token)
             already_on_signup = False
-        blocker = _detect_reauth_blocker(page)
+        blocker = _detect_reauth_blocker(page, on_step=on_step)
         if blocker and blocker[0] == "captcha":
             raise PaymentsManualVerificationError(
                 blocker[1],
@@ -5599,9 +5678,15 @@ def _save_credit_card(
     password: str,
     totp_secret: str,
     cancel_token=None,
+    on_step=None,
 ) -> tuple[SaveInstrumentResult, str, bool]:
     frame, authuser = _open_instrument_manager(
-        page, authuser, password, totp_secret, cancel_token
+        page,
+        authuser,
+        password,
+        totp_secret,
+        cancel_token,
+        on_step=on_step,
     )
     frame, _ = _fill_instrument_form(page, frame, config)
     refreshed = _find_frame(page, "/embedded/instrument_manager", timeout=3)
@@ -5822,7 +5907,7 @@ def change_payments_country_sync(
                 _sleep_cancel(0.3)
         if close_resume_ctx:
             if close_resume_ctx == "popup_reauth":
-                blocker = _detect_reauth_blocker(page)
+                blocker = _detect_reauth_blocker(page, on_step=tracker.step)
                 if blocker and blocker[0] == "captcha":
                     raise PaymentsManualVerificationError(
                         blocker[1],
@@ -5881,7 +5966,13 @@ def change_payments_country_sync(
                 _close_orphaned_accounts_tabs(page)
             tracker.step("读取当前 Payments Settings", "info")
             snapshot, authuser = _settings_snapshot_for(
-                page, password, totp_secret, authuser, cancel_token, email=email
+                page,
+                password,
+                totp_secret,
+                authuser,
+                cancel_token,
+                email=email,
+                on_step=tracker.step,
             )
             extra["previous_country"] = snapshot.country_code
             if snapshot.country_code == target and snapshot.has_profile:
@@ -5937,6 +6028,7 @@ def change_payments_country_sync(
             password=password,
             totp_secret=totp_secret,
             cancel_token=cancel_token,
+            on_step=tracker.step,
         )
         extra.update(
             payment_method_rejected=save_result.payment_method_rejected,
@@ -5955,7 +6047,13 @@ def change_payments_country_sync(
 
         tracker.step("验证 Settings 最终地区", "info")
         final, authuser = _settings_snapshot_for(
-            page, password, totp_secret, authuser, cancel_token, email=email
+            page,
+            password,
+            totp_secret,
+            authuser,
+            cancel_token,
+            email=email,
+            on_step=tracker.step,
         )
         extra.update(
             country=final.country_code,
@@ -6023,4 +6121,358 @@ def change_payments_country_sync(
         return result
 
 
-__all__ = ["change_payments_country_sync"]
+_CLOSE_PROFILE_TASK_LABEL = "关闭支付资料"
+_CLOSE_PROFILE_RESUME_LABEL = "继续关闭支付资料"
+_CLOSE_PROFILE_VERIFY_ATTEMPTS = 3
+_CLOSE_PROFILE_VERIFY_DELAY_SECONDS = 2.0
+
+
+def _record_close_profile_result(
+    account_id: int | None,
+    *,
+    closed_at: datetime | None = None,
+) -> None:
+    """原子写回 closed 状态与账号地区 NONE；无本地付款配置也允许成功。"""
+    if account_id is None:
+        return
+    now = closed_at or datetime.now(UTC)
+    if not mark_payment_profile_closed(account_id, closed_at=now):
+        raise LookupError("账号不存在，无法写回关闭状态")
+
+
+def _has_payments_work_surface(page) -> bool:
+    """当前浏览器是否已有 Payments / Ads 工作页，续跑时不可先导航登录覆盖现场。"""
+    for raw_url in _current_page_urls(page):
+        url_lower = raw_url.casefold()
+        if (
+            "payments.google.com" in url_lower
+            or "pay.google.com" in url_lower
+            or "ads.google.com" in url_lower
+        ):
+            return True
+    return False
+
+
+def _top_page_is_cold_payments_login(page) -> bool:
+    """顶层页面若是邮箱/账号选择入口，则即使残留旧 iframe 也应先完成登录。"""
+    try:
+        top_url = safe_url(page).casefold()
+    except CancelledError:
+        raise
+    except Exception:
+        return False
+    return any(
+        marker in top_url
+        for marker in (
+            "signin/identifier",
+            "/servicelogin",
+            "accountchooser",
+        )
+    )
+
+
+def _error_code_from_login_outcome(raw_code: str) -> ErrorCode | None:
+    if not raw_code:
+        return None
+    try:
+        return ErrorCode(raw_code)
+    except ValueError:
+        return None
+
+
+def close_payments_profile_sync(
+    page,
+    pwd: str,
+    totp_secret: str = "",
+    *,
+    recovery_email: str = "",
+    account_id: int | None = None,
+    email: str = "",
+    on_step=None,
+    cancel_token=None,
+) -> AutomationResult:
+    """只关闭 Google Payments profile，不提交任何银行卡或账单资料。"""
+    tracker = StepTracker("payments_close_profile", on_step)
+    extra: dict[str, Any] = {
+        "profile_closed": False,
+        "noop": False,
+        "previous_country": "",
+        "previous_profile_id": "",
+        "close_status_code": None,
+    }
+
+    check_active_cancel(cancel_token)
+    authuser = ""
+    try:
+        close_resume_ctx = _detect_active_close_profile_context(page)
+        if (
+            not close_resume_ctx
+            and _is_on_payments_settings(page)
+            and _has_signin_window_waiting_modal(page)
+        ):
+            grace_deadline = time.monotonic() + 2.5
+            while time.monotonic() < grace_deadline:
+                check_active_cancel(cancel_token)
+                close_resume_ctx = _detect_active_close_profile_context(page)
+                if close_resume_ctx:
+                    break
+                _sleep_cancel(0.3)
+
+        # 沿用会话级登录：已有登录态时 login_with_detail 会直接复用，不重复输入密码。
+        # 若浏览器已经停在实际的 Payments/Ads 工作页，则保留现场交由下方续跑逻辑。
+        if not close_resume_ctx and (
+            not _has_payments_work_surface(page)
+            or _top_page_is_cold_payments_login(page)
+        ):
+            if cancel_token:
+                cancel_token.check()
+            tracker.step("确认 Google 登录状态", "info", email or "复用或建立账号会话")
+            outcome = login_with_detail(
+                page,
+                email,
+                pwd,
+                totp_secret,
+                recovery_email,
+                on_step=tracker.step,
+                cancel_token=cancel_token,
+            )
+            if not outcome.success:
+                login_extra: dict[str, Any] = {
+                    "current_url": outcome.url,
+                    "reason_code": outcome.error_code,
+                }
+                if outcome.needs_manual or outcome.error_code in (
+                    "captcha_required",
+                    "manual_verification_required",
+                ):
+                    login_extra.update(
+                        needs_manual=True,
+                        resume_action=ACTION_PAYMENTS_CLOSE_PROFILE,
+                    )
+                return tracker.result(
+                    False,
+                    outcome.reason or "Google 登录失败，无法继续关闭支付资料",
+                    step=outcome.step or "login",
+                    extra=login_extra,
+                    error_code=_error_code_from_login_outcome(outcome.error_code),
+                )
+            tracker.step("确认 Google 登录状态", "ok", "目标账号会话已就绪")
+            close_resume_ctx = _detect_active_close_profile_context(page)
+
+        snapshot: PaymentsSettingsSnapshot | None = None
+        if close_resume_ctx:
+            if close_resume_ctx == "popup_reauth":
+                blocker = _detect_reauth_blocker(
+                    page,
+                    on_step=tracker.step,
+                    task_label=_CLOSE_PROFILE_TASK_LABEL,
+                )
+                if blocker and blocker[0] == "captcha":
+                    raise PaymentsManualVerificationError(
+                        blocker[1],
+                        error_code=ErrorCode.CAPTCHA_REQUIRED,
+                        current_url=_first_auth_display_url(page),
+                    )
+            tracker.step("读取当前支付资料", "info", "检测到待继续的关闭资料会话")
+            snapshot, authuser = _read_existing_settings_snapshot(page, authuser)
+            if snapshot is None:
+                tracker.step(
+                    "检查支付资料",
+                    "ok",
+                    "保留已打开的关闭资料/验证页面，直接续跑",
+                )
+            else:
+                extra["previous_country"] = snapshot.country_code
+                extra["previous_profile_id"] = snapshot.profile_id
+        else:
+            if (
+                _is_on_payments_settings(page)
+                and not _has_signin_window_modal(page)
+                and not _has_visible_payments_modal_dialog(page)
+            ):
+                _close_orphaned_accounts_tabs(page)
+            tracker.step("读取当前支付资料", "info", "payments.google.com")
+            snapshot, authuser = _settings_snapshot_for(
+                page,
+                pwd,
+                totp_secret,
+                authuser,
+                cancel_token,
+                email=email,
+                on_step=tracker.step,
+                task_label=_CLOSE_PROFILE_TASK_LABEL,
+                resume_label=_CLOSE_PROFILE_RESUME_LABEL,
+            )
+            extra["previous_country"] = snapshot.country_code
+            extra["previous_profile_id"] = snapshot.profile_id
+
+        if snapshot is not None and not snapshot.has_profile:
+            tracker.step("检查支付资料", "skip", "当前没有可关闭的 Payments profile")
+            extra.update(profile_closed=True, noop=True, remote_closed=True)
+            check_active_cancel(cancel_token)
+            try:
+                _record_close_profile_result(account_id)
+            except CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("[payments] 关闭支付资料后写回本地状态失败: %s", exc)
+                extra["local_state_synced"] = False
+                return tracker.result(
+                    False,
+                    f"Google Payments 已无支付资料，但本地状态写回失败: {exc}",
+                    step="state_sync_failed",
+                    extra=extra,
+                )
+            extra["local_state_synced"] = True
+            return tracker.result(
+                True,
+                "当前没有可关闭的支付资料",
+                step="already_closed",
+                extra=extra,
+            )
+
+        if snapshot is not None:
+            tracker.step(
+                "检查支付资料",
+                "ok",
+                f"{snapshot.country_name or snapshot.country_code or '未知地区'}"
+                f"{f' · {snapshot.profile_id}' if snapshot.profile_id else ''}",
+            )
+
+        check_active_cancel(cancel_token)
+        tracker.step("关闭支付资料", "info")
+        authuser, close_status = _close_old_profile(
+            page,
+            pwd,
+            totp_secret,
+            authuser=authuser,
+            cancel_token=cancel_token,
+            tracker=tracker,
+            email=email,
+            task_label=_CLOSE_PROFILE_TASK_LABEL,
+            resume_label=_CLOSE_PROFILE_RESUME_LABEL,
+        )
+        extra["close_status_code"] = close_status
+        if close_status is None:
+            tracker.step("确认支付资料状态", "skip", "当前已无 Payments profile")
+        else:
+            tracker.step("支付资料关闭请求已提交", "ok", f"HTTP {close_status}")
+
+        final_closed = close_status is None
+        final_snapshot: PaymentsSettingsSnapshot | None = None
+        if not final_closed:
+            for attempt in range(1, _CLOSE_PROFILE_VERIFY_ATTEMPTS + 1):
+                check_active_cancel(cancel_token)
+                if attempt > 1:
+                    tracker.step(
+                        "等待支付资料关闭生效",
+                        "info",
+                        f"第 {attempt}/{_CLOSE_PROFILE_VERIFY_ATTEMPTS} 次复核",
+                    )
+                    if not _sleep_cancellable(
+                        _CLOSE_PROFILE_VERIFY_DELAY_SECONDS,
+                        cancel_token,
+                    ):
+                        raise CancelledError("操作已被用户取消")
+                final_snapshot, authuser = _settings_snapshot_for(
+                    page,
+                    pwd,
+                    totp_secret,
+                    authuser,
+                    cancel_token,
+                    email=email,
+                    on_step=tracker.step,
+                    task_label=_CLOSE_PROFILE_TASK_LABEL,
+                    resume_label=_CLOSE_PROFILE_RESUME_LABEL,
+                )
+                if not final_snapshot.has_profile:
+                    final_closed = True
+                    break
+
+        if not final_closed:
+            remaining = final_snapshot.raw_text if final_snapshot is not None else ""
+            detail = re.sub(r"\s+", " ", remaining).strip()[:160]
+            message = (
+                "关闭请求已提交，但 Settings 仍显示存在 Payments profile，"
+                "还没有确认关闭成功"
+            )
+            if detail:
+                message = f"{message}：{detail}"
+            return tracker.result(
+                False,
+                message,
+                step="verify_failed",
+                extra=extra,
+            )
+
+        tracker.step("复核支付资料状态", "ok", "已确认当前账号没有 Payments profile")
+        was_already_closed = close_status is None
+        extra.update(
+            profile_closed=True,
+            noop=was_already_closed,
+            remote_closed=True,
+        )
+        check_active_cancel(cancel_token)
+        try:
+            _record_close_profile_result(account_id)
+        except CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[payments] 关闭支付资料后写回本地状态失败: %s", exc)
+            extra["local_state_synced"] = False
+            return tracker.result(
+                False,
+                f"Google 支付资料已关闭，但本地状态写回失败: {exc}",
+                step="state_sync_failed",
+                extra=extra,
+            )
+        extra["local_state_synced"] = True
+        return tracker.result(
+            True,
+            "当前没有可关闭的支付资料" if was_already_closed else "支付资料已关闭",
+            step="already_closed" if was_already_closed else "verified",
+            extra=extra,
+        )
+    except CancelledError:
+        raise
+    except PaymentsPageStateError as exc:
+        result = tracker.result(
+            False,
+            f"关闭支付资料失败: {exc}",
+            step="page_state",
+            extra=extra,
+        )
+        check_active_cancel(cancel_token)
+        return result
+    except PaymentsManualVerificationError as exc:
+        current_url = exc.current_url or _first_auth_display_url(page)
+        extra.update(
+            needs_manual=True,
+            current_url=current_url,
+            resume_action=ACTION_PAYMENTS_CLOSE_PROFILE,
+        )
+        return tracker.result(
+            False,
+            str(exc),
+            step="captcha",
+            extra=extra,
+            error_code=exc.error_code,
+        )
+    except PaymentsProtocolError as exc:
+        return tracker.result(
+            False,
+            str(exc),
+            step="protocol",
+            extra=extra,
+        )
+    except Exception as exc:
+        logger.exception("[payments] 关闭支付资料异常")
+        return tracker.result(
+            False,
+            f"关闭支付资料异常: {exc}",
+            step="error",
+            extra=extra,
+        )
+
+
+__all__ = ["change_payments_country_sync", "close_payments_profile_sync"]

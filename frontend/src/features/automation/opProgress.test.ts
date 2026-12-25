@@ -20,6 +20,7 @@ describe('getOperationLabel', () => {
   it('把常见 op_key 翻译成中文', () => {
     expect(getOperationLabel('login')).toBe('登录')
     expect(getOperationLabel('payments-country')).toBe('改美区')
+    expect(getOperationLabel('payments-close-profile')).toBe('关闭支付资料')
     expect(getOperationLabel('family-share-one')).toBe('共享 Google One')
     expect(getOperationLabel('change-password')).toBe('修改密码')
     expect(getOperationLabel('rebind-2fa')).toBe('换绑 2FA')

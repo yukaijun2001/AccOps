@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 FLOW_LABELS: dict[str, str] = {
     "payments_country": "改美区流程",
+    "payments_close_profile": "关闭支付资料流程",
     "password_change": "修改密码流程",
     "totp_rebind": "换绑 2FA 流程",
     "device_signout": "登出其他设备流程",
@@ -60,6 +61,7 @@ STAGE_LABELS: dict[str, str] = {
 
 _FLOW_TO_RECOMMENDED_ACTION: dict[str, str] = {
     "payments_country": "payments-country",
+    "payments_close_profile": "payments-close-profile",
     "password_change": "password-change",
     "totp_rebind": "rebind-2fa",
     "device_signout": "signout-others",
@@ -70,6 +72,8 @@ _FLOW_TO_RECOMMENDED_ACTION: dict[str, str] = {
 _ACTION_TO_FLOW: dict[str, str] = {
     "payments-country": "payments_country",
     "payments_country": "payments_country",
+    "payments-close-profile": "payments_close_profile",
+    "payments_close_profile": "payments_close_profile",
     "change-password": "password_change",
     "password-change": "password_change",
     "password_change": "password_change",
@@ -88,6 +92,7 @@ _ACTION_TO_FLOW: dict[str, str] = {
 
 _ACTION_RESUME_LABELS: dict[str, str] = {
     "payments-country": "我已完成验证，继续改美区",
+    "payments-close-profile": "我已完成验证，继续关闭支付资料",
     "password-change": "我已完成验证，继续改密",
     "rebind-2fa": "我已完成验证，继续换绑 2FA",
     "signout-others": "我已完成验证，继续登出其他设备",
@@ -321,6 +326,11 @@ def classify_tab_state(tab: PageTabSnapshot, *, last_action: str = "") -> TabCla
     clean_url = sanitize_url_for_display(raw_url)
     title = (tab.title or "").strip()
     fallback_flow = _ACTION_TO_FLOW.get((last_action or "").strip().lower(), "")
+    payments_flow = (
+        "payments_close_profile"
+        if fallback_flow == "payments_close_profile"
+        else "payments_country"
+    )
 
     if _is_blank_url(raw_url):
         return TabClassification(
@@ -335,6 +345,11 @@ def classify_tab_state(tab: PageTabSnapshot, *, last_action: str = "") -> TabCla
 
     host, path, query = _parse_url_parts(raw_url)
     continue_flow = _extract_continue_flow(query)
+    # 关闭支付资料与改美区共用 Payments 重验证/设置页；当最近动作明确是
+    # 关闭支付资料时，continue 回调里的 payments 页面仍应归到关闭流程，
+    # 否则远程桌面会错误推荐「继续改美区」。
+    if payments_flow == "payments_close_profile" and continue_flow == "payments_country":
+        continue_flow = payments_flow
     is_oauth_path = "/o/oauth2/" in path or "/signin/oauth" in path or "oauthchooseaccount" in path
 
     # 1. accounts.google.com（登录 / 重验证 / OAuth 入口）
@@ -343,12 +358,12 @@ def classify_tab_state(tab: PageTabSnapshot, *, last_action: str = "") -> TabCla
         if not inferred_flow and is_oauth_path:
             inferred_flow = "oauth"
         if not inferred_flow and ("rart" in query or "/reauth" in path):
-            if fallback_flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout"):
+            if fallback_flow in ("payments_country", "payments_close_profile", "password_change", "oauth", "totp_rebind", "device_signout"):
                 inferred_flow = fallback_flow
         if not inferred_flow:
             inferred_flow = (
                 fallback_flow
-                if fallback_flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout")
+                if fallback_flow in ("payments_country", "payments_close_profile", "password_change", "oauth", "totp_rebind", "device_signout")
                 else "login"
             )
 
@@ -462,7 +477,7 @@ def classify_tab_state(tab: PageTabSnapshot, *, last_action: str = "") -> TabCla
             continue_flow=continue_flow,
         )
 
-    # 2. payments.google.com / pay.google.com（改美区）
+    # 2. payments.google.com / pay.google.com（改美区 / 关闭支付资料）
     if host in ("payments.google.com", "pay.google.com") or host.endswith(".payments.google.com"):
         if "reauthprompt" in path or "/gp/w/rl" in path:
             stage = "payments_reauth"
@@ -478,19 +493,19 @@ def classify_tab_state(tab: PageTabSnapshot, *, last_action: str = "") -> TabCla
             tab_id=tab.tab_id,
             url=clean_url,
             title=title,
-            flow="payments_country",
+            flow=payments_flow,
             stage=stage,
             needs_manual=False,
             can_auto_resume=True,
         )
 
-    # 3. ads.google.com（改美区前置撤销广告订阅）
+    # 3. ads.google.com（改美区/关闭支付资料前置撤销广告订阅）
     if host == "ads.google.com" or host.endswith(".ads.google.com"):
         return TabClassification(
             tab_id=tab.tab_id,
             url=clean_url,
             title=title,
-            flow="payments_country",
+            flow=payments_flow,
             stage="ads_cancel",
             needs_manual=False,
             can_auto_resume=True,
@@ -655,7 +670,7 @@ def select_primary_tab(
         classified = classify_tab_state(tab, last_action=last_action)
         score = (
             _STAGE_PRIORITY.get(classified.stage, 10),
-            1 if classified.flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout") else 0,
+            1 if classified.flow in ("payments_country", "payments_close_profile", "password_change", "oauth", "totp_rebind", "device_signout") else 0,
         )
         if score > best_score:
             best_score = score
@@ -758,7 +773,7 @@ def classify_browser_tabs(
         classified,
         key=lambda item: (
             _STAGE_PRIORITY.get(item.stage, 10),
-            1 if item.flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout") else 0,
+            1 if item.flow in ("payments_country", "payments_close_profile", "password_change", "oauth", "totp_rebind", "device_signout") else 0,
         ),
     )
 
@@ -766,14 +781,14 @@ def classify_browser_tabs(
     overall_flow = primary.flow
     if overall_flow in ("login", "unknown", "idle"):
         for item in classified:
-            if item.flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout"):
+            if item.flow in ("payments_country", "payments_close_profile", "password_change", "oauth", "totp_rebind", "device_signout"):
                 overall_flow = item.flow
                 break
 
     recommended_action = _FLOW_TO_RECOMMENDED_ACTION.get(overall_flow)
     if not recommended_action and overall_flow == "logged_in":
         fallback_flow = _ACTION_TO_FLOW.get((last_action or "").strip().lower(), "")
-        if fallback_flow in ("payments_country", "password_change", "oauth", "totp_rebind", "device_signout"):
+        if fallback_flow in ("payments_country", "payments_close_profile", "password_change", "oauth", "totp_rebind", "device_signout"):
             recommended_action = _FLOW_TO_RECOMMENDED_ACTION.get(fallback_flow)
         else:
             recommended_action = "login"

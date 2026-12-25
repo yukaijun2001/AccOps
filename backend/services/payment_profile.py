@@ -8,7 +8,8 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from models.database import get_db_session
-from models.orm import PaymentProfile
+from models.orm import Account, PaymentProfile
+from services.region import REGION_NONE, REGION_SOURCE_VERIFIED
 
 CONFIG_FIELDS = (
     "country",
@@ -233,3 +234,31 @@ def record_payment_profile_result(
             provider_error_code=provider_error_code,
             verified_at=verified_at,
         )
+
+
+def mark_payment_profile_closed(
+    account_id: int,
+    *,
+    closed_at: datetime | None = None,
+) -> bool:
+    """原子写回关闭结果：profile 置为 closed，账号地区置为 NONE。"""
+    with get_db_session() as db:
+        account = db.get(Account, account_id)
+        if account is None:
+            return False
+        profile = get_payment_profile(db, account_id)
+        now = closed_at or datetime.now(UTC)
+        if profile is not None:
+            profile.status = "closed"
+            profile.payments_profile_id = ""
+            profile.payment_method_rejected = False
+            profile.provider_error_code = ""
+            profile.verified_at = now
+            profile.updated_at = now
+        account.region_code = REGION_NONE
+        account.region_source = REGION_SOURCE_VERIFIED
+        account.region_profile_id = ""
+        account.region_verified_at = now
+        account.updated_at = now
+        db.commit()
+        return True

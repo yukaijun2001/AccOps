@@ -9,6 +9,7 @@ import {
 export const ACCOUNT_OP_LABELS: Record<string, string> = {
   login: '登录',
   'payments-country': '改美区',
+  'payments-close-profile': '关闭支付资料',
   oauth: 'OAuth 授权',
   'phone-verify': '手机验证',
   'change-password': '修改密码',

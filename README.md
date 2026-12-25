@@ -67,6 +67,10 @@
 - 主号自动排除，仅同步子号；冲突策略默认覆盖
 - 系统设置页提供 Base URL / API Key 配置和连接测试
 
+### 人机验证自动打码
+- 系统设置页可开启 noCaptcha 并配置 `User-Token`，自动处理登录、改密、2FA 换绑、改美区与登出设备流程中的 Google reCAPTCHA
+- 默认关闭；关闭、缺少凭据或打码失败时保持原流程，保留浏览器并回退远程桌面人工接管
+
 ### 其他
 - **并行操作** — 多个账号可同时执行自动化任务，互不干扰
 - **实时反馈** — WebSocket 推送步骤进度，调试模式下截图 + 页面源码
@@ -198,6 +202,8 @@ docker compose logs -f --tail=100 backend frontend postgres
 | `default_sms_provider_id` | 默认接码提供商 |
 | `cliproxy_base_url` | CLIProxyAPI 部署地址（含 `https://`，不带尾斜杠） |
 | `cliproxy_api_key` | CLIProxyAPI Bearer 认证密钥 |
+| `nocaptcha_enabled` | noCaptcha 人机验证自动打码开关（默认关闭） |
+| `nocaptcha_api_key` | noCaptcha User-Token |
 
 ## Architecture
 

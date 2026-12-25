@@ -54,6 +54,7 @@ from services.page_wait import (
     wait_page_stable,
 )
 from services.password_generator import validate_new_password
+from services.recaptcha_solver import solve_recaptcha_if_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -752,6 +753,7 @@ def _ensure_at_password_form(
     nav_retries = 0
     manual_blocker_since: float | None = None
     manual_blocker_code: str = ""
+    captcha_solve_attempted = False
 
     while time.monotonic() < deadline:
         if cancel_token:
@@ -913,6 +915,20 @@ def _ensure_at_password_form(
                 "captcha_required",
                 "login_rejected",
             }:
+                if diagnosed.error_code == "captcha_required" and not captcha_solve_attempted:
+                    captcha_solve_attempted = True
+                    if solve_recaptcha_if_enabled(
+                        page,
+                        task_label="修改密码",
+                        on_step=tracker.step,
+                        cancel_token=cancel_token,
+                    ):
+                        deadline = max(deadline, time.monotonic() + 30.0)
+                        manual_blocker_since = None
+                        manual_blocker_code = ""
+                        wait_page_stable(page, timeout=5)
+                        _sleep_cancellable(0.3, cancel_token)
+                        continue
                 return tracker.result(
                     False,
                     diagnosed.reason,

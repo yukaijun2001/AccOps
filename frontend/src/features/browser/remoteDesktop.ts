@@ -9,6 +9,7 @@ import type { BrowserPageState } from '@/api/browser'
 export type RemoteDesktopResumeAction =
   | 'login'
   | 'payments-country'
+  | 'payments-close-profile'
   | 'password-change'
   | 'oauth'
   | 'rebind-2fa'
@@ -30,6 +31,7 @@ export interface RemoteDesktopTarget {
 const RESUME_ACTION_LABELS: Record<RemoteDesktopResumeAction, string> = {
   login: '我已完成验证，继续登录',
   'payments-country': '我已完成验证，继续改美区',
+  'payments-close-profile': '我已完成验证，继续关闭支付资料',
   'password-change': '我已完成验证，继续改密',
   oauth: '我已完成验证，继续 OAuth',
   'rebind-2fa': '我已完成验证，继续换绑 2FA',
@@ -56,6 +58,7 @@ export function isResumeAction(value: string | null | undefined): value is Remot
   return (
     value === 'login' ||
     value === 'payments-country' ||
+    value === 'payments-close-profile' ||
     value === 'password-change' ||
     value === 'oauth' ||
     value === 'rebind-2fa' ||
@@ -68,6 +71,13 @@ export function mapOpKeyToResumeAction(
 ): RemoteDesktopResumeAction | undefined {
   const key = (opKey || '').trim().toLowerCase()
   if (key === 'payments-country' || key === 'payments_country') return 'payments-country'
+  if (
+    key === 'payments-close-profile' ||
+    key === 'payments_close_profile' ||
+    key === 'paymentscloseprofile'
+  ) {
+    return 'payments-close-profile'
+  }
   if (key === 'change-password' || key === 'password-change' || key === 'password_change') {
     return 'password-change'
   }
@@ -83,6 +93,16 @@ export function resolveEffectiveResumeAction(
   pageState?: BrowserPageState | null,
 ): RemoteDesktopResumeAction {
   if (pageState?.running) {
+    const lastAction = (pageState.last_action || '').trim().toLowerCase()
+    if (
+      pageState.recommended_action === 'payments-close-profile' ||
+      lastAction === 'payments-close-profile' ||
+      lastAction === 'payments_close_profile' ||
+      pageState.flow === 'payments_close_profile' ||
+      pageState.flow === 'payments-close-profile'
+    ) {
+      return 'payments-close-profile'
+    }
     if (pageState.flow === 'payments_country') return 'payments-country'
     if (pageState.flow === 'password_change') return 'password-change'
     if (pageState.flow === 'oauth') return 'oauth'
@@ -92,6 +112,7 @@ export function resolveEffectiveResumeAction(
 
   if (
     target?.resumeAction === 'payments-country' ||
+    target?.resumeAction === 'payments-close-profile' ||
     target?.resumeAction === 'password-change' ||
     target?.resumeAction === 'oauth' ||
     target?.resumeAction === 'rebind-2fa' ||
@@ -124,6 +145,9 @@ export function resolveShortResumeLabel(
   isManualResume: boolean,
 ): string {
   if (action === 'payments-country') return isManualResume ? '继续改美区' : '重试改美区'
+  if (action === 'payments-close-profile') {
+    return isManualResume ? '继续关闭支付资料' : '重试关闭支付资料'
+  }
   if (action === 'password-change') return isManualResume ? '继续改密' : '重试改密'
   if (action === 'oauth') return isManualResume ? '继续 OAuth' : '重试 OAuth'
   if (action === 'rebind-2fa') return isManualResume ? '继续换绑 2FA' : '重试换绑 2FA'

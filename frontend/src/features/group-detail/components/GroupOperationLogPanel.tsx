@@ -160,6 +160,7 @@ export function GroupOperationLogPanel({
     (needsManual ||
       opState?.lastOpKey === 'login' ||
       opState?.lastOpKey === 'payments-country' ||
+      opState?.lastOpKey === 'payments-close-profile' ||
       opState?.lastOpKey === 'oauth' ||
       opState?.lastOpKey === 'rebind-2fa' ||
       opState?.lastOpKey === 'signout-others' ||

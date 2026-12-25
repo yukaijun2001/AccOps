@@ -64,6 +64,7 @@ from services.page_wait import (
     safe_url,
     wait_page_stable,
 )
+from services.recaptcha_solver import solve_recaptcha_if_enabled
 from services.system_resources import (
     CHROMIUM_OOM_SCORE_ADJ,
     get_memory_snapshot,
@@ -277,6 +278,13 @@ def build_chromium_options(
     co.set_argument("--disable-blink-features=AutomationControlled")
     co.set_argument(f"--window-size={win_width},{win_height}")
     co.set_argument("--window-position=0,0")
+    # 关闭 Chrome 自带的「登录 Chrome」(DICE 账号一致性)。
+    # Google 登录响应可能带 no_authorization_code（OAuth outage in Dice），
+    # Chrome 端因此拿不到 refresh token、被判定为「未登录 Chrome」；下次启动时
+    # AccountReconcilor 会把网页端 Google 会话登出（SID 等 cookie 被置为 EXPIRED），
+    # 导致「改密码后再改 2FA / 登出设备」每次都要重新登录。
+    # 关闭后只保留网页登录态，可跨浏览器重启复用，一次登录即可。
+    co.set_argument("--allow-browser-signin=false")
     for arg in _LOW_OVERHEAD_ARGS:
         co.set_argument(arg)
 
@@ -568,6 +576,8 @@ _MYACCOUNT_INTERSTITIAL_PATH_MARKERS = (
     "/interstitials/",
     "/signin/v2/",
 )
+_MYACCOUNT_IDENTITY_WAIT_SECONDS = 5.0
+_MYACCOUNT_IDENTITY_POLL_SECONDS = 0.4
 
 
 def _is_myaccount_interstitial_url(url: str) -> bool:
@@ -582,6 +592,51 @@ def _is_myaccount_interstitial_url(url: str) -> bool:
     # 仅查看真实 path；Selfie/Verification 页面常把 accounts.google.com/ServiceLogin
     # 放在 next 查询参数里，绝不能因此把 accounts.google.com 的账号选择页误判成引导页。
     return "/servicelogin" in path
+
+
+def _is_myaccount_authenticated_url(url: str) -> bool:
+    """判断 URL 是否为可展示已登录账号身份的 myaccount 页面。"""
+    url_lower = (url or "").casefold()
+    host, path = _url_host_path(url_lower)
+    return (
+        host == "myaccount.google.com"
+        and not _is_myaccount_interstitial_url(url_lower)
+        and "account/about" not in path
+        and ("/signinoptions/" in path or "signin" not in path)
+        and "sessionexpired" not in path
+    )
+
+
+def _wait_for_myaccount_identity(
+    page,
+    email: str,
+    *,
+    timeout: float | None = None,
+    poll_interval: float = _MYACCOUNT_IDENTITY_POLL_SECONDS,
+    cancel_token=None,
+) -> tuple[str, str]:
+    """等待 myaccount 页面异步渲染目标邮箱，避免将加载中误判成其他账号。
+
+    页面仍停在正常 myaccount URL 时持续轮询；一旦目标邮箱出现立即返回，
+    若页面已转到登录/引导/非 myaccount 页面则提前退出，交给原流程判断。
+    """
+    identity_candidates = _email_identity_candidates(email)
+    wait_seconds = _MYACCOUNT_IDENTITY_WAIT_SECONDS if timeout is None else timeout
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+
+    while True:
+        check_active_cancel(cancel_token)
+        url, html, _ = _page_text_snapshot(page)
+        if not _is_myaccount_authenticated_url(url):
+            return url, html
+        html_lower = html.casefold()
+        if any(candidate in html_lower for candidate in identity_candidates):
+            return url, html
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return url, html
+        sleep_active_cancel(min(max(0.05, poll_interval), remaining), cancel_token)
 
 
 def _wait_for_login_success(page, email: str, timeout: float = 20.0,
@@ -685,33 +740,266 @@ def _wait_for_login_success(page, email: str, timeout: float = 20.0,
 
 
 _LOGIN_SKIP_LABELS = (
+    # 中文
     "以后再说",
     "稍后再说",
-    "以後再說",
-    "稍後再說",
+    "稍后",
+    "暂不",
     "暂不设置",
     "现在不设置",
-    "暫不設定",
+    "以后",
     "跳过",
+    "不用了",
+    "以後再說",
+    "稍後再說",
+    "稍後",
+    "暫不",
+    "暫不設定",
+    "現在不設定",
     "跳過",
+    "不用了",
+    # English
     "Not now",
     "Maybe later",
     "Remind me later",
+    "Later",
     "Skip",
+    "Skip for now",
     "No thanks",
+    "No, thanks",
+    "Dismiss",
+    # Tiếng Việt
+    "Để sau",
+    "Để sau đã",
+    "Không phải bây giờ",
+    "Bỏ qua",
+    # 日本語
+    "後で",
+    "あとで",
+    "今はしない",
+    "スキップ",
+    # 한국어
+    "나중에",
+    "지금은 안 함",
+    "지금 안 함",
+    "건너뛰기",
+    # Bahasa Indonesia / Melayu
+    "Nanti saja",
+    "Tidak sekarang",
+    "Lewati",
+    "Kemudian",
+    "Bukan sekarang",
+    "Langkau",
+    # ไทย
+    "ไว้ทีหลัง",
+    "ไม่ใช่ตอนนี้",
+    "ข้าม",
+    # Türkçe
+    "Şimdi değil",
+    "Daha sonra",
+    "Atla",
+    # Русский / Українська
+    "Не сейчас",
+    "Позже",
+    "Пропустить",
+    "Не зараз",
+    "Пізніше",
+    "Пропустити",
+    # Deutsch
+    "Nicht jetzt",
+    "Später",
+    "Überspringen",
+    # Français
+    "Pas maintenant",
+    "Plus tard",
+    "Ignorer",
+    # Español
+    "Ahora no",
+    "Más tarde",
+    "Omitir",
+    # Português
+    "Agora não",
+    "Mais tarde",
+    "Pular",
+    # Italiano
+    "Non ora",
+    "Più tardi",
+    "Salta",
+    # Nederlands
+    "Niet nu",
+    "Overslaan",
+    # Polski
+    "Nie teraz",
+    "Później",
+    "Pomiń",
+    # Čeština / Slovenčina
+    "Teď ne",
+    "Později",
+    "Přeskočit",
+    "Teraz nie",
+    "Neskôr",
+    "Preskočiť",
+    # Română
+    "Nu acum",
+    "Mai târziu",
+    "Omite",
+    # Magyar
+    "Most nem",
+    "Később",
+    "Kihagyás",
+    # Svenska / Dansk / Norsk / Suomi
+    "Inte nu",
+    "Senare",
+    "Hoppa över",
+    "Ikke nu",
+    "Senere",
+    "Spring over",
+    "Ikke nå",
+    "Hopp over",
+    "Ei nyt",
+    "Myöhemmin",
+    "Ohita",
+    # Ελληνικά
+    "Όχι τώρα",
+    "Αργότερα",
+    "Παράλειψη",
+    # Български / Hrvatski / Srpski
+    "Не сега",
+    "По-късно",
+    "Пропусни",
+    "Ne sada",
+    "Kasnije",
+    "Preskoči",
+    "Не сада",
+    "Касније",
+    # Lietuvių / Latviešu / Eesti
+    "Ne dabar",
+    "Vėliau",
+    "Praleisti",
+    "Ne tagad",
+    "Vēlāk",
+    "Izlaist",
+    "Mitte praegu",
+    "Hiljem",
+    "Jäta vahele",
+    # हिन्दी
+    "अभी नहीं",
+    "बाद में",
+    "छोड़ें",
+    # العربية / فارسی / עברית
+    "ليس الآن",
+    "لاحقًا",
+    "لاحقا",
+    "تخطي",
+    "الان نه",
+    "بعداً",
+    "بعدا",
+    "לא עכשיו",
+    "מאוחר יותר",
+    "דלג",
+    # Filipino / Kiswahili
+    "Mamaya na",
+    "Huwag muna",
+    "Laktawan",
+    "Si sasa",
+    "Baadaye",
+    "Ruka",
+    # Català
+    "Ara no",
+    "Més tard",
+    "Omet",
 )
+
+
+def _is_google_skip_structural_url(url: str) -> bool:
+    """是否为 myaccount 登录后引导/验证页 —— 未知语言时可用结构特征兜底识别「跳过」按钮。"""
+    host, path = _url_host_path(url)
+    if host != "myaccount.google.com":
+        return False
+    if any(marker in path for marker in ("/verification/", "/interstitials/")):
+        return True
+    return path == "/intro" or path.startswith("/intro/")
+
+
+def _parse_skip_click_result(raw: str) -> dict[str, Any] | None:
+    """解析跳过按钮扫描脚本返回的 JSON（{text, x, y}）；旧式纯文本返回 None。"""
+    raw = (raw or "").strip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return None
+    parsed: dict[str, Any] = {"text": text, "x": None, "y": None}
+    try:
+        parsed["x"] = float(data.get("x"))
+        parsed["y"] = float(data.get("y"))
+    except (TypeError, ValueError):
+        parsed["x"] = parsed["y"] = None
+    return parsed
+
+
+def _dispatch_real_mouse_click(page, x: float, y: float) -> bool:
+    """通过 CDP 在视口坐标 (x, y) 发送真实鼠标点击。
+
+    Google Wiz/Material 按钮会忽略脚本合成的 el.click()（isTrusted=false），
+    必须走 Input.dispatchMouseEvent 才能得到和真人点击一致的结果。
+    """
+    run_cdp = getattr(page, "run_cdp", None)
+    if not callable(run_cdp):
+        return False
+    try:
+        run_cdp("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+        run_cdp(
+            "Input.dispatchMouseEvent",
+            type="mousePressed",
+            x=x,
+            y=y,
+            button="left",
+            clickCount=1,
+        )
+        run_cdp(
+            "Input.dispatchMouseEvent",
+            type="mouseReleased",
+            x=x,
+            y=y,
+            button="left",
+            clickCount=1,
+        )
+        return True
+    except CancelledError:
+        raise
+    except Exception:
+        return False
 
 
 def _click_login_skip(page) -> str:
     """点击登录后的可跳过提示，返回命中的按钮文字。
 
     单独用元素定位容易受页面刚刷新、按钮由 c-wiz 延迟挂载影响；这里用实时
-    DOM 扫描并按可见性过滤。Passkey 引导页使用 "以后再说" / "Not now"。
-    同时兼容 Google Material/Wiz 的 <div class="VfPpkd-LgbsSe" jsname="LgbsSe"> 按钮。
+    DOM 扫描并按可见性过滤。Passkey 引导页使用 "以后再说" / "Not now" /
+    "Để sau" 等多语言文案，并在 myaccount 引导页支持语言无关的按钮结构兜底。
+    点击优先走 CDP 真实鼠标事件（Google 按钮会忽略 JS 合成 click），
+    iframe 内或 CDP 不可用时退回 JS click。
     """
     labels = json.dumps(_LOGIN_SKIP_LABELS, ensure_ascii=False)
-    js = r"""
+    try:
+        current_url = safe_url(page) or ""
+    except CancelledError:
+        raise
+    except Exception:
+        current_url = ""
+    structural = "true" if _is_google_skip_structural_url(current_url) else "false"
+
+    js_template = r"""
     return (function(labels) {
+      var trustedClick = __ACC_SKIP_TRUSTED__;
+      var allowStructural = __ACC_SKIP_STRUCTURAL__;
       var wanted = labels.map(function(value) {
         return String(value).trim().toLowerCase();
       });
@@ -740,6 +1028,33 @@ def _click_login_skip(page) -> str:
         } catch (e) {}
         el.click();
       }
+      function centerOf(el) {
+        try {
+          if (el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' });
+        } catch (e) {}
+        var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!rect || !rect.width || !rect.height) return null;
+        var x = rect.left + rect.width / 2;
+        var y = rect.top + rect.height / 2;
+        if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return null;
+        return { x: x, y: y };
+      }
+      function finish(el, text) {
+        if (trustedClick) {
+          var pos = centerOf(el);
+          return JSON.stringify({ text: text, x: pos ? pos.x : null, y: pos ? pos.y : null });
+        }
+        triggerClick(el);
+        return JSON.stringify({ text: text, x: null, y: null });
+      }
+      function isPrimary(el) {
+        try {
+          if (el.classList && (el.classList.contains('k8QpJ') || el.classList.contains('nCP5yc'))) return true;
+          return !!(el.querySelector && el.querySelector('.VfPpkd-LgbsSe.k8QpJ, .VfPpkd-LgbsSe.nCP5yc'));
+        } catch (e) {
+          return false;
+        }
+      }
       var selectorGroups = [
         'button, a, [role="button"], [role="link"], [jsname][role="link"], [jsname="LgbsSe"], .VfPpkd-LgbsSe',
         '[jsaction*="click:"]'
@@ -758,16 +1073,79 @@ def _click_login_skip(page) -> str:
           }
         }
         if (matched) {
-          var matchedText = normalizedText(matched);
-          triggerClick(matched);
-          return matchedText;
+          return finish(matched, normalizedText(matched));
+        }
+      }
+      if (allowStructural) {
+        // 语言无关兜底：Google 引导页底部操作栏（jsname=DH6Rkf）通常是
+        // 一个主操作按钮（Continue，Material 填充按钮 k8QpJ/nCP5yc）加一个次要按钮
+        // （Not now / Để sau / 以后再说 ...）。不依赖文案，选非主按钮。
+        var bar = document.querySelector('div[jsname="DH6Rkf"]');
+        if (bar) {
+          var clickNodes = bar.querySelectorAll('[jsaction*="click:"], button, [role="button"]');
+          var items = [];
+          var indexByText = {};
+          for (var k = 0; k < clickNodes.length; k++) {
+            var cand = clickNodes[k];
+            if (!isVisible(cand)) continue;
+            var label = normalizedText(cand);
+            if (!label || label.length > 40) continue;
+            var key = label.toLowerCase();
+            if (!(key in indexByText)) {
+              indexByText[key] = items.length;
+              items.push({ el: cand, text: label, primary: isPrimary(cand) });
+            } else if (isPrimary(cand)) {
+              items[indexByText[key]].primary = true;
+            }
+          }
+          var primaryCount = 0;
+          for (var p = 0; p < items.length; p++) {
+            if (items[p].primary) primaryCount++;
+          }
+          if (items.length >= 2 && primaryCount === 1) {
+            for (var q = 0; q < items.length; q++) {
+              if (!items[q].primary) {
+                return finish(items[q].el, items[q].text);
+              }
+            }
+          }
         }
       }
       return '';
     })(__ACC_LOGIN_SKIP_LABELS__)
-    """.replace("__ACC_LOGIN_SKIP_LABELS__", labels)
+    """
+    js_template = (
+        js_template.replace("__ACC_LOGIN_SKIP_LABELS__", labels)
+        .replace("__ACC_SKIP_STRUCTURAL__", structural)
+    )
+    js_trusted = js_template.replace("__ACC_SKIP_TRUSTED__", "true")
+    js_legacy = js_template.replace("__ACC_SKIP_TRUSTED__", "false")
 
-    surfaces = [page]
+    def _run_js(surface, script: str) -> str:
+        try:
+            return str(surface.run_js(script) or "").strip()
+        except CancelledError:
+            raise
+        except Exception:
+            return ""
+
+    check_active_cancel()
+    raw = _run_js(page, js_trusted)
+    if raw:
+        parsed = _parse_skip_click_result(raw)
+        if parsed is None:
+            # 兼容返回纯文本的实现/测试桩
+            return raw
+        if parsed["x"] is not None and _dispatch_real_mouse_click(page, parsed["x"], parsed["y"]):
+            return parsed["text"]
+        # 坐标不可用或 CDP 不可用时，退回 JS 合成点击
+        legacy_raw = _run_js(page, js_legacy)
+        legacy = _parse_skip_click_result(legacy_raw)
+        if legacy is not None:
+            return legacy["text"]
+        return parsed["text"]
+
+    surfaces = []
     try:
         surfaces.extend(page.get_frames() or [])
     except CancelledError:
@@ -776,14 +1154,13 @@ def _click_login_skip(page) -> str:
         pass
     for surface in surfaces:
         check_active_cancel()
-        try:
-            clicked = str(surface.run_js(js) or "").strip()
-            if clicked:
-                return clicked
-        except CancelledError:
-            raise
-        except Exception:
+        frame_raw = _run_js(surface, js_legacy)
+        if not frame_raw:
             continue
+        parsed = _parse_skip_click_result(frame_raw)
+        if parsed is None:
+            return frame_raw
+        return parsed["text"]
     return ""
 
 
@@ -2801,6 +3178,7 @@ def _wait_for_password_or_blocker(
     has_totp: bool,
     timeout: float = 15.0,
     cancel_token=None,
+    on_step: Callable[[str, str, str], None] | None = None,
 ) -> tuple[str, LoginOutcome | None]:
     """邮箱提交后联合等待密码框出现，同时实时识别 reCAPTCHA/报错以便快速失败。
 
@@ -2808,6 +3186,7 @@ def _wait_for_password_or_blocker(
         ("password", None) | ("logged_in", None) | ("blocked", LoginOutcome) | ("timeout", None)
     """
     deadline = time.monotonic() + max(0.0, timeout)
+    captcha_solve_attempted = False
     while True:
         if cancel_token:
             cancel_token.check()
@@ -2825,6 +3204,18 @@ def _wait_for_password_or_blocker(
             phase="password",
         )
         if diagnosed is not None:
+            if diagnosed.error_code == "captcha_required" and not captcha_solve_attempted:
+                captcha_solve_attempted = True
+                if solve_recaptcha_if_enabled(
+                    page,
+                    task_label="登录",
+                    on_step=on_step,
+                    cancel_token=cancel_token,
+                ):
+                    deadline = max(deadline, time.monotonic() + 15.0)
+                    wait_page_stable(page, timeout=5)
+                    sleep_active_cancel(0.3, cancel_token)
+                    continue
             return "blocked", diagnosed
 
         if time.monotonic() >= deadline:
@@ -2866,6 +3257,7 @@ def _finish_login_with_diagnosis(
     last_skip_at = 0.0
     last_skip_url = ""
     skip_attempts_on_url = 0
+    captcha_solve_attempted = False
     manual_blocker_since: float | None = None
     manual_blocker: LoginOutcome | None = None
     has_totp = bool(totp_secret)
@@ -2892,6 +3284,18 @@ def _finish_login_with_diagnosis(
             "captcha_required",
             "login_rejected",
         }:
+            if pre_diagnosed.error_code == "captcha_required" and not captcha_solve_attempted:
+                captcha_solve_attempted = True
+                if solve_recaptcha_if_enabled(
+                    page,
+                    task_label="登录",
+                    on_step=_emit,
+                    cancel_token=cancel_token,
+                ):
+                    deadline = min(max_deadline, max(deadline, time.monotonic() + 25.0))
+                    wait_page_stable(page, timeout=5)
+                    sleep_active_cancel(0.3, cancel_token)
+                    continue
             if (
                 pre_diagnosed.error_code == "invalid_credentials"
                 and pre_diagnosed.step == "totp"
@@ -3105,6 +3509,40 @@ def login_with_detail(
         _emit("检查登录状态", "ok", "账号已登录")
         return LoginOutcome(success=True, reason=f"登录成功: {email}", url=_sanitize_url_for_display(cur_url))
 
+    # 浏览器可能停在上一次未处理完的人机验证页。开启 noCaptcha 时先自动打码；
+    # 关闭、配置缺失或打码失败时仍沿用下方原有的人工接管返回逻辑。
+    if _is_accounts_google_url(cur_url_lower) and (
+        "challenge/recaptcha" in cur_url_lower or "challenge/captcha" in cur_url_lower
+    ):
+        diagnosed = diagnose_google_login_state(
+            cur_url,
+            cur_html,
+            cur_text,
+            has_totp=has_totp,
+            phase="recaptcha",
+        )
+        if diagnosed is not None and diagnosed.error_code == "captcha_required":
+            if solve_recaptcha_if_enabled(
+                page,
+                task_label="登录",
+                on_step=_emit,
+                cancel_token=cancel_token,
+            ):
+                wait_page_stable(page, timeout=5)
+                sleep_active_cancel(0.3, cancel_token)
+                cur_url, cur_html, cur_text = _page_text_snapshot(page)
+                cur_url_lower = cur_url.casefold()
+                cur_html_lower = cur_html.casefold()
+                cur_text_lower = cur_text.casefold()
+                cur_has_identity = any(
+                    candidate in cur_html_lower or candidate in cur_text_lower
+                    for candidate in identity_candidates
+                )
+            else:
+                logger.warning("当前页面仍停在人机验证: %s", diagnosed.url)
+                _emit("人机验证拦截", "fail", diagnosed.reason)
+                return diagnosed
+
     resume_stage = ""
     login_entry_ready = False
     chooser_selected = False
@@ -3185,17 +3623,17 @@ def login_with_detail(
         # 1. 检测 user-data-dir 已有会话是否有效
         _emit("检查已有会话", "info", "myaccount.google.com")
         safe_navigate(page, with_google_hl("https://myaccount.google.com/"), min_wait=2.0)
-        url, html, _ = _page_text_snapshot(page)
+        # myaccount 的账号身份可能晚于首个 DOM 快照渲染；短轮询可避免把
+        # “加载中的已登录会话”误判成“其他账号”，进而多余地重走 /signin。
+        url, html = _wait_for_myaccount_identity(
+            page,
+            email,
+            cancel_token=cancel_token,
+        )
         url_lower = url.casefold()
         html_lower = html.casefold()
-        url_host, url_path = _url_host_path(url_lower)
-        if (
-            url_host == "myaccount.google.com"
-            and not _is_myaccount_interstitial_url(url_lower)
-            and "account/about" not in url_path
-            and ("/signinoptions/" in url_path or "signin" not in url_path)
-            and "sessionexpired" not in url_path
-        ):
+        _, url_path = _url_host_path(url_lower)
+        if _is_myaccount_authenticated_url(url_lower):
             if any(candidate in html_lower for candidate in identity_candidates):
                 logger.info("账号已登录 (session 有效), email=%s", email)
                 _emit("检查已有会话", "ok", "复用有效会话")
@@ -3327,6 +3765,7 @@ def login_with_detail(
             has_totp=has_totp,
             timeout=15.0,
             cancel_token=cancel_token,
+            on_step=_emit,
         )
         if wait_state == "logged_in":
             _emit("等待密码页", "ok", "账号已登录")

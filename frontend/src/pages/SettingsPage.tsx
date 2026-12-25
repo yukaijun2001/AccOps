@@ -30,6 +30,7 @@ import { getSettings, updateSettings, getSmsProviders, type Settings } from '@/a
 import { getCliproxyStatus } from '@/api/cliproxy';
 import type { SmsProviderConfig } from '@/api/sms';
 import BrowserPoolCard from '@/features/settings/BrowserPoolCard';
+import NoCaptchaCard from '@/features/settings/NoCaptchaCard';
 import StorageStatsCard from '@/features/settings/StorageStatsCard';
 
 const { Text, Paragraph } = Typography;
@@ -268,6 +269,12 @@ function SettingsPage() {
           />
         </div>
       </Card>
+
+      {/* 人机验证自动打码 */}
+      <NoCaptchaCard
+        settings={settings}
+        onSettingsUpdated={(updated) => setSettings(updated)}
+      />
 
       {/* 年龄认证 */}
       <Card

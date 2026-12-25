@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlencode
 
 import pytest
@@ -3276,3 +3277,424 @@ def test_change_country_cleans_orphaned_recaptcha_popup_before_settings_snapshot
     assert res.success is True
     assert res.step == "already_target"
     assert closed_tabs == ["tab-zombie"]
+
+
+def _settings_with_profile() -> PaymentsSettingsSnapshot:
+    return PaymentsSettingsSnapshot(
+        country_code="US",
+        country_name="United States",
+        profile_id="1111-2222-3333",
+        raw_text="Country/Region United States (US) Payments profile ID 1111-2222-3333",
+    )
+
+
+def _settings_without_profile() -> PaymentsSettingsSnapshot:
+    return PaymentsSettingsSnapshot(raw_text="No payments profile")
+
+
+def test_close_payments_profile_success_without_card_or_billing_flow(monkeypatch):
+    snapshots = iter([_settings_with_profile(), _settings_without_profile()])
+    close_calls: list[dict] = []
+    recorded: list[int | None] = []
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (next(snapshots), "0"),
+    )
+
+    def fake_close(*args, **kwargs):
+        close_calls.append(kwargs)
+        return "0", 200
+
+    monkeypatch.setattr(payments_ops, "_close_old_profile", fake_close)
+    monkeypatch.setattr(
+        payments_ops,
+        "_save_credit_card",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("关闭支付资料不得填写或提交银行卡")
+        ),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_open_instrument_manager",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("关闭支付资料不得进入银行卡管理页")
+        ),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_ensure_us_country",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("关闭支付资料不得切换国家")
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", recorded.append)
+
+    result = payments_ops.close_payments_profile_sync(
+        object(),
+        "secret-pwd",
+        account_id=18,
+        email="close@example.com",
+    )
+
+    assert result.success is True
+    assert result.step == "verified"
+    assert result.extra["profile_closed"] is True
+    assert result.extra["previous_country"] == "US"
+    assert result.extra["previous_profile_id"] == "1111-2222-3333"
+    assert len(close_calls) == 1
+    assert close_calls[0]["task_label"] == "关闭支付资料"
+    assert close_calls[0]["resume_label"] == "继续关闭支付资料"
+    assert recorded == [18]
+
+
+def test_close_payments_profile_is_idempotent_when_already_closed(monkeypatch):
+    recorded: list[int | None] = []
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (_settings_without_profile(), "0"),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_close_old_profile",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("已经无支付资料时不得再次点击关闭")
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", recorded.append)
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=9)
+
+    assert result.success is True
+    assert result.step == "already_closed"
+    assert result.extra["profile_closed"] is True
+    assert result.extra["noop"] is True
+    assert recorded == [9]
+
+
+def test_close_payments_profile_requires_final_settings_without_profile(monkeypatch):
+    snapshot_calls = 0
+    recorded: list[int | None] = []
+
+    def fake_settings(*args, **kwargs):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return _settings_with_profile(), "0"
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(payments_ops, "_settings_snapshot_for", fake_settings)
+    monkeypatch.setattr(payments_ops, "_close_old_profile", lambda *args, **kwargs: ("0", 200))
+    monkeypatch.setattr(payments_ops, "_sleep_cancellable", lambda *args, **kwargs: True)
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", recorded.append)
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=12)
+
+    assert result.success is False
+    assert result.step == "verify_failed"
+    assert result.extra["profile_closed"] is False
+    assert snapshot_calls == 4  # 初始检查 + 3 次复核
+    assert recorded == []
+
+
+def test_close_payments_profile_retries_settings_until_close_is_visible(monkeypatch):
+    snapshots = iter(
+        [
+            _settings_with_profile(),
+            _settings_with_profile(),
+            _settings_without_profile(),
+        ]
+    )
+    sleeps: list[float] = []
+    recorded: list[int | None] = []
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (next(snapshots), "0"),
+    )
+    monkeypatch.setattr(payments_ops, "_close_old_profile", lambda *args, **kwargs: ("0", 200))
+    monkeypatch.setattr(
+        payments_ops,
+        "_sleep_cancellable",
+        lambda seconds, *args, **kwargs: sleeps.append(seconds) or True,
+    )
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", recorded.append)
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=13)
+
+    assert result.success is True
+    assert result.step == "verified"
+    assert sleeps == [2.0]
+    assert recorded == [13]
+
+
+def test_close_payments_profile_login_failure_keeps_manual_resume_action(monkeypatch):
+    detections = iter([None, None])
+    login_calls: list[tuple] = []
+
+    monkeypatch.setattr(
+        payments_ops,
+        "_detect_active_close_profile_context",
+        lambda _page: next(detections),
+    )
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: False)
+
+    def fake_login(page, email, pwd, totp_secret, recovery_email, **kwargs):
+        login_calls.append((email, pwd, totp_secret, recovery_email, kwargs))
+        return SimpleNamespace(
+            success=False,
+            reason="请完成人机验证",
+            error_code="captcha_required",
+            step="login",
+            url="https://accounts.google.com/v3/signin/challenge/recaptcha",
+            needs_manual=True,
+        )
+
+    monkeypatch.setattr(payments_ops, "login_with_detail", fake_login)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("登录未完成时不得继续读取 Payments Settings")
+        ),
+    )
+
+    result = payments_ops.close_payments_profile_sync(
+        object(),
+        "secret-pwd",
+        account_id=14,
+        email="locked@example.com",
+    )
+
+    assert result.success is False
+    assert result.error_code == payments_ops.ErrorCode.CAPTCHA_REQUIRED
+    assert result.extra["needs_manual"] is True
+    assert result.extra["resume_action"] == "payments-close-profile"
+    assert login_calls[0][0] == "locked@example.com"
+
+
+def test_close_payments_profile_continues_after_cold_login_succeeds(monkeypatch):
+    detections = iter([None, None])
+    login_calls: list[tuple] = []
+    recorded: list[int | None] = []
+
+    monkeypatch.setattr(
+        payments_ops,
+        "_detect_active_close_profile_context",
+        lambda _page: next(detections),
+    )
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: False)
+
+    def fake_login(page, email, pwd, totp_secret, recovery_email, **kwargs):
+        login_calls.append((email, pwd, totp_secret, recovery_email))
+        return SimpleNamespace(
+            success=True,
+            reason="登录成功",
+            error_code="",
+            step="login",
+            url="https://payments.google.com/gp/w/home/settings",
+            needs_manual=False,
+        )
+
+    monkeypatch.setattr(payments_ops, "login_with_detail", fake_login)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (_settings_without_profile(), "0"),
+    )
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", recorded.append)
+
+    result = payments_ops.close_payments_profile_sync(
+        object(),
+        "secret-pwd",
+        totp_secret="JBSWY3DPEHPK3PXP",
+        recovery_email="recovery@example.com",
+        account_id=15,
+        email="cold@example.com",
+    )
+
+    assert result.success is True
+    assert result.step == "already_closed"
+    assert login_calls == [("cold@example.com", "secret-pwd", "JBSWY3DPEHPK3PXP", "recovery@example.com")]
+    assert recorded == [15]
+
+
+def test_close_payments_profile_reuses_existing_wipeout_without_settings_navigation(monkeypatch):
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        payments_ops,
+        "_detect_active_close_profile_context",
+        lambda _page: "wipeout",
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "login_with_detail",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("已有 wipeout 现场时不得重新登录")
+        ),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_read_existing_settings_snapshot",
+        lambda *args, **kwargs: (None, "0"),
+    )
+
+    def fake_close(*args, **kwargs):
+        events.append("close")
+        return "0", 200
+
+    def fake_settings(*args, **kwargs):
+        events.append("verify")
+        return _settings_without_profile(), "0"
+
+    monkeypatch.setattr(payments_ops, "_close_old_profile", fake_close)
+    monkeypatch.setattr(payments_ops, "_settings_snapshot_for", fake_settings)
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", lambda *args: None)
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd")
+
+    assert result.success is True
+    assert events == ["close", "verify"]
+
+
+def test_close_payments_profile_preserves_popup_recaptcha_context(monkeypatch):
+    monkeypatch.setattr(
+        payments_ops,
+        "_detect_active_close_profile_context",
+        lambda _page: "popup_reauth",
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_detect_reauth_blocker",
+        lambda *args, **kwargs: ("captcha", "请先完成 reCAPTCHA"),
+    )
+    monkeypatch.setattr(payments_ops, "_first_auth_display_url", lambda _page: "https://accounts.google.com/v3/signin/challenge/recaptcha")
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("活跃重验证弹窗不得被 Settings 导航覆盖")
+        ),
+    )
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd")
+
+    assert result.success is False
+    assert result.error_code == payments_ops.ErrorCode.CAPTCHA_REQUIRED
+    assert result.extra["needs_manual"] is True
+    assert result.extra["resume_action"] == "payments-close-profile"
+
+
+def test_close_payments_profile_protocol_blocker_does_not_mark_closed(monkeypatch):
+    recorded: list[int | None] = []
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (_settings_with_profile(), "0"),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_close_old_profile",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            PaymentsProtocolError("被有效订阅拦截")
+        ),
+    )
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", recorded.append)
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=17)
+
+    assert result.success is False
+    assert result.step == "protocol"
+    assert "有效订阅" in result.message
+    assert recorded == []
+
+
+def test_close_payments_profile_cancellation_propagates_without_state_write(monkeypatch):
+    recorded: list[int | None] = []
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (_settings_with_profile(), "0"),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_close_old_profile",
+        lambda *args, **kwargs: (_ for _ in ()).throw(payments_ops.CancelledError("取消")),
+    )
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", recorded.append)
+
+    with pytest.raises(payments_ops.CancelledError):
+        payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=16)
+
+    assert recorded == []
+
+
+def test_record_close_profile_result_writes_profile_and_account_region_atomically(monkeypatch):
+    calls: list[tuple] = []
+    closed_at = object()
+
+    monkeypatch.setattr(
+        payments_ops,
+        "mark_payment_profile_closed",
+        lambda account_id, closed_at=None: calls.append(
+            (account_id, closed_at)
+        )
+        or True,
+    )
+
+    payments_ops._record_close_profile_result(88, closed_at=closed_at)
+
+    assert calls == [(88, closed_at)]
+
+
+def test_close_payments_profile_reports_local_state_sync_failure(monkeypatch):
+    snapshots = iter([_settings_with_profile(), _settings_without_profile()])
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (next(snapshots), "0"),
+    )
+    monkeypatch.setattr(payments_ops, "_close_old_profile", lambda *args, **kwargs: ("0", 200))
+    monkeypatch.setattr(
+        payments_ops,
+        "_record_close_profile_result",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("database unavailable")),
+    )
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=19)
+
+    assert result.success is False
+    assert result.step == "state_sync_failed"
+    assert result.extra["profile_closed"] is True
+    assert result.extra["remote_closed"] is True
+    assert result.extra["local_state_synced"] is False
+    assert "database unavailable" in result.message

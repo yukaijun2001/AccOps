@@ -21,6 +21,7 @@ from core.constants import (
     ACTION_FAMILY_SWAP,
     ACTION_LOGIN,
     ACTION_OAUTH,
+    ACTION_PAYMENTS_CLOSE_PROFILE,
     ACTION_PAYMENTS_COUNTRY,
     ACTION_PHONE_VERIFY,
     ACTION_REBIND_2FA,
@@ -38,6 +39,7 @@ from services.automation import (
     run_auto_login,
     run_change_password,
     run_change_payments_country,
+    run_close_payments_profile,
     run_create_family_group,
     run_discover_family,
     run_enable_google_one_family_sharing,
@@ -192,6 +194,7 @@ def _prepare_job_context(account_id: int, action: str, data: dict) -> tuple[dict
         ACTION_FAMILY_SHARE_ONE,
         ACTION_OAUTH,
         ACTION_PHONE_VERIFY,
+        ACTION_PAYMENTS_CLOSE_PROFILE,
         ACTION_PAYMENTS_COUNTRY,
         ACTION_FAMILY_SWAP,
         ACTION_REBIND_2FA,
@@ -541,6 +544,19 @@ async def _execute_automation_job_body(
                 totp_secret,
                 target_country=(payment_config or {}).get("country", "US"),
                 email=email,
+                on_step=on_step,
+                cancel_token=cancel_token,
+            )
+        )
+    elif action == ACTION_PAYMENTS_CLOSE_PROFILE:
+        task = asyncio.ensure_future(
+            run_close_payments_profile(
+                profile_id,
+                email,
+                password,
+                totp_secret,
+                recovery_email,
+                account_id=account_id,
                 on_step=on_step,
                 cancel_token=cancel_token,
             )

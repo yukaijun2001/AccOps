@@ -92,6 +92,7 @@ const ACTION_META_MAP: Record<string, ActionMeta> = {
   login: { label: '自动登录', color: 'blue' },
   'change-password': { label: '修改密码', color: 'purple' },
   'payments-country': { label: '切换美区', color: 'cyan' },
+  'payments-close-profile': { label: '关闭支付资料', color: 'volcano' },
   'family-discover': { label: '同步家庭组', color: 'geekblue' },
   'family-create': { label: '创建家庭组', color: 'purple' },
   'family-invite': { label: '邀请成员', color: 'processing' },

@@ -123,6 +123,46 @@ describe('remoteDesktop helpers', () => {
     expect(getPageStateStageTone(livePaymentsPwd)).toBe('success')
   })
 
+  it('关闭支付资料支持目标续跑、页面识别与短按钮文案', () => {
+    expect(mapOpKeyToResumeAction('payments-close-profile')).toBe('payments-close-profile')
+    expect(mapOpKeyToResumeAction('payments_close_profile')).toBe('payments-close-profile')
+    expect(resolveShortResumeLabel('payments-close-profile', true)).toBe('继续关闭支付资料')
+    expect(resolveShortResumeLabel('payments-close-profile', false)).toBe('重试关闭支付资料')
+
+    const target = { accountId: 19, resumeAction: 'payments-close-profile' as const }
+    expect(resolveRemoteDesktopResumeLabel(target)).toBe(
+      '我已完成验证，继续关闭支付资料',
+    )
+    expect(resolveEffectiveResumeAction(target)).toBe('payments-close-profile')
+
+    const liveClose: BrowserPageState = {
+      running: true,
+      profile_id: 19,
+      account_id: 19,
+      tab_count: 1,
+      active_url: 'https://accounts.google.com/v3/signin/challenge/pwd',
+      active_title: 'Sign in',
+      flow: 'payments_country',
+      flow_label: '关闭支付资料流程',
+      stage: 'password',
+      stage_label: '密码验证页',
+      needs_manual: false,
+      can_auto_resume: true,
+      recommended_action: 'payments-close-profile',
+      recommended_label: '我已完成验证，继续关闭支付资料',
+      summary: '',
+      last_action: 'payments-close-profile',
+      tabs: [],
+    }
+
+    expect(resolveEffectiveResumeAction({ accountId: 19, resumeAction: 'login' }, liveClose)).toBe(
+      'payments-close-profile',
+    )
+    expect(
+      resolveRemoteDesktopResumeLabel({ accountId: 19, resumeAction: 'login' }, liveClose),
+    ).toBe('我已完成验证，继续关闭支付资料')
+  })
+
   it('改密弹窗处于初始登录页时保留改密续跑上下文，不退化为普通登录', () => {
     const liveLoginStage: BrowserPageState = {
       running: true,

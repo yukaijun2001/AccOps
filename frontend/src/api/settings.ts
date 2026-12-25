@@ -13,6 +13,8 @@ export interface Settings {
   card_zip: string;
   cliproxy_base_url: string;
   cliproxy_api_key: string;
+  nocaptcha_enabled: boolean;
+  nocaptcha_api_key: string;
   max_concurrent_browsers: number;
   browser_idle_timeout_minutes: number;
   browser_manual_wait_minutes: number;

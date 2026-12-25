@@ -61,6 +61,7 @@ from services.page_wait import (
     safe_navigate,
     wait_page_stable,
 )
+from services.recaptcha_solver import solve_recaptcha_if_enabled
 from services.totp_guard import (
     claim_totp_code,
     is_valid_totp_key,
@@ -740,6 +741,7 @@ def _ensure_ready_for_rebind(
     nav_retries = 0
     manual_blocker_since: float | None = None
     manual_blocker_code = ""
+    captcha_solve_attempted = False
 
     while time.monotonic() < deadline:
         if cancel_token:
@@ -945,6 +947,20 @@ def _ensure_ready_for_rebind(
                 "captcha_required",
                 "login_rejected",
             }:
+                if diagnosed.error_code == "captcha_required" and not captcha_solve_attempted:
+                    captcha_solve_attempted = True
+                    if solve_recaptcha_if_enabled(
+                        page,
+                        task_label=task_label,
+                        on_step=tracker.step,
+                        cancel_token=cancel_token,
+                    ):
+                        deadline = max(deadline, time.monotonic() + 30.0)
+                        manual_blocker_since = None
+                        manual_blocker_code = ""
+                        wait_page_stable(page, timeout=5)
+                        _sleep_cancellable(0.3, cancel_token)
+                        continue
                 extra = {
                     "needs_manual": diagnosed.needs_manual,
                     "current_url": diagnosed.url,
@@ -1208,6 +1224,15 @@ def rebind_totp_sync(
             # 中途被重定向去 accounts.google.com（重验证/人机验证）
             if host == "accounts.google.com":
                 if screen["has_dialog"] is False and _contains_any(combined_l, ("recaptcha", "captcha")):
+                    if solve_recaptcha_if_enabled(
+                        page,
+                        task_label="换绑 2FA",
+                        on_step=tracker.step,
+                        cancel_token=cancel_token,
+                    ):
+                        wait_page_stable(page, timeout=5)
+                        _sleep_cancellable(0.3, cancel_token)
+                        continue
                     return _manual_result(
                         "换绑 2FA 过程中触发 Google 人机验证，请在远程桌面完成验证后点击「继续换绑 2FA」",
                         "recaptcha",

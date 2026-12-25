@@ -35,6 +35,8 @@ KEYS: dict[str, ConfigKey] = {
     "card_zip": ConfigKey("card_zip", "", str),
     "cliproxy_base_url": ConfigKey("cliproxy_base_url", "", str),
     "cliproxy_api_key": ConfigKey("cliproxy_api_key", "", str),
+    "nocaptcha_enabled": ConfigKey("nocaptcha_enabled", "false", bool),
+    "nocaptcha_api_key": ConfigKey("nocaptcha_api_key", "", str),
     "onboarding_dismissed": ConfigKey("onboarding_dismissed", "false", bool),
     "onboarding_env_verified_at": ConfigKey("onboarding_env_verified_at", "", str),
     "max_concurrent_browsers": ConfigKey("max_concurrent_browsers", "3", int),

@@ -1,5 +1,6 @@
 """Payments 账单资料配置 API 测试。"""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import services.payment_profile as payment_profile_service
 from deps import create_access_token
 from models.database import get_db
 from models.orm import Account, Base, PaymentProfile
@@ -278,6 +280,74 @@ def test_put_missing_account_returns_404(client):
 
     assert response.status_code == 404
     assert response.json()["detail"] == "账号不存在"
+
+
+def test_mark_payment_profile_closed_clears_old_profile_state(payment_env, monkeypatch):
+    with payment_env.session_factory() as session:
+        profile = PaymentProfile(
+            account_id=payment_env.account_id,
+            country="US",
+            cardholder_name="Test User",
+            address_line1="1 Main Street",
+            city="Jersey City",
+            state="NJ",
+            postal_code="07310",
+            card_number="4242424242424242",
+            card_cvc="123",
+            card_last4="4242",
+            expiry_month=12,
+            expiry_year=date.today().year + 2,
+            payments_profile_id="1111-2222-3333",
+            status="failed",
+            payment_method_rejected=True,
+            provider_error_code="declined",
+        )
+        session.add(profile)
+        session.commit()
+
+    @contextmanager
+    def fake_db_session():
+        with payment_env.session_factory() as session:
+            yield session
+
+    monkeypatch.setattr(payment_profile_service, "get_db_session", fake_db_session)
+
+    assert payment_profile_service.mark_payment_profile_closed(payment_env.account_id) is True
+    with payment_env.session_factory() as session:
+        stored = (
+            session.query(PaymentProfile)
+            .filter(PaymentProfile.account_id == payment_env.account_id)
+            .one()
+        )
+        assert stored.status == "closed"
+        assert stored.payments_profile_id == ""
+        assert stored.payment_method_rejected is False
+        assert stored.provider_error_code == ""
+        assert stored.verified_at is not None
+        account = session.get(Account, payment_env.account_id)
+        assert account.region_code == "NONE"
+        assert account.region_source == "verified"
+        assert account.region_profile_id == ""
+        assert account.region_verified_at is not None
+
+    with payment_env.session_factory() as session:
+        account_without_profile = Account(
+            email="no-payment-profile@example.com",
+            password="secret",
+        )
+        session.add(account_without_profile)
+        session.commit()
+        account_without_profile_id = account_without_profile.id
+
+    assert payment_profile_service.mark_payment_profile_closed(
+        account_without_profile_id
+    ) is True
+    with payment_env.session_factory() as session:
+        account = session.get(Account, account_without_profile_id)
+        assert account.region_code == "NONE"
+        assert account.region_source == "verified"
+
+    assert payment_profile_service.mark_payment_profile_closed(99999) is False
 
 
 @pytest.mark.parametrize(

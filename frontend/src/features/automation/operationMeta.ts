@@ -15,6 +15,7 @@ export interface AutomationOperationDefinition {
     | 'family-swap'
     | 'family-share-one'
     | 'payments-country'
+    | 'payments-close-profile'
   label: string
   color: string
   needBrowser: boolean
@@ -33,6 +34,15 @@ export const PAYMENTS_COUNTRY_OPERATION: AutomationOperationDefinition = {
   key: 'payments-country',
   label: '改美区',
   color: '#2f54eb',
+  needBrowser: true,
+  danger: true,
+  role: 'any',
+}
+
+export const PAYMENTS_CLOSE_PROFILE_OPERATION: AutomationOperationDefinition = {
+  key: 'payments-close-profile',
+  label: '关闭支付资料',
+  color: '#d4380d',
   needBrowser: true,
   danger: true,
   role: 'any',
@@ -93,6 +103,7 @@ export const FAMILY_AUTOMATION_OPERATIONS: AutomationOperationDefinition[] = [
     role: 'owner',
   },
   PAYMENTS_COUNTRY_OPERATION,
+  PAYMENTS_CLOSE_PROFILE_OPERATION,
 ]
 
 export function getVisibleAutomationOperations(

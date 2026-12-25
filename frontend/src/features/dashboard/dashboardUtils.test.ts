@@ -78,6 +78,10 @@ describe('dashboardUtils - duration, actions, status & seats', () => {
       label: '切换美区',
       color: 'cyan',
     });
+    expect(getAutomationActionMeta('payments-close-profile')).toEqual({
+      label: '关闭支付资料',
+      color: 'volcano',
+    });
     expect(getAutomationActionMeta('family-swap')).toEqual({
       label: '家庭组换号',
       color: 'gold',

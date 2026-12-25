@@ -49,7 +49,7 @@ import {
 } from './utils'
 
 export function useGroupDetailController(groupId: number) {
-  const { message: msg } = App.useApp()
+  const { message: msg, modal } = App.useApp()
 
   const [group, setGroup] = useState<Group | null>(null)
   const [loading, setLoading] = useState(false)
@@ -319,6 +319,38 @@ export function useGroupDetailController(groupId: number) {
       return
     }
 
+    if (operation.key === 'payments-close-profile') {
+      modal.confirm({
+        title: '关闭 Google 支付资料',
+        content: React.createElement(
+          'div',
+          { style: { lineHeight: 1.7, fontSize: 13 } },
+          React.createElement(
+            'p',
+            { style: { marginBottom: 6 } },
+            '将仅关闭当前账号的 Google Payments 支付资料，不会绑卡、填写银行卡信息或新增付款方式。',
+          ),
+          React.createElement(
+            'p',
+            { style: { marginBottom: 6 } },
+            '如果账号仅有 Google Ads 处于活跃状态，会先按现有流程撤销 Google Ads，再关闭支付资料。',
+          ),
+          React.createElement(
+            'p',
+            { style: { marginBottom: 0 } },
+            '关闭后不可恢复；若存在其他有效订阅或未决问题，Google 可能阻止关闭，需要人工处理。',
+          ),
+        ),
+        okText: '确认关闭支付资料',
+        okButtonProps: { danger: true },
+        cancelText: '取消',
+        onOk: () => {
+          executeViaWs(accountId, 'payments-close-profile', {}, 'payments-close-profile')
+        },
+      })
+      return
+    }
+
     // 换号走弹窗
     if (operation.key === 'family-swap') {
       openOperationModal(accountId, operation)
@@ -331,7 +363,7 @@ export function useGroupDetailController(groupId: number) {
     }
 
     openOperationModal(accountId, operation)
-  }, [browserRunning, executeViaWs, handleDiscover, msg, openOperationModal])
+  }, [browserRunning, executeViaWs, handleDiscover, modal, msg, openOperationModal])
 
   const handleClosePaymentsCountry = useCallback(() => {
     setPaymentAccountId(null)
@@ -387,6 +419,11 @@ export function useGroupDetailController(groupId: number) {
       const action =
         target?.resumeAction ?? extraAction ?? mapOpKeyToResumeAction(accountOp?.lastOpKey) ?? 'login'
 
+      if (action === 'payments-close-profile') {
+        msg.info('正在继续关闭支付资料，请稍候...')
+        executeViaWs(accountId, 'payments-close-profile', {}, 'payments-close-profile')
+        return
+      }
       if (action === 'payments-country') {
         msg.info('正在继续改美区，请稍候...')
         executeViaWs(accountId, 'payments-country', {}, 'payments-country')

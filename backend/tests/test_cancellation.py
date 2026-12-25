@@ -530,7 +530,15 @@ def test_payments_ops_cancel_raises_cancelled_without_recording_failed(monkeypat
         lambda account_id, result, extra: recorded.append((account_id, result, extra)),
     )
 
-    def _fake_snapshot(page, password, totp_secret, authuser, cancel_token, email=""):
+    def _fake_snapshot(
+        page,
+        password,
+        totp_secret,
+        authuser,
+        cancel_token,
+        email="",
+        **kwargs,
+    ):
         token.cancel()
         raise CancelledError("操作已被用户取消")
 

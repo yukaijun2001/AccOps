@@ -866,6 +866,11 @@ const AccountsPage: React.FC = () => {
       executeAutomation(accountId, 'payments-country', {}, 'payments-country');
       return;
     }
+    if (target?.resumeAction === 'payments-close-profile') {
+      msg.info('正在继续关闭支付资料，请稍候...');
+      executeAutomation(accountId, 'payments-close-profile', {}, 'payments-close-profile');
+      return;
+    }
     if (target?.resumeAction === 'oauth') {
       msg.info('正在继续 OAuth 授权，请稍候...');
       executeAutomation(accountId, 'oauth', {}, 'oauth');
