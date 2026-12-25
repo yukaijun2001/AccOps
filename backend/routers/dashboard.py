@@ -163,7 +163,7 @@ def _collect_resources_summary(
         pool = {
             "running_count": 0,
             "launching_count": 0,
-            "max_concurrent": 3,
+            "max_concurrent": 0,
             "busy_count": 0,
             "waiting_manual_count": 0,
             "idle_count": 0,
@@ -213,7 +213,7 @@ def _collect_resources_summary(
     queued_jobs = sum(1 for j in raw_jobs if j.get("status") == "queued")
 
     return {
-        "max_concurrent_browsers": int(pool.get("max_concurrent") or 3),
+        "max_concurrent_browsers": int(pool.get("max_concurrent") or 0),
         "running_browsers": int(pool.get("running_count") or 0),
         "launching_browsers": int(pool.get("launching_count") or 0),
         "busy_browsers": int(pool.get("busy_count") or 0),
@@ -295,6 +295,28 @@ def _build_alerts(
                         "group_id": acct.family_group_id,
                     }
                     for acct in unusable[:3]
+                ],
+            }
+        )
+
+    abandoned = [a for a in accounts if (a.status or "") == "abandoned"]
+    if abandoned:
+        alerts.append(
+            {
+                "key": "abandoned_accounts",
+                "severity": "warning",
+                "title": "废弃号账号",
+                "count": len(abandoned),
+                "description": f"{len(abandoned)} 个账号已被 Google 判定为废弃号并自动停止任务",
+                "route": "/accounts",
+                "samples": [
+                    {
+                        "id": acct.id,
+                        "email": acct.email,
+                        "detail": "废弃号",
+                        "group_id": acct.family_group_id,
+                    }
+                    for acct in abandoned[:3]
                 ],
             }
         )
@@ -500,6 +522,7 @@ async def get_stats(db: Session = Depends(get_db)):
     active_count = sum(1 for a in accounts if (a.status or "") == "")
     retired_count = sum(1 for a in accounts if (a.status or "") == "retired")
     unusable_count = sum(1 for a in accounts if (a.status or "") == "unusable")
+    abandoned_count = sum(1 for a in accounts if (a.status or "") == "abandoned")
     ungrouped_active = sum(
         1 for a in accounts if a.family_group_id is None and (a.status or "") == ""
     )
@@ -665,6 +688,7 @@ async def get_stats(db: Session = Depends(get_db)):
             "active": active_count,
             "retired": retired_count,
             "unusable": unusable_count,
+            "abandoned": abandoned_count,
             "with_cookies": with_cookies,
             "without_cookies": total_accounts - with_cookies,
             "with_2fa": with_2fa,

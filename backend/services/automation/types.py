@@ -54,6 +54,7 @@ class ErrorCode(StrEnum):
     MANUAL_VERIFICATION_REQUIRED = "manual_verification_required"
     INVALID_CREDENTIALS = "invalid_credentials"
     LOGIN_REJECTED = "login_rejected"
+    ACCOUNT_ABANDONED = "account_abandoned"
     NO_GOOGLE_ONE_SUBSCRIPTION = "no_google_one_subscription"
     HOME_ADDRESS_PREFLIGHT_FAILED = "home_address_preflight_failed"
 

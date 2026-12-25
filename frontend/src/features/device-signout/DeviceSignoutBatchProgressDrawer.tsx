@@ -148,8 +148,11 @@ export function DeviceSignoutBatchProgressDrawer({
         return (
           <Flex vertical gap={6}>
             <Flex align="center" gap={6} wrap>
-              {record.status === 'failed' && badge ? (
-                <Tag color={record.needs_manual ? 'orange' : 'error'} style={{ margin: 0, fontSize: 11 }}>
+              {(record.status === 'failed' || record.status === 'skipped') && badge ? (
+                <Tag
+                  color={record.status === 'skipped' ? 'gold' : record.needs_manual ? 'orange' : 'error'}
+                  style={{ margin: 0, fontSize: 11 }}
+                >
                   {badge}
                 </Tag>
               ) : null}
@@ -162,7 +165,10 @@ export function DeviceSignoutBatchProgressDrawer({
               {record.status === 'success' && record.current_session_kept ? (
                 <Tag color="green" style={{ margin: 0, fontSize: 11 }}>当前会话保留</Tag>
               ) : null}
-              <Text type={record.status === 'failed' ? 'danger' : 'secondary'} style={{ fontSize: 12 }}>
+              <Text
+                type={record.status === 'failed' ? 'danger' : record.status === 'skipped' ? 'warning' : 'secondary'}
+                style={{ fontSize: 12 }}
+              >
                 {stepText}
               </Text>
             </Flex>
@@ -278,6 +284,9 @@ export function DeviceSignoutBatchProgressDrawer({
                 ) : null}
                 {batch.cancelled_count > 0 ? (
                   <Tag color="default" style={{ margin: 0 }}>已取消 {batch.cancelled_count}</Tag>
+                ) : null}
+                {batch.skipped_count > 0 ? (
+                  <Tag color="gold" style={{ margin: 0 }}>废弃号 {batch.skipped_count}</Tag>
                 ) : null}
               </Space>
               <Text type="secondary" style={{ fontSize: 12 }}>

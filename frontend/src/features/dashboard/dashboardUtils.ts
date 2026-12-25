@@ -289,6 +289,8 @@ export function getAccountStatusMeta(status: string | null | undefined): {
       return { label: '不可用', color: 'error' };
     case 'retired':
       return { label: '已退组', color: 'default' };
+    case 'abandoned':
+      return { label: '废弃号', color: 'gold' };
     default:
       return null;
   }

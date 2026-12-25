@@ -13,6 +13,7 @@ export interface DashboardAccountsSummary {
   active: number;
   retired: number;
   unusable: number;
+  abandoned: number;
   with_cookies: number;
   without_cookies: number;
   with_2fa: number;

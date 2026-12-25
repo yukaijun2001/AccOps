@@ -1,6 +1,7 @@
 /** 账号相关 API */
 import client, { API_PREFIX } from './client';
 import type { Account, AccountInput, TOTPResponse } from '@/types';
+import type { AccountStatus } from '@/constants/accountStatus';
 
 export interface GetAccountsParams {
   search?: string;
@@ -111,6 +112,9 @@ export const getAvailableAccounts = (search?: string) => {
   if (search) params.append('search', search);
   return client.get<{ accounts: { id: number; email: string }[] }>(`${API_PREFIX}/accounts/available?${params}`);
 };
+
+export const setAccountStatus = (id: number, status: AccountStatus) =>
+  client.put<{ message: string; status: AccountStatus }>(`${API_PREFIX}/accounts/${id}/status`, { status });
 
 export const markAccountUnusable = (id: number) =>
   client.post<{ message: string }>(`${API_PREFIX}/accounts/${id}/mark-unusable`);

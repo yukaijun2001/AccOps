@@ -216,6 +216,7 @@ _LOGIN_ERROR_CODE_MAP = {
     "manual_verification_required": ErrorCode.MANUAL_VERIFICATION_REQUIRED,
     "invalid_credentials": ErrorCode.INVALID_CREDENTIALS,
     "login_rejected": ErrorCode.LOGIN_REJECTED,
+    "account_abandoned": ErrorCode.ACCOUNT_ABANDONED,
 }
 
 _ROW_WAIT_SECONDS = 20.0
@@ -643,6 +644,16 @@ def _blocked_page_result(
     if not _is_auth_page(url):
         return None, False
 
+    early_diagnosed = diagnose_google_login_state(
+        url,
+        html,
+        text,
+        has_totp=has_totp,
+        phase="home_address",
+    )
+    if early_diagnosed is not None and early_diagnosed.error_code == "account_abandoned":
+        return _login_outcome_failure(early_diagnosed, tracker), False
+
     if not captcha_attempted and (
         "/challenge/recaptcha" in url.lower()
         or "/challenge/captcha" in url.lower()
@@ -657,6 +668,19 @@ def _blocked_page_result(
         if solved:
             wait_page_stable(page, timeout=5)
             sleep_active_cancel(0.4, cancel_token)
+        # 打码成功后页面可能进入下一步，也可能被 Google 导向废弃页；打码失败
+        # 同样需要刷新，避免用过期的 reCAPTCHA 快照覆盖新出现的废弃号判定。
+        url, html, text = _page_text_snapshot(page)
+        abandoned = diagnose_google_login_state(
+            url,
+            html,
+            text,
+            has_totp=has_totp,
+            phase="home_address",
+        )
+        if abandoned is not None and abandoned.error_code == "account_abandoned":
+            return _login_outcome_failure(abandoned, tracker), False
+        if solved:
             return None, True
 
     diagnosed = diagnose_google_login_state(

@@ -15,8 +15,6 @@ import {
   PoweroffOutlined,
   SafetyOutlined,
   ShareAltOutlined,
-  StopOutlined,
-  UndoOutlined,
   WarningOutlined,
 } from '@ant-design/icons'
 
@@ -31,7 +29,8 @@ import {
   getFamilyGroupAccent,
 } from '@/features/family/familyUtils'
 import { getAccountRegionMeta } from '@/features/region/regionUtils'
-import { isAbnormalStatus } from '@/constants/accountStatus'
+import type { AccountStatus } from '@/constants/accountStatus'
+import { AccountStatusSelect } from '@/components/AccountStatusSelect'
 import { buildNewPasswordTooltip, formatPasswordChangedTime } from '@/features/password/passwordUtils'
 import { maskEmail, maskSecret } from '@/utils/mask'
 import { TotpQrIcon } from '@/components/icons/TotpQrIcon'
@@ -50,12 +49,12 @@ interface CreateAccountTableColumnsOptions {
   signoutNeedsManual?: Set<number>
   regionLoading: Set<number>
   shareGoogleOneRunning: Set<number>
+  statusUpdating: Set<number>
   loginFailHints: Record<number, string>
   opStates: Record<number, AccountOpState>
   masked: boolean
   onChangePassword: (account: Account) => void
   onCheckRegion: (account: Account) => void
-  onClearStatus: (id: number) => void
   onCopyFullAccount: (account: Account) => void
   onCopyText: (text: string, label: string) => void
   onCopyTotpCode: (secret: string) => void
@@ -64,7 +63,6 @@ interface CreateAccountTableColumnsOptions {
   onExportAccount: (account: Account) => void
   onFilterFamilyGroup: (groupId: number | null) => void
   onLaunchAndLogin: (account: Account) => void
-  onMarkUnusable: (id: number) => void
   onNavigateFamilyGroup: (groupId: number) => void
   onOpenOperationLog: (account: Account) => void
   onOpenRemoteDesktop: (account: Account, hint?: string) => void
@@ -73,6 +71,7 @@ interface CreateAccountTableColumnsOptions {
   onRebind2FA: (account: Account) => void
   onSignoutOtherDevices: (account: Account) => void
   onShareGoogleOne: (account: Account) => void
+  onStatusChange: (id: number, status: AccountStatus) => void
   onStopBrowser: (accountId: number) => void
 }
 
@@ -85,12 +84,12 @@ export function createAccountTableColumns({
   signoutNeedsManual,
   regionLoading,
   shareGoogleOneRunning,
+  statusUpdating,
   loginFailHints,
   opStates,
   masked,
   onChangePassword,
   onCheckRegion,
-  onClearStatus,
   onCopyFullAccount,
   onCopyText,
   onCopyTotpCode,
@@ -99,7 +98,6 @@ export function createAccountTableColumns({
   onExportAccount,
   onFilterFamilyGroup,
   onLaunchAndLogin,
-  onMarkUnusable,
   onNavigateFamilyGroup,
   onOpenOperationLog,
   onOpenRemoteDesktop,
@@ -108,6 +106,7 @@ export function createAccountTableColumns({
   onRebind2FA,
   onSignoutOtherDevices,
   onShareGoogleOne,
+  onStatusChange,
   onStopBrowser,
 }: CreateAccountTableColumnsOptions): ColumnsType<AccountTableRow> {
   return [
@@ -345,19 +344,17 @@ export function createAccountTableColumns({
     },
     {
       title: '状态',
-      dataIndex: 'retired_at',
       key: 'use_status',
-      width: 70,
+      width: 112,
       render: (_: unknown, record: AccountTableRow) => {
         if (record._rowKind === 'group-placeholder') return null
-        const status = record.status || ''
-        if (status === 'unusable') {
-          return <Tag color="red" style={{ margin: 0, fontSize: 11 }}>无法使用</Tag>
-        }
-        if (status === 'retired') {
-          return <Tag color="default" style={{ margin: 0, fontSize: 11 }}>废弃号</Tag>
-        }
-        return null
+        return (
+          <AccountStatusSelect
+            status={record.status}
+            loading={statusUpdating.has(record.id)}
+            onChange={(status) => onStatusChange(record.id, status)}
+          />
+        )
       },
     },
     {
@@ -618,15 +615,6 @@ export function createAccountTableColumns({
             <Tooltip title="编辑">
               <Button type="text" size="small" icon={<EditOutlined style={{ color: '#8c8c8c' }} />} onClick={() => onEdit(record)} />
             </Tooltip>
-            {isAbnormalStatus(record.status) ? (
-              <Tooltip title="恢复正常">
-                <Button type="text" size="small" icon={<UndoOutlined style={{ color: '#52c41a' }} />} onClick={() => onClearStatus(record.id)} />
-              </Tooltip>
-            ) : (
-              <Tooltip title="标记无法使用">
-                <Button type="text" size="small" icon={<StopOutlined style={{ color: '#ff4d4f', opacity: 0.6 }} />} onClick={() => onMarkUnusable(record.id)} />
-              </Tooltip>
-            )}
             <Tooltip title="删除">
               <Button type="text" size="small" icon={<DeleteOutlined style={{ color: '#ff4d4f' }} />} onClick={() => onDelete(record.id)} />
             </Tooltip>

@@ -12,7 +12,12 @@ from pydantic import BaseModel
 
 from core.parsing import parse_int_list
 from deps import get_account_service, verify_token
-from models.schemas import AccountCreate, AccountImportRequest, AccountUpdate
+from models.schemas import (
+    AccountCreate,
+    AccountImportRequest,
+    AccountStatusUpdate,
+    AccountUpdate,
+)
 from services.account import (
     IMPORT_CHUNK_SIZE,
     AccountService,
@@ -481,6 +486,22 @@ def clear_status(account_id: int, svc: AccountService = Depends(get_account_serv
     if not svc.clear_status(account_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
     return {"message": "已恢复正常状态"}
+
+
+@router.put("/{account_id}/status")
+def set_account_status(
+    account_id: int,
+    data: AccountStatusUpdate,
+    svc: AccountService = Depends(get_account_service),
+):
+    """手动设置账号状态（正常 / 无法使用 / 已退组 / 废弃号）"""
+    try:
+        updated = svc.set_status(account_id, data.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
+    return {"message": "账号状态已更新", "status": data.status}
 
 
 @router.get("/{account_id}/totp")

@@ -399,6 +399,12 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
   const jobs = runtime?.recent_jobs ?? [];
   const runningBrowsers = resources?.running_browsers ?? browsers.length;
   const maxBrowsers = resources?.max_concurrent_browsers;
+  const browserPoolLabel =
+    maxBrowsers == null
+      ? `${runningBrowsers}`
+      : maxBrowsers > 0
+        ? `${runningBrowsers}/${maxBrowsers}`
+        : `${runningBrowsers}/无上限`;
   const queuedJobs = resources?.queued_jobs ?? 0;
   const idleBrowsers = resources?.idle_browsers ?? 0;
   const memory = resources?.memory;
@@ -502,7 +508,7 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
                   />
                 )}
                 <Text style={{ fontSize: 12, fontWeight: 500 }} className="dashboard-tabular">
-                  浏览器槽位 {maxBrowsers ? `${runningBrowsers}/${maxBrowsers}` : runningBrowsers}
+                  浏览器槽位 {browserPoolLabel}
                 </Text>
                 {(resources?.launching_browsers ?? 0) > 0 && (
                   <Tag color="processing" style={{ margin: 0, fontSize: 11 }}>

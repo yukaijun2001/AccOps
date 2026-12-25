@@ -3,6 +3,14 @@ from __future__ import annotations
 
 import asyncio
 
+from services.account_abandoned import (
+    ABANDONED_STOP_MESSAGE,
+    disable_manual_handoff,
+    is_account_abandoned,
+    is_account_abandoned_by_profile,
+    is_account_abandoned_error,
+    mark_account_abandoned_by_profile,
+)
 from services.automation.core.device_signout_ops import signout_other_devices_sync
 from services.automation.core.discover import discover_family_by_cookies
 from services.automation.core.family_ops import (
@@ -60,6 +68,14 @@ def _extract_target_page(args: tuple):
     return None
 
 
+def _finalize_abandoned_result(result, profile_id: int | None):
+    """废弃号结果统一停止人工接管并自动落库黄色状态。"""
+    if result is not None and is_account_abandoned_error(result):
+        disable_manual_handoff(result)
+        mark_account_abandoned_by_profile(profile_id)
+    return result
+
+
 async def _run_sync(fn, *args, **kwargs):
     """Run a synchronous function in the default executor with cancellation propagation."""
     cancel_token = _extract_cancel_token(args, kwargs)
@@ -105,6 +121,16 @@ async def _run_guarded_sync(
     cancel_token = fn_kwargs.get("cancel_token")
 
     def _invoke_guarded(_target_page, cancel_token=None):
+        if guard_profile_id is not None and is_account_abandoned_by_profile(guard_profile_id):
+            blocked = AutomationResult(
+                success=False,
+                message=ABANDONED_STOP_MESSAGE,
+                step="account_abandoned",
+                extra={"needs_manual": False},
+                error_code=ErrorCode.ACCOUNT_ABANDONED,
+            )
+            return guard_failure_adapter(blocked) if guard_failure_adapter else blocked
+
         gate = ensure_home_address_removed_sync(
             page,
             profile_id=guard_profile_id,
@@ -131,7 +157,8 @@ async def _run_guarded_sync(
             except TypeError:
                 acquired_activity = bool(acquire_activity(guard_profile_id))
     try:
-        return await _run_sync(_invoke_guarded, page, cancel_token=cancel_token)
+        result = await _run_sync(_invoke_guarded, page, cancel_token=cancel_token)
+        return _finalize_abandoned_result(result, guard_profile_id)
     finally:
         if acquired_activity:
             browser_manager.release_activity(guard_profile_id)
@@ -190,6 +217,22 @@ async def _get_or_launch_page(
 
 def _get_page_or_fail(profile_id: int, result_cls=AutomationResult):
     """Get page from browser_manager, or return a failure result."""
+    if is_account_abandoned_by_profile(profile_id):
+        if result_cls is AutomationResult:
+            return None, AutomationResult(
+                success=False,
+                message=ABANDONED_STOP_MESSAGE,
+                step="account_abandoned",
+                extra={"needs_manual": False},
+                error_code=ErrorCode.ACCOUNT_ABANDONED,
+            )
+        return None, FamilyDiscoverResult(
+            success=False,
+            message=ABANDONED_STOP_MESSAGE,
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+            extra={"needs_manual": False},
+        )
+
     page = browser_manager.get_page(profile_id)
     if not page:
         if result_cls is AutomationResult:
@@ -409,6 +452,14 @@ async def run_enable_google_one_family_sharing(
     cancel_token=None,
 ) -> AutomationResult:
     """开启管理号的 Share Google One with family；执行前先强制检查 Home address。"""
+    if is_account_abandoned(account_id):
+        return AutomationResult(
+            success=False,
+            message=ABANDONED_STOP_MESSAGE,
+            step="account_abandoned",
+            extra={"needs_manual": False},
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+        )
     try:
         page, effective_profile_id = await _get_or_launch_page(
             profile_id,
@@ -458,6 +509,13 @@ async def run_discover_family(
     cancel_token=None,
 ) -> FamilyDiscoverResult:
     """执行家庭组发现；任何 cookies/RPC 读取前先强制检查 Home address。"""
+    if is_account_abandoned(account_id):
+        return FamilyDiscoverResult(
+            success=False,
+            message=ABANDONED_STOP_MESSAGE,
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+            extra={"needs_manual": False},
+        )
     try:
         page, effective_profile_id = await _get_or_launch_page(
             profile_id,

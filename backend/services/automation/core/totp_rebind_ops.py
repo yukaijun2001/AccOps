@@ -87,6 +87,7 @@ _LOGIN_ERROR_CODE_MAP: dict[str, ErrorCode] = {
     "manual_verification_required": ErrorCode.MANUAL_VERIFICATION_REQUIRED,
     "invalid_credentials": ErrorCode.INVALID_CREDENTIALS,
     "login_rejected": ErrorCode.LOGIN_REJECTED,
+    "account_abandoned": ErrorCode.ACCOUNT_ABANDONED,
 }
 
 # 弹窗内按钮文案（全小写比对；弯引号会被 JS norm() 统一成直引号）
@@ -946,6 +947,7 @@ def _ensure_ready_for_rebind(
                 "invalid_credentials",
                 "captcha_required",
                 "login_rejected",
+                "account_abandoned",
             }:
                 if diagnosed.error_code == "captcha_required" and not captcha_solve_attempted:
                     captcha_solve_attempted = True
@@ -961,6 +963,16 @@ def _ensure_ready_for_rebind(
                         wait_page_stable(page, timeout=5)
                         _sleep_cancellable(0.3, cancel_token)
                         continue
+                    current_url, current_html, current_text = _page_text_snapshot(page)
+                    latest = diagnose_google_login_state(
+                        current_url,
+                        current_html,
+                        current_text,
+                        has_totp=has_totp,
+                        phase="reauth",
+                    )
+                    if latest is not None and latest.error_code == "account_abandoned":
+                        diagnosed = latest
                 extra = {
                     "needs_manual": diagnosed.needs_manual,
                     "current_url": diagnosed.url,
@@ -1223,6 +1235,21 @@ def rebind_totp_sync(
 
             # 中途被重定向去 accounts.google.com（重验证/人机验证）
             if host == "accounts.google.com":
+                abandoned = diagnose_google_login_state(
+                    screen["url"],
+                    screen["html"],
+                    screen["text"],
+                    has_totp=bool(old_norm),
+                    phase="rebind_2fa",
+                )
+                if abandoned is not None and abandoned.error_code == "account_abandoned":
+                    return tracker.result(
+                        False,
+                        abandoned.reason,
+                        step=abandoned.step or "rebind_2fa",
+                        extra={"needs_manual": False, "current_url": abandoned.url},
+                        error_code=ErrorCode.ACCOUNT_ABANDONED,
+                    )
                 if screen["has_dialog"] is False and _contains_any(combined_l, ("recaptcha", "captcha")):
                     if solve_recaptcha_if_enabled(
                         page,

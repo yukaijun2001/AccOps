@@ -20,6 +20,7 @@ from deps import verify_token
 from models.database import get_db
 from models.orm import Account, BrowserProfile
 from services.account import update_account_fields
+from services.account_abandoned import is_account_abandoned_error
 from services.automation import (
     run_accept_family_invite,
     run_auto_login,
@@ -192,7 +193,8 @@ async def create_family_group(req: AccountActionRequest, db: Session = Depends(g
     result = await run_create_family_group(profile_id)
     if result.success:
         save_browser_cookies(req.account_id, profile_id)
-    sync_group_after_action(ACTION_FAMILY_CREATE, req.account_id, result.success, result.message)
+    if not is_account_abandoned_error(result):
+        sync_group_after_action(ACTION_FAMILY_CREATE, req.account_id, result.success, result.message)
     return result.to_dict()
 
 
@@ -205,6 +207,8 @@ async def send_family_invite(req: FamilyInviteRequest, db: Session = Depends(get
 
     profile_id = _get_profile_id(req.account_id, db)
     result = await run_send_family_invite(profile_id, req.invite_email)
+    if is_account_abandoned_error(result):
+        return result.to_dict()
     family_created = bool(result.extra and result.extra.get("family_created"))
     if result.success or family_created:
         save_browser_cookies(req.account_id, profile_id)
@@ -237,7 +241,8 @@ async def accept_family_invite(req: AccountActionRequest, db: Session = Depends(
     result = await run_accept_family_invite(profile_id)
     if result.success:
         save_browser_cookies(req.account_id, profile_id)
-    sync_group_after_action(ACTION_FAMILY_ACCEPT, req.account_id, result.success, result.message)
+    if not is_account_abandoned_error(result):
+        sync_group_after_action(ACTION_FAMILY_ACCEPT, req.account_id, result.success, result.message)
     return result.to_dict()
 
 
@@ -254,7 +259,8 @@ async def remove_family_member(req: FamilyMemberRequest, db: Session = Depends(g
     result = await run_remove_family_member(profile_id, req.member_email, password=password, totp_secret=totp_secret)
     if result.success:
         save_browser_cookies(req.account_id, profile_id)
-    sync_group_after_action(ACTION_FAMILY_REMOVE, req.account_id, result.success, result.message, {"member_email": req.member_email})
+    if not is_account_abandoned_error(result):
+        sync_group_after_action(ACTION_FAMILY_REMOVE, req.account_id, result.success, result.message, {"member_email": req.member_email})
     return result.to_dict()
 
 
@@ -271,7 +277,8 @@ async def leave_family_group(req: AccountActionRequest, db: Session = Depends(ge
     result = await run_leave_family_group(profile_id, password=password, totp_secret=totp_secret)
     if result.success:
         save_browser_cookies(req.account_id, profile_id)
-    sync_group_after_action(ACTION_FAMILY_LEAVE, req.account_id, result.success, result.message)
+    if not is_account_abandoned_error(result):
+        sync_group_after_action(ACTION_FAMILY_LEAVE, req.account_id, result.success, result.message)
     return result.to_dict()
 
 

@@ -65,6 +65,7 @@ _LOGIN_ERROR_CODE_MAP: dict[str, ErrorCode] = {
     "manual_verification_required": ErrorCode.MANUAL_VERIFICATION_REQUIRED,
     "invalid_credentials": ErrorCode.INVALID_CREDENTIALS,
     "login_rejected": ErrorCode.LOGIN_REJECTED,
+    "account_abandoned": ErrorCode.ACCOUNT_ABANDONED,
 }
 
 # 改密按钮多语言文本（全小写比对）
@@ -914,6 +915,7 @@ def _ensure_at_password_form(
                 "invalid_credentials",
                 "captcha_required",
                 "login_rejected",
+                "account_abandoned",
             }:
                 if diagnosed.error_code == "captcha_required" and not captcha_solve_attempted:
                     captcha_solve_attempted = True
@@ -929,6 +931,16 @@ def _ensure_at_password_form(
                         wait_page_stable(page, timeout=5)
                         _sleep_cancellable(0.3, cancel_token)
                         continue
+                    current_url, current_html, current_text = _page_text_snapshot(page)
+                    latest = diagnose_google_login_state(
+                        current_url,
+                        current_html,
+                        current_text,
+                        has_totp=has_totp,
+                        phase="reauth",
+                    )
+                    if latest is not None and latest.error_code == "account_abandoned":
+                        diagnosed = latest
                 return tracker.result(
                     False,
                     diagnosed.reason,

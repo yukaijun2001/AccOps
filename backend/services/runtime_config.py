@@ -39,7 +39,8 @@ KEYS: dict[str, ConfigKey] = {
     "nocaptcha_api_key": ConfigKey("nocaptcha_api_key", "", str),
     "onboarding_dismissed": ConfigKey("onboarding_dismissed", "false", bool),
     "onboarding_env_verified_at": ConfigKey("onboarding_env_verified_at", "", str),
-    "max_concurrent_browsers": ConfigKey("max_concurrent_browsers", "3", int),
+    # 0 表示不限制并发；正整数表示按需限流。
+    "max_concurrent_browsers": ConfigKey("max_concurrent_browsers", "0", int),
     "browser_idle_timeout_minutes": ConfigKey("browser_idle_timeout_minutes", "10", int),
     "browser_manual_wait_minutes": ConfigKey("browser_manual_wait_minutes", "20", int),
     "browser_max_rss_mb": ConfigKey("browser_max_rss_mb", "1200", int),

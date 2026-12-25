@@ -2,6 +2,7 @@
 
 import re
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -43,6 +44,15 @@ class AccountCreate(AccountBase):
 
 class AccountUpdate(AccountBase):
     pass
+
+
+AccountStatusValue = Literal["", "unusable", "retired", "abandoned"]
+
+
+class AccountStatusUpdate(BaseModel):
+    """手动设置账号状态：空字符串表示恢复正常。"""
+
+    status: AccountStatusValue = ""
 
 
 class AccountImportRequest(BaseModel):

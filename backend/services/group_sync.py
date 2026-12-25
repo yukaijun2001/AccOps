@@ -478,7 +478,9 @@ def clear_account_family_state(account: Account) -> None:
     now = datetime.now(UTC)
     if account.family_group_id and not account.is_family_pending:
         account.retired_at = now
-        account.status = "retired"
+        # 废弃号状态优先级高于「已退组」，仅允许用户在账号管理中手动恢复。
+        if account.status != "abandoned":
+            account.status = "retired"
     account.family_group_id = None
     account.is_family_pending = False
     account.subscription_status = ""

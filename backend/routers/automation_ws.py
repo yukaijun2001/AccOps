@@ -30,6 +30,11 @@ from core.constants import (
 from models.database import get_db_session
 from models.orm import Account, BrowserProfile
 from services.account import update_account_fields
+from services.account_abandoned import (
+    disable_manual_handoff,
+    is_account_abandoned_error,
+    mark_account_abandoned,
+)
 from services.automation import (
     AutomationResult,
     CancellationToken,
@@ -99,6 +104,7 @@ async def _run_batch_operation(
     success_count = 0
     fail_list = []
     fail_error_codes: set[str] = set()
+    abandoned_remaining = 0
 
     for index, item in enumerate(items):
         if cancel_token.is_cancelled:
@@ -135,22 +141,36 @@ async def _run_batch_operation(
             success_count += 1
             on_success(item, result)
         else:
-            if on_failure is not None:
-                on_failure(item, result)
-            if result and getattr(result, "error_code", None) is not None:
-                fail_error_codes.add(result.error_code.value)
-            fail_list.append(f"{item}: {result.message if result else error_message}")
+            if is_account_abandoned_error(result):
+                fail_error_codes.add(ErrorCode.ACCOUNT_ABANDONED.value)
+                fail_list.append(f"{item}: {result.message if result else error_message}")
+                # 家庭组邀请/移除的 items 属于同一个账号，继续执行只会重复命中
+                # 废弃号；因此这里必须停止该账号剩余的批量子操作。
+                abandoned_remaining = total - index - 1
+                break
+            else:
+                if on_failure is not None:
+                    on_failure(item, result)
+                if result and getattr(result, "error_code", None) is not None:
+                    fail_error_codes.add(result.error_code.value)
+                fail_list.append(f"{item}: {result.message if result else error_message}")
 
     if fail_list:
         summary = f"{summary_label}: 成功 {success_count}/{total}, 失败: {'; '.join(fail_list)}"
+        if abandoned_remaining > 0:
+            summary += f"；账号已判定为废弃号，已停止并跳过剩余 {abandoned_remaining} 项"
         payload = {
             "type": "result",
-            "success": success_count > 0,
+            "success": False if ErrorCode.ACCOUNT_ABANDONED.value in fail_error_codes else success_count > 0,
             "message": summary,
             "duration_ms": 0,
         }
-        if success_count == 0 and len(fail_error_codes) == 1:
+        if ErrorCode.ACCOUNT_ABANDONED.value in fail_error_codes:
+            payload["error_code"] = ErrorCode.ACCOUNT_ABANDONED.value
+        elif success_count == 0 and len(fail_error_codes) == 1:
             payload["error_code"] = next(iter(fail_error_codes))
+        if ErrorCode.ACCOUNT_ABANDONED.value in fail_error_codes:
+            payload["extra"] = {"needs_manual": False}
         await sink.send_json(payload)
     else:
         await sink.send_json({
@@ -518,6 +538,9 @@ async def _execute_automation_job_body(
             save_subscription_status(account_id, dr.subscription_status, dr.subscription_expiry)
             if not cancel_token.is_cancelled:
                 await loop.run_in_executor(None, probe_region_after_cookies_saved, account_id)
+        if dr and is_account_abandoned_error(dr):
+            mark_account_abandoned(account_id)
+            disable_manual_handoff(dr)
         discover_payload = {
             "type": "result",
             "success": dr.success if dr else False,
@@ -671,6 +694,10 @@ async def _execute_automation_job_body(
             })
         return
 
+    if is_account_abandoned_error(result):
+        mark_account_abandoned(account_id)
+        disable_manual_handoff(result)
+
     new_totp_secret = ""
     if action == ACTION_REBIND_2FA and result.success:
         candidate = normalize_totp_key(
@@ -725,7 +752,7 @@ async def _execute_automation_job_body(
         ACTION_FAMILY_ACCEPT,
         ACTION_FAMILY_REMOVE,
         ACTION_FAMILY_LEAVE,
-    ):
+    ) and not is_account_abandoned_error(result):
         extra_data = {}
         if action == ACTION_FAMILY_INVITE:
             extra_data["invite_email"] = data.get("invite_email", "")

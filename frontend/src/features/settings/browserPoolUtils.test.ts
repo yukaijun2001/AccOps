@@ -13,6 +13,8 @@ describe('browserPoolUtils', () => {
     expect(clampInt(0, 1, 10, 3)).toBe(1);
     expect(clampInt(99, 1, 10, 3)).toBe(10);
     expect(clampInt(4.6, 1, 10, 3)).toBe(5);
+    expect(clampInt(99, 0, null, 0)).toBe(99);
+    expect(clampInt(-3, 0, null, 0)).toBe(0);
 
     expect(normalizeBrowserPoolSettings(null)).toEqual({
       max_concurrent_browsers: BROWSER_POOL_LIMITS.max_concurrent_browsers.defaultValue,
@@ -29,11 +31,16 @@ describe('browserPoolUtils', () => {
         browser_max_rss_mb: 99999,
       }),
     ).toEqual({
-      max_concurrent_browsers: 10,
+      max_concurrent_browsers: 20,
       browser_idle_timeout_minutes: 0,
       browser_manual_wait_minutes: 5,
       browser_max_rss_mb: 8192,
     });
+
+    expect(
+      normalizeBrowserPoolSettings({ max_concurrent_browsers: 0 })
+        .max_concurrent_browsers,
+    ).toBe(0);
   });
 
   it('formats reclaim idle browser feedback messages accurately', () => {

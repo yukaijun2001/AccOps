@@ -222,16 +222,16 @@ class AutomationJobManager:
         if slot_type == "http":
             return self._http_limit
         if self._browser_limit_override is not None:
-            return max(1, int(self._browser_limit_override))
+            return max(0, int(self._browser_limit_override))
         from services import runtime_config
 
-        return runtime_config.get_int("max_concurrent_browsers", default=3, min_value=1, max_value=10)
+        return runtime_config.get_int("max_concurrent_browsers", default=0, min_value=0)
 
     def _try_acquire_slot(self, slot_type: SlotType) -> tuple[bool, int, int]:
         limit = self._get_slot_limit(slot_type)
         with self._slot_lock:
             active = self._active_slots[slot_type]
-            if active < limit:
+            if limit <= 0 or active < limit:
                 self._active_slots[slot_type] = active + 1
                 return True, active + 1, limit
             return False, active, limit

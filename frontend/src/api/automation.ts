@@ -88,7 +88,7 @@ export const cancelAutomationJob = (accountId: number) =>
 export type PasswordChangeMode = 'random_each' | 'random_shared' | 'custom';
 
 export type PasswordBatchStatus = 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
-export type PasswordBatchItemStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled';
+export type PasswordBatchItemStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled' | 'skipped';
 
 export interface PasswordBatchItem {
   account_id: number;
@@ -119,6 +119,7 @@ export interface PasswordBatchSnapshot {
   success_count: number;
   failed_count: number;
   cancelled_count: number;
+  skipped_count: number;
   running_count: number;
   pending_count: number;
   active_account_id: number | null;
@@ -196,6 +197,7 @@ export interface DeviceSignoutBatchSnapshot {
   success_count: number;
   failed_count: number;
   cancelled_count: number;
+  skipped_count: number;
   running_count: number;
   pending_count: number;
   active_account_id: number | null;

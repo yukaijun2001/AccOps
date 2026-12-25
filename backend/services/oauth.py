@@ -12,6 +12,7 @@
 
 import logging
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 
 from core.constants import (
@@ -20,6 +21,10 @@ from core.constants import (
     SEL_PHONE_VERIFY_NEXT,
     SMS_POLL_INTERVAL,
     SMS_WAIT_TIMEOUT,
+)
+from services.account_abandoned import (
+    ABANDONED_STOP_MESSAGE,
+    is_google_account_abandoned,
 )
 from services.cancellation import (
     CancelledError,
@@ -93,11 +98,26 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
     Returns:
         AutomationResult
     """
-    from services.automation import StepTracker
+    from services.automation import ErrorCode, StepTracker
 
     tracker = StepTracker("oauth", on_step)
 
     try:
+        try:
+            initial_url = safe_url(page)
+        except CancelledError:
+            raise
+        except Exception:
+            initial_url = ""
+        if is_google_account_abandoned(initial_url):
+            return tracker.result(
+                False,
+                ABANDONED_STOP_MESSAGE,
+                step="abandoned",
+                extra={"needs_manual": False},
+                error_code=ErrorCode.ACCOUNT_ABANDONED,
+            )
+
         # Step 0: 年龄认证检测 (可通过设置关闭)
         from services.runtime_config import get_bool
         age_verify_enabled = get_bool("age_verify_enabled")
@@ -150,6 +170,15 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                     wait_page_stable(page, timeout=5)
                     continue
                 raise
+
+            if is_google_account_abandoned(current_url):
+                return tracker.result(
+                    False,
+                    ABANDONED_STOP_MESSAGE,
+                    step="abandoned",
+                    extra={"needs_manual": False},
+                    error_code=ErrorCode.ACCOUNT_ABANDONED,
+                )
 
             # 1) 检查是否已经回调 (拿到 code)
             code = check_for_code(current_url)
@@ -251,6 +280,14 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
         if not code:
             # 最后一次检查 URL
             final_url = safe_url(page)
+            if is_google_account_abandoned(final_url):
+                return tracker.result(
+                    False,
+                    ABANDONED_STOP_MESSAGE,
+                    step="abandoned",
+                    extra={"needs_manual": False},
+                    error_code=ErrorCode.ACCOUNT_ABANDONED,
+                )
             code = check_for_code(final_url)
             if not code:
                 return tracker.result(False, f"授权超时, 未获取到 code. URL: {final_url[:100]}", step="auth")
@@ -315,6 +352,25 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                     verify_result = auto_phone_verify_sync(page, validation_url, on_step, cancel_token=cancel_token)
                     verify_ok = verify_result.success if hasattr(verify_result, "success") else verify_result.get("success", False)
                     verify_msg = verify_result.message if hasattr(verify_result, "message") else verify_result.get("message", "")
+                    verify_error_code = (
+                        verify_result.error_code
+                        if hasattr(verify_result, "error_code")
+                        else verify_result.get("error_code")
+                        if hasattr(verify_result, "get")
+                        else None
+                    )
+                    if str(verify_error_code or "") in {
+                        ErrorCode.ACCOUNT_ABANDONED.value,
+                        str(ErrorCode.ACCOUNT_ABANDONED),
+                    }:
+                        tracker.step("自动接码验证", "fail", verify_msg or ABANDONED_STOP_MESSAGE)
+                        return tracker.result(
+                            False,
+                            ABANDONED_STOP_MESSAGE,
+                            step="abandoned",
+                            extra={"needs_manual": False},
+                            error_code=ErrorCode.ACCOUNT_ABANDONED,
+                        )
                     if verify_ok:
                         tracker.step("自动接码验证", "ok", verify_msg)
                         credential.pop("validation_url", None)
@@ -365,7 +421,7 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
     """
     from models.database import get_db_session
     from models.orm import Config, SmsProvider
-    from services.automation import StepTracker
+    from services.automation import ErrorCode, StepTracker
     from services.sms_api import create_provider
 
     tracker = StepTracker("phone_verify", on_step)
@@ -373,7 +429,39 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
     sms_api = None
     activation_id = None
     sms_finished = False
+
+    def _cancel_activation():
+        nonlocal activation_id
+        if sms_api is None or not activation_id or sms_finished:
+            activation_id = None
+            return
+        current_activation_id = activation_id
+        activation_id = None
+        try:
+            sms_api.cancel(current_activation_id)
+        except Exception as exc:
+            logger.warning("取消废弃号接码订单 %s 失败: %s", current_activation_id, exc)
+
+    def _finish_activation():
+        nonlocal activation_id, sms_finished
+        sms_api.finish(activation_id)
+        sms_finished = True
+        activation_id = None
+
+    def _abandoned_result():
+        _cancel_activation()
+        return tracker.result(
+            False,
+            ABANDONED_STOP_MESSAGE,
+            step="abandoned",
+            extra={"needs_manual": False},
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+        )
+
     try:
+        if is_google_account_abandoned(safe_url(page)):
+            return _abandoned_result()
+
         # Step 1: 获取接码提供商
         tracker.step("获取接码配置", "info")
         with get_db_session() as db:
@@ -397,6 +485,8 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
             cancel_token.check()
         tracker.step("打开验证页面", "info")
         safe_navigate(page, validation_url, min_wait=3.0)
+        if is_google_account_abandoned(safe_url(page)):
+            return _abandoned_result()
 
         # Step 3: 选择 "Verify your phone number"
         if "uplevelingstep/selection" in safe_url(page):
@@ -410,6 +500,8 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
                 return tracker.result(False, "未找到手机验证选项", step="select_method")
             safe_click(phone_option, page=page)
             wait_page_stable(page, timeout=10)
+            if is_google_account_abandoned(safe_url(page)):
+                return _abandoned_result()
             tracker.step("选择验证方式", "ok")
 
         # Step 4: 购买号码
@@ -435,7 +527,7 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
             wait_page_stable(page, timeout=10)
             phone_input = _find_phone_input(page, timeout=5)
         if not phone_input:
-            sms_api.cancel(activation_id)
+            _cancel_activation()
             return tracker.result(False, f"找不到手机号输入框, URL: {safe_url_for_log(page)}", step="phone_input")
 
         # 输入带+号的完整号码, Google 会自动切换国家
@@ -453,6 +545,8 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
         if next_btn:
             safe_click(next_btn, page=page)
             wait_page_stable(page, timeout=10)
+            if is_google_account_abandoned(safe_url(page)):
+                return _abandoned_result()
         tracker.step("已发送验证码", "ok")
 
         # 检查是否有错误 (号码无效等)
@@ -462,16 +556,44 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
             or safe_ele(page, "text:无法使用此电话号码", timeout=1)
         )
         if error_ele:
-            sms_api.cancel(activation_id)
+            _cancel_activation()
             return tracker.result(False, f"号码被拒绝: {phone_number}", step="phone_rejected")
 
         # Step 6: 等待验证码
         if cancel_token:
             cancel_token.check()
         tracker.step("等待验证码", "info", f"轮询中 (activation={activation_id})")
-        code_ok, code, sms_text = sms_api.wait_for_code(activation_id, timeout=SMS_WAIT_TIMEOUT, interval=SMS_POLL_INTERVAL)
+        deadline = time.monotonic() + SMS_WAIT_TIMEOUT
+        code_ok = False
+        code = ""
+        sms_text = ""
+        while time.monotonic() < deadline:
+            if is_google_account_abandoned(safe_url(page)):
+                return _abandoned_result()
+
+            status, info = sms_api.get_status(activation_id)
+            if status.startswith("RECEIVED:"):
+                code = status.split(":", 1)[1]
+                sms_text = info or code
+                code_ok = True
+                break
+            if status == "CANCEL":
+                sms_text = info or "已取消"
+                break
+            if status.startswith("ERROR:"):
+                sms_text = info or status
+                break
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep_active_cancel(min(SMS_POLL_INTERVAL, remaining), cancel_token)
+
+        if is_google_account_abandoned(safe_url(page)):
+            return _abandoned_result()
         if not code_ok:
-            sms_api.cancel(activation_id)
+            _cancel_activation()
+            sms_text = sms_text or "等待验证码超时"
             return tracker.result(False, f"未收到验证码: {sms_text}", step="wait_code")
         tracker.step("收到验证码", "ok", code)
 
@@ -487,7 +609,7 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
             or safe_ele(page, "input[type='tel']", timeout=3)
         )
         if not code_input:
-            sms_api.finish(activation_id)
+            _finish_activation()
             return tracker.result(False, "找不到验证码输入框", step="code_input")
 
         # 输入框预填了 "G-", 只需输入纯数字验证码
@@ -504,14 +626,17 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
         if verify_btn:
             safe_click(verify_btn, page=page)
             wait_page_stable(page, timeout=10)
+            if is_google_account_abandoned(safe_url(page)):
+                return _abandoned_result()
 
         # Step 8: 完成激活
-        sms_api.finish(activation_id)
-        sms_finished = True
+        _finish_activation()
         tracker.step("验证完成", "ok")
 
         # 检查是否成功 (页面跳转到成功页)
         current_url = safe_url(page)
+        if is_google_account_abandoned(current_url):
+            return _abandoned_result()
         if "auth_success" in current_url or "gemini-code-assist" in current_url or "myaccount" in current_url:
             return tracker.result(True, "手机号验证成功")
 
@@ -524,12 +649,9 @@ def auto_phone_verify_sync(page, validation_url: str, on_step=None, cancel_token
         return tracker.result(True, f"验证流程已完成, URL: {current_url[:80]}")
 
     except CancelledError:
-        if sms_api is not None and activation_id and not sms_finished:
-            try:
-                sms_api.cancel(activation_id)
-            except Exception:
-                pass
+        _cancel_activation()
         raise
     except Exception as e:
+        _cancel_activation()
         check_active_cancel(cancel_token)
         return tracker.result(False, f"自动验证异常: {e}", step="error")

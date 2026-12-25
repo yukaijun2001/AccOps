@@ -51,6 +51,12 @@ export const DashboardKpiRow: React.FC<DashboardKpiRowProps> = ({
 
   const runningBrowsers = res?.running_browsers ?? rt?.running_browsers ?? 0;
   const maxBrowsers = res?.max_concurrent_browsers;
+  const browserPoolLabel =
+    maxBrowsers == null
+      ? `${runningBrowsers}`
+      : maxBrowsers > 0
+        ? `${runningBrowsers}/${maxBrowsers}`
+        : `${runningBrowsers}/无上限`;
   const runningJobs = rt?.running_jobs ?? 0;
   const queuedJobs = res?.queued_jobs ?? 0;
   const isRuntimeActive = runningBrowsers > 0 || runningJobs > 0 || queuedJobs > 0;
@@ -151,6 +157,14 @@ export const DashboardKpiRow: React.FC<DashboardKpiRowProps> = ({
                 <Text type="secondary" className="dashboard-tabular">
                   退组 <Text strong style={{ fontSize: 12 }}>{acc?.retired ?? 0}</Text>
                 </Text>
+                {(acc?.abandoned ?? 0) > 0 ? (
+                  <Text type="warning" className="dashboard-tabular">
+                    废弃号{' '}
+                    <Text strong type="warning" style={{ fontSize: 12 }}>
+                      {acc?.abandoned}
+                    </Text>
+                  </Text>
+                ) : null}
                 <Text
                   type={(acc?.unusable ?? 0) > 0 ? 'danger' : 'secondary'}
                   className="dashboard-tabular"
@@ -377,7 +391,7 @@ export const DashboardKpiRow: React.FC<DashboardKpiRowProps> = ({
                       {runningBrowsers + runningJobs + queuedJobs}
                     </span>
                     <Text type="secondary" style={{ fontSize: 12 }} className="dashboard-tabular">
-                      浏览器 {maxBrowsers ? `${runningBrowsers}/${maxBrowsers}` : runningBrowsers} · 任务 {runningJobs}
+                      浏览器 {browserPoolLabel} · 任务 {runningJobs}
                       {queuedJobs > 0 ? ` · 排队 ${queuedJobs}` : ''}
                     </Text>
                   </Flex>

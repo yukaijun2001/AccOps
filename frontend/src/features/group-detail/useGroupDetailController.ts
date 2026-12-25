@@ -2,7 +2,6 @@ import { App, Modal } from 'antd'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import {
-  clearAccountStatus,
   createBrowserProfile,
   discoverFamily,
   downloadOAuthCredential,
@@ -11,8 +10,8 @@ import {
   getGroup,
   getOAuthCredential,
   launchBrowser,
-  markAccountUnusable,
   removeAccountFromGroup,
+  setAccountStatus,
   stopBrowser,
 } from '@/api'
 import { uploadToCliproxy } from '@/api/cliproxy'
@@ -33,6 +32,7 @@ import {
   useAutomationEvents,
   useAutomationOpStates,
 } from '@/contexts/automationContext'
+import { ACCOUNT_STATUS_SUCCESS_TEXT, type AccountStatus } from '@/constants/accountStatus'
 import type { Account, Group } from '@/types'
 import { shouldClearOpStateOnBrowserStop } from '@/types/automation'
 import { getErrorMessage, isBrowserPoolBusyError } from '@/utils/http'
@@ -572,23 +572,13 @@ export function useGroupDetailController(groupId: number) {
     }
   }, [loadGroup, msg])
 
-  const handleMarkUnusable = useCallback(async (accountId: number) => {
+  const handleStatusChange = useCallback(async (accountId: number, status: AccountStatus) => {
     try {
-      await markAccountUnusable(accountId)
-      msg.success('已标记为无法使用')
+      await setAccountStatus(accountId, status)
+      msg.success(ACCOUNT_STATUS_SUCCESS_TEXT[status])
       await loadGroup()
     } catch (error: unknown) {
-      msg.error(getErrorMessage(error, '标记失败'))
-    }
-  }, [loadGroup, msg])
-
-  const handleClearStatus = useCallback(async (accountId: number) => {
-    try {
-      await clearAccountStatus(accountId)
-      msg.success('已恢复正常状态')
-      await loadGroup()
-    } catch (error: unknown) {
-      msg.error(getErrorMessage(error, '操作失败'))
+      msg.error(getErrorMessage(error, '更新账号状态失败'))
     }
   }, [loadGroup, msg])
 
@@ -815,7 +805,6 @@ export function useGroupDetailController(groupId: number) {
     handleBatchStop,
     handleCancelOperation,
     handleClearSelectedEmails,
-    handleClearStatus,
     handleClearSwapManualEmails,
     handleClearUploadSelection,
     handleCloseRemoteDesktop,
@@ -825,7 +814,6 @@ export function useGroupDetailController(groupId: number) {
     handleClosePaymentsCountry,
     handleExecutePaymentsCountry,
     handleFieldModalOk,
-    handleMarkUnusable,
     handleOAuth,
     handleOpenRemoteDesktop,
     handleOperationClick,
@@ -836,6 +824,7 @@ export function useGroupDetailController(groupId: number) {
     handleSelectAllMembers,
     handleSelectAllSwapManualEmails,
     handleSelectAllUploadable,
+    handleStatusChange,
     handleToggleBrowser,
     handleToggleUploadSelect,
     handleUploadToCliproxy,

@@ -54,8 +54,7 @@ import {
   createBrowserProfile,
   launchBrowser,
   stopBrowser,
-  markAccountUnusable,
-  clearAccountStatus,
+  setAccountStatus,
   batchUpdateTags,
   batchUpdateRegion,
   batchCheckRegions,
@@ -76,6 +75,10 @@ import {
   type PasswordBatchItem,
   type PasswordBatchSnapshot,
 } from '@/api';
+import {
+  ACCOUNT_STATUS_SUCCESS_TEXT,
+  type AccountStatus,
+} from '@/constants/accountStatus';
 import { createAccountTableColumns, SELECTION_COLUMN_WIDTH } from '@/features/accountsTableColumns';
 import {
   type AccountTableRow,
@@ -214,6 +217,7 @@ const AccountsPage: React.FC = () => {
 
   // 地区检测与手动标记状态
   const [regionLoading, setRegionLoading] = useState<Set<number>>(new Set());
+  const [statusUpdating, setStatusUpdating] = useState<Set<number>>(new Set());
   const [batchRegionProbing, setBatchRegionProbing] = useState(false);
   const [batchRegionMarking, setBatchRegionMarking] = useState(false);
 
@@ -364,6 +368,7 @@ const AccountsPage: React.FC = () => {
       if (opKey === 'login') {
         setLoginFailHints((prev) => ({ ...prev, [accountId]: message }));
       }
+      void loadAccounts();
       void loadBrowserStatus();
     },
     onError: () => {
@@ -995,7 +1000,7 @@ const AccountsPage: React.FC = () => {
       content: (
         <div style={{ lineHeight: 1.7, fontSize: 13 }}>
           <p style={{ marginBottom: 6 }}>
-            将按浏览器并发上限并行执行，每个账号都只登出其他设备，并保留该账号当前浏览器里的登录会话。
+            将按浏览器并发设置并行执行（默认无上限），每个账号都只登出其他设备，并保留该账号当前浏览器里的登录会话。
           </p>
           <p style={{ marginBottom: 6 }}>
             每个账号独立记录进度与结果；触发人机验证时会保留对应浏览器和人工验证入口，其他账号继续执行。
@@ -1305,23 +1310,16 @@ const AccountsPage: React.FC = () => {
     });
   };
 
-  const handleMarkUnusable = async (id: number) => {
+  const handleStatusChange = async (id: number, status: AccountStatus) => {
+    setStatusUpdating((prev) => updateLoadingAccountSet(prev, id, true));
     try {
-      await markAccountUnusable(id);
-      msg.success('已标记为无法使用');
+      await setAccountStatus(id, status);
+      msg.success(ACCOUNT_STATUS_SUCCESS_TEXT[status]);
       void loadAccounts();
     } catch (error: unknown) {
-      msg.error(getErrorMessage(error, '标记失败'));
-    }
-  };
-
-  const handleClearStatus = async (id: number) => {
-    try {
-      await clearAccountStatus(id);
-      msg.success('已恢复正常状态');
-      void loadAccounts();
-    } catch (error: unknown) {
-      msg.error(getErrorMessage(error, '操作失败'));
+      msg.error(getErrorMessage(error, '更新账号状态失败'));
+    } finally {
+      setStatusUpdating((prev) => updateLoadingAccountSet(prev, id, false));
     }
   };
 
@@ -1600,6 +1598,7 @@ const AccountsPage: React.FC = () => {
     signoutNeedsManual: signoutNeedsManualSet,
     regionLoading,
     shareGoogleOneRunning: shareGoogleOneRunningSet,
+    statusUpdating,
     loginFailHints,
     opStates: automationOpStates,
     masked,
@@ -1622,8 +1621,7 @@ const AccountsPage: React.FC = () => {
     onSignoutOtherDevices: handleSignoutOtherDevices,
     onShareGoogleOne: handleShareGoogleOne,
     onStopBrowser: handleStopBrowser,
-    onMarkUnusable: handleMarkUnusable,
-    onClearStatus: handleClearStatus,
+    onStatusChange: handleStatusChange,
   });
 
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>(() => {

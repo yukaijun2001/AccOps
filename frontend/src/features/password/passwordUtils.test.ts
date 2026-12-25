@@ -15,6 +15,8 @@ import {
 } from './passwordUtils'
 import { createAccountTableColumns } from '@/features/accountsTableColumns'
 import { maskSecret } from '@/utils/mask'
+import { AccountStatusSelect } from '@/components/AccountStatusSelect'
+import { ACCOUNT_STATUS_OPTIONS, getAccountStatusMeta } from '@/constants/accountStatus'
 
 describe('passwordUtils', () => {
   it('generates alphanumeric passwords with uppercase, lowercase and digits across valid lengths', () => {
@@ -129,12 +131,12 @@ describe('passwordUtils', () => {
       passwordRunning: new Set(),
       regionLoading: new Set(),
       shareGoogleOneRunning: new Set(),
+      statusUpdating: new Set(),
       loginFailHints: {},
       opStates: {},
       masked: false,
       onChangePassword: noop,
       onCheckRegion: noop,
-      onClearStatus: noop,
       onCopyFullAccount: noop,
       onCopyText: noop,
       onCopyTotpCode: noop,
@@ -143,13 +145,13 @@ describe('passwordUtils', () => {
       onExportAccount: noop,
       onFilterFamilyGroup: noop,
       onLaunchAndLogin: noop,
-      onMarkUnusable: noop,
       onNavigateFamilyGroup: noop,
       onOpenOperationLog: noop,
       onOpenRemoteDesktop: noop,
       onRebind2FA: noop,
       onSignoutOtherDevices: noop,
       onShareGoogleOne: noop,
+      onStatusChange: noop,
       onStopBrowser: noop,
     })
     const keys = columns.map((c) => c.key)
@@ -159,5 +161,61 @@ describe('passwordUtils', () => {
     expect(keys[2]).toBe('new_totp_secret')
     expect((columns[2] as { dataIndex?: unknown }).dataIndex).toBe('new_totp_secret')
     expect(keys).toContain('progress')
+  })
+
+  it('renders the account status column as a manual dropdown', () => {
+    const noop = () => {}
+    const columns = createAccountTableColumns({
+      browserLoading: new Set(),
+      browserRunning: new Set(),
+      passwordRunning: new Set(),
+      regionLoading: new Set(),
+      shareGoogleOneRunning: new Set(),
+      statusUpdating: new Set(),
+      loginFailHints: {},
+      opStates: {},
+      masked: false,
+      onChangePassword: noop,
+      onCheckRegion: noop,
+      onCopyFullAccount: noop,
+      onCopyText: noop,
+      onCopyTotpCode: noop,
+      onDelete: noop,
+      onEdit: noop,
+      onExportAccount: noop,
+      onFilterFamilyGroup: noop,
+      onLaunchAndLogin: noop,
+      onNavigateFamilyGroup: noop,
+      onOpenOperationLog: noop,
+      onOpenRemoteDesktop: noop,
+      onRebind2FA: noop,
+      onSignoutOtherDevices: noop,
+      onShareGoogleOne: noop,
+      onStatusChange: noop,
+      onStopBrowser: noop,
+    })
+    const statusColumn = columns.find((column) => column.key === 'use_status') as
+      | { render?: (value: unknown, record: unknown) => unknown }
+      | undefined
+    expect(statusColumn?.render).toBeTypeOf('function')
+
+    const element = statusColumn!.render!(undefined, {
+      id: 7,
+      email: 'status@example.com',
+      status: 'retired',
+      _rowKind: 'account',
+    }) as { type?: unknown; props?: { status?: string; loading?: boolean } }
+
+    expect(element.type).toBe(AccountStatusSelect)
+    expect(element.props?.status).toBe('retired')
+    expect(element.props?.loading).toBe(false)
+
+    expect(ACCOUNT_STATUS_OPTIONS.map((item) => item.value)).toEqual([
+      '',
+      'unusable',
+      'retired',
+      'abandoned',
+    ])
+    expect(getAccountStatusMeta('abandoned').label).toBe('废弃号')
   })
 })

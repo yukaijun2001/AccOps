@@ -74,12 +74,21 @@ describe('automation state helpers', () => {
         resultExtra: { needs_manual: true },
       }),
     ).toBe(true)
+    expect(
+      needsManualDesktopIntervention({
+        ...createAccountOpState(null),
+        resultSuccess: false,
+        resultErrorCode: 'account_abandoned',
+        resultExtra: { needs_manual: true, resume_action: 'login' },
+      }),
+    ).toBe(false)
   })
 
   it('formats known error badges and ignores unknown codes', () => {
     expect(formatAutomationErrorBadge('captcha_required')).toBe('人机验证')
     expect(formatAutomationErrorBadge('home_address_preflight_failed')).toBe('住址检查失败')
     expect(formatAutomationErrorBadge('invalid_credentials')).toBe('凭据异常')
+    expect(formatAutomationErrorBadge('account_abandoned')).toBe('废弃号')
     expect(formatAutomationErrorBadge('cancelled')).toBe('已取消')
     expect(formatAutomationErrorBadge('unknown_code')).toBeNull()
     expect(formatAutomationErrorBadge(null)).toBeNull()

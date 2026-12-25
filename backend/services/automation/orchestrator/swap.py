@@ -20,6 +20,11 @@ from core.constants import (
 )
 from models.database import get_db_session
 from models.orm import Account, BrowserProfile
+from services.account_abandoned import (
+    ABANDONED_STOP_MESSAGE,
+    is_account_abandoned,
+    is_account_abandoned_error,
+)
 from services.automation.persistence import (
     decrypt_field,
     save_browser_cookies,
@@ -109,6 +114,7 @@ def _swap_batch_load_sub_accounts(emails: list[str]) -> dict[str, dict]:
             bp = profile_by_account.get(sub.id)
             result[sub.email.lower()] = {
                 "id": sub.id,
+                "status": getattr(sub, "status", "") or "",
                 "password": decrypt_field(sub.password),
                 "totp_secret": decrypt_field(sub.totp_secret) or "",
                 "recovery_email": decrypt_field(sub.recovery_email) or "",
@@ -185,6 +191,8 @@ async def _swap_phase_remove(
         else:
             fail_msg = result.message if result else (str(error) if error else "移除失败")
             await ws.send_json({"type": "step", "name": f"移除 {email}", "status": "fail", "message": fail_msg[:120]})
+            if is_account_abandoned_error(result):
+                break
 
     await ws.send_json({"type": "step", "name": "移除完成", "status": "ok", "message": f"移除 {remove_success}/{len(remove_emails)}"})
     return remove_success
@@ -215,6 +223,11 @@ async def _swap_phase_login_and_accept(
         info = sub_map.get(email.lower())
         if not info:
             login_fail.append(f"{email}: 账号不存在")
+            continue
+        if info.get("status") == "abandoned":
+            message = f"{email}: {ABANDONED_STOP_MESSAGE}"
+            login_fail.append(message)
+            await ws.send_json({"type": "step", "name": f"登录 {email}", "status": "fail", "message": message[:120]})
             continue
 
         cookies_json = info["cookies_json"]
@@ -483,6 +496,16 @@ async def handle_family_swap(
     if cancel_token.is_cancelled:
         await _send_cancelled_result(ws)
         return False
+    if is_account_abandoned(account_id):
+        await ws.send_json({
+            "type": "result",
+            "success": False,
+            "message": ABANDONED_STOP_MESSAGE,
+            "error_code": ErrorCode.ACCOUNT_ABANDONED.value,
+            "extra": {"needs_manual": False},
+            "duration_ms": 0,
+        })
+        return True
 
     if not remove_emails:
         emails, _ = await asyncio.get_running_loop().run_in_executor(
@@ -534,11 +557,24 @@ async def handle_family_swap(
                 await _send_cancelled_result(ws)
                 return False
             if remove_success < len(remove_emails):
+                main_abandoned = is_account_abandoned(account_id)
                 await ws.send_json({
                     "type": "result",
                     "success": False,
-                    "message": f"移除未全部成功 ({remove_success}/{len(remove_emails)}), 已中止换号",
+                    "message": (
+                        ABANDONED_STOP_MESSAGE
+                        if main_abandoned
+                        else f"移除未全部成功 ({remove_success}/{len(remove_emails)}), 已中止换号"
+                    ),
                     "duration_ms": 0,
+                    **(
+                        {
+                            "error_code": ErrorCode.ACCOUNT_ABANDONED.value,
+                            "extra": {"needs_manual": False},
+                        }
+                        if main_abandoned
+                        else {}
+                    ),
                 })
                 return True
 
@@ -575,6 +611,16 @@ async def handle_family_swap(
                 invite_success.append(email)
                 sync_group_after_action(ACTION_FAMILY_INVITE, account_id, True, result.message, {"invite_email": email})
             else:
+                if is_account_abandoned_error(result):
+                    await ws.send_json({
+                        "type": "result",
+                        "success": False,
+                        "message": result.message or ABANDONED_STOP_MESSAGE,
+                        "error_code": ErrorCode.ACCOUNT_ABANDONED.value,
+                        "extra": {"needs_manual": False},
+                        "duration_ms": 0,
+                    })
+                    return True
                 invite_fail.append(f"{email}: {result.message if result else error}")
 
         await ws.send_json({"type": "step", "name": "邀请完成", "status": "ok", "message": f"邀请成功 {len(invite_success)}/{actual_count}"})
@@ -585,7 +631,12 @@ async def handle_family_swap(
     finally:
         # 主号阶段完成后先保存 Cookies 并释放活跃锁；若是本流程自动拉起的主号浏览器，
         # 在进入子号登录前主动关闭，避免单换号任务同时占 2 个浏览器槽位引发并发死锁。
-        if not cancel_token.is_cancelled and profile_id and browser_manager.is_running(profile_id):
+        if (
+            not cancel_token.is_cancelled
+            and profile_id
+            and browser_manager.is_running(profile_id)
+            and not is_account_abandoned(account_id)
+        ):
             try:
                 save_browser_cookies(account_id, profile_id)
             except Exception:

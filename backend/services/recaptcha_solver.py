@@ -29,11 +29,21 @@ logger = logging.getLogger(__name__)
 NOCAPTCHA_UNIVERSAL_URL = "https://api.nocaptcha.io/api/wanda/recaptcha/universal"
 NOCAPTCHA_ENTERPRISE_URL = "https://api.nocaptcha.io/api/wanda/recaptcha/enterprise"
 
-NOCAPTCHA_HTTP_TIMEOUT_SECONDS = 50.0
+NOCAPTCHA_SOLVE_TIMEOUT_SECONDS = 50.0
+# 服务端最多会花 solve timeout 解题；客户端必须再多留出网络传输和响应解析时间。
+# 两者以前共用 50 秒，恰好卡在边界时客户端会先抛 ReadTimeout，导致已经完成的
+# noCaptcha 任务也被误判为失败。
+NOCAPTCHA_HTTP_TIMEOUT_SECONDS = 75.0
+NOCAPTCHA_REQUEST_ATTEMPTS = 2
+NOCAPTCHA_RETRY_DELAY_SECONDS = 1.0
 NOCAPTCHA_SOLVE_WAIT_SECONDS = 15.0
 NOCAPTCHA_PROBE_WAIT_SECONDS = 4.0
 
 StepCallback = Callable[[str, str, str], None]
+
+
+class _NoCaptchaTransientError(ValueError):
+    """noCaptcha 临时故障，可安全重试；认证/余额等业务错误禁止重试。"""
 
 
 @dataclass(frozen=True)
@@ -460,7 +470,7 @@ def _build_token_payload(challenge: RecaptchaChallenge) -> dict[str, Any]:
         "size": challenge.size,
         "title": challenge.title,
         "internal": False,
-        "timeout": int(NOCAPTCHA_HTTP_TIMEOUT_SECONDS),
+        "timeout": int(NOCAPTCHA_SOLVE_TIMEOUT_SECONDS),
     }
     if challenge.size == "invisible" and challenge.action:
         payload["action"] = challenge.action
@@ -484,6 +494,22 @@ def _parse_token_response(data: Any) -> NoCaptchaToken:
         raise ValueError("noCaptcha 返回格式无效")
     if str(data.get("status")) != "1":
         message = str(data.get("msg") or "noCaptcha 调用失败").strip()
+        normalized = message.casefold()
+        if any(
+            marker in normalized
+            for marker in (
+                "系统繁忙",
+                "服务繁忙",
+                "请求频繁",
+                "稍后重试",
+                "超时",
+                "timeout",
+                "timed out",
+                "busy",
+                "rate limit",
+            )
+        ):
+            raise _NoCaptchaTransientError(message[:160])
         raise ValueError(message[:160])
     body = data.get("data")
     if not isinstance(body, dict):
@@ -519,11 +545,60 @@ def _request_token(
     finally:
         unregister()
         client.close()
+    if response.status_code in {408, 425, 429} or 500 <= response.status_code < 600:
+        raise _NoCaptchaTransientError(
+            f"noCaptcha 服务暂时不可用（HTTP {response.status_code}）"
+        )
+    if not 200 <= response.status_code < 300:
+        raise ValueError(f"noCaptcha 请求被拒绝（HTTP {response.status_code}）")
     try:
         data = response.json()
     except Exception as exc:
         raise ValueError(f"noCaptcha 返回非 JSON（HTTP {response.status_code}）") from exc
     return _parse_token_response(data)
+
+
+def _is_retryable_request_error(exc: Exception) -> bool:
+    return isinstance(exc, (_NoCaptchaTransientError, httpx.TransportError))
+
+
+def _request_token_with_retry(
+    challenge: RecaptchaChallenge,
+    api_key: str,
+    *,
+    on_step: StepCallback | None = None,
+    cancel_token=None,
+) -> NoCaptchaToken:
+    attempts = max(1, int(NOCAPTCHA_REQUEST_ATTEMPTS))
+    for attempt in range(1, attempts + 1):
+        check_active_cancel(cancel_token)
+        try:
+            return _request_token(
+                challenge,
+                api_key,
+                cancel_token=cancel_token,
+            )
+        except CancelledError:
+            raise
+        except Exception as exc:
+            if attempt >= attempts or not _is_retryable_request_error(exc):
+                raise
+            reason = (
+                "请求超时"
+                if isinstance(exc, httpx.TimeoutException)
+                else "网络或服务临时异常"
+            )
+            message = f"noCaptcha {reason}，正在重试（{attempt + 1}/{attempts}）"
+            logger.warning(
+                "[nocaptcha] 第 %s/%s 次请求失败（%s），%.1f 秒后重试",
+                attempt,
+                attempts,
+                exc,
+                NOCAPTCHA_RETRY_DELAY_SECONDS,
+            )
+            _emit_step(on_step, "人机验证打码", "info", message)
+            sleep_active_cancel(NOCAPTCHA_RETRY_DELAY_SECONDS, cancel_token)
+    raise AssertionError("noCaptcha 重试循环未返回结果")
 
 
 def _inject_token(page, challenge: RecaptchaChallenge, token: str) -> dict[str, Any]:
@@ -635,7 +710,12 @@ def solve_recaptcha_if_enabled(
     _emit_step(on_step, "人机验证打码", "info", "已检测到 Google reCAPTCHA，正在调用 noCaptcha")
 
     try:
-        token = _request_token(challenge, api_key, cancel_token=cancel_token)
+        token = _request_token_with_retry(
+            challenge,
+            api_key,
+            on_step=on_step,
+            cancel_token=cancel_token,
+        )
     except CancelledError:
         raise
     except Exception as exc:

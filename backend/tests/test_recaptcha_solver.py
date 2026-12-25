@@ -155,7 +155,86 @@ def test_request_token_posts_documented_enterprise_request(monkeypatch):
     assert captured["json"]["sa"] == "signin"
     assert captured["json"]["s"] == "opaque-session-value"
     assert captured["json"]["internal"] is False
+    assert captured["json"]["timeout"] == 50
+    assert captured["timeout"].connect == 10.0
+    assert captured["timeout"].read == 75.0
     assert captured["closed"] is True
+
+
+def test_transient_request_timeout_retries_once_then_succeeds(monkeypatch):
+    challenge = solver.RecaptchaChallenge(
+        sitekey="6LctestSiteKey00000000000000000000045",
+        size="normal",
+        enterprise=True,
+        action="signin",
+        title="Sign in - Google Accounts",
+        referer="https://accounts.google.com/v3/signin/challenge/recaptcha?TL=abc",
+    )
+    attempts: list[str] = []
+    sleeps: list[float] = []
+    steps: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(solver.runtime_config, "get_bool", lambda _key: True)
+    monkeypatch.setattr(solver.runtime_config, "get_str", lambda _key: "user-token")
+    monkeypatch.setattr(solver, "_detect_challenge", lambda _page: challenge)
+    monkeypatch.setattr(solver, "NOCAPTCHA_RETRY_DELAY_SECONDS", 0.25)
+
+    def fake_request(_challenge, _api_key, *, cancel_token=None):
+        attempts.append("request")
+        if len(attempts) == 1:
+            raise solver.httpx.ReadTimeout("The read operation timed out")
+        return solver.NoCaptchaToken(token="retry-token", request_id="retry-ok")
+
+    monkeypatch.setattr(solver, "_request_token", fake_request)
+    monkeypatch.setattr(
+        solver,
+        "_inject_token",
+        lambda *_args, **_kwargs: {"textareas": 1, "callbacks": 1},
+    )
+    monkeypatch.setattr(solver, "_wait_for_challenge_transition", lambda *_a, **_kw: True)
+    monkeypatch.setattr(solver, "sleep_active_cancel", lambda seconds, _token=None: sleeps.append(seconds))
+
+    assert solver.solve_recaptcha_if_enabled(
+        "fake-page",
+        on_step=lambda *args: steps.append(args),
+    ) is True
+    assert len(attempts) == 2
+    assert sleeps == [0.25]
+    assert any("请求超时" in message and "重试（2/2）" in message for _, _, message in steps)
+
+
+def test_transient_request_failure_stops_after_configured_attempts(monkeypatch):
+    challenge = solver.RecaptchaChallenge(
+        sitekey="6LctestSiteKey00000000000000000000046",
+        size="normal",
+        enterprise=True,
+        action="signin",
+        title="Sign in - Google Accounts",
+        referer="https://accounts.google.com/v3/signin/challenge/recaptcha?TL=abc",
+    )
+    attempts: list[str] = []
+    monkeypatch.setattr(solver.runtime_config, "get_bool", lambda _key: True)
+    monkeypatch.setattr(solver.runtime_config, "get_str", lambda _key: "user-token")
+    monkeypatch.setattr(solver, "_detect_challenge", lambda _page: challenge)
+    monkeypatch.setattr(solver, "NOCAPTCHA_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(solver, "sleep_active_cancel", lambda *_args, **_kwargs: None)
+
+    def fake_request(_challenge, _api_key, *, cancel_token=None):
+        attempts.append("request")
+        raise solver._NoCaptchaTransientError("noCaptcha 服务暂时不可用（HTTP 503）")
+
+    monkeypatch.setattr(solver, "_request_token", fake_request)
+
+    assert solver.solve_recaptcha_if_enabled("fake-page") is False
+    assert len(attempts) == solver.NOCAPTCHA_REQUEST_ATTEMPTS
+
+
+def test_parse_token_response_marks_only_transient_business_errors_retryable():
+    with pytest.raises(solver._NoCaptchaTransientError, match="系统繁忙"):
+        solver._parse_token_response({"status": -1, "msg": "系统繁忙，请稍后重试"})
+
+    with pytest.raises(ValueError, match="余额不足") as exc_info:
+        solver._parse_token_response({"status": -2, "msg": "余额不足"})
+    assert not isinstance(exc_info.value, solver._NoCaptchaTransientError)
 
 
 def test_sitekey_html_fallback_and_google_html_unescape(monkeypatch):
@@ -245,12 +324,19 @@ def test_api_failure_keeps_manual_fallback(monkeypatch):
     monkeypatch.setattr(solver.runtime_config, "get_bool", lambda key: True)
     monkeypatch.setattr(solver.runtime_config, "get_str", lambda key: "bad-token")
     monkeypatch.setattr(solver, "_detect_challenge", lambda _page: challenge)
-    monkeypatch.setattr(solver, "_request_token", lambda *a, **kw: (_ for _ in ()).throw(ValueError("余额不足")))
+    attempts: list[str] = []
+
+    def fail_request(*_args, **_kwargs):
+        attempts.append("request")
+        raise ValueError("余额不足")
+
+    monkeypatch.setattr(solver, "_request_token", fail_request)
     steps: list[tuple[str, str, str]] = []
     assert solver.solve_recaptcha_if_enabled(
         object(),
         on_step=lambda *args: steps.append(args),
     ) is False
+    assert attempts == ["request"]
     assert any(status == "fail" and "余额不足" in msg and "人工接管" in msg for _, status, msg in steps)
 
 

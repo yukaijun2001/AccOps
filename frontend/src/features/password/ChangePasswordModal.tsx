@@ -223,7 +223,7 @@ export function ChangePasswordModal({
             }}
           >
             <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
-              将并行修改以下 {targets.length} 个账号（并发数受系统设置中的浏览器并发上限控制，触发人机验证的账号会保留浏览器等待人工处理）：
+              将并行修改以下 {targets.length} 个账号（浏览器并发默认无上限，可在系统设置按需限流；触发人机验证的账号会保留浏览器等待人工处理）：
             </Text>
             <Flex gap={4} wrap>
               {previewAccounts.map((acc) => (

@@ -17,6 +17,10 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from core.constants import ACTION_PAYMENTS_CLOSE_PROFILE
 from core.parsing import with_google_hl
+from services.account_abandoned import (
+    ABANDONED_STOP_MESSAGE,
+    is_google_account_abandoned,
+)
 from services.auth_steps import (
     enter_password,
     enter_totp,
@@ -80,6 +84,15 @@ class PaymentsManualVerificationError(PaymentsProtocolError):
     ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.current_url = current_url
+
+
+class PaymentsAccountAbandonedError(PaymentsProtocolError):
+    """Google 已将账号导向 /signin/rejected，立即终止且不进入人工接管。"""
+
+    def __init__(self, message: str = ABANDONED_STOP_MESSAGE, *, current_url: str = "") -> None:
+        super().__init__(message)
+        self.error_code = ErrorCode.ACCOUNT_ABANDONED
         self.current_url = current_url
 
 _US_STATE_NAMES = {
@@ -1039,11 +1052,22 @@ def _surfaces(page) -> list[Any]:
     return rows
 
 
+def _raise_if_google_account_abandoned(page) -> None:
+    """任一 tab/iframe 落到精确的 Google 废弃页时立即抛终止异常。"""
+    for surface in _surfaces(page):
+        url = _safe_url_folded(surface)
+        if is_google_account_abandoned(url):
+            raise PaymentsAccountAbandonedError(
+                current_url=sanitize_url_for_display(url),
+            )
+
+
 def _find_frame(page, url_pattern: str, *, timeout: float = 25.0, cancel_token=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if cancel_token is not None and cancel_token.is_cancelled:
             return None
+        _raise_if_google_account_abandoned(page)
         for surface in _surfaces(page):
             try:
                 if url_pattern in safe_url(surface):
@@ -1385,6 +1409,7 @@ def _find_settings_frame(
     while time.monotonic() < deadline:
         if cancel_token is not None and cancel_token.is_cancelled:
             return None
+        _raise_if_google_account_abandoned(page)
         for frame in _settings_frames(page):
             if (
                 _is_settings_content(_visible_text(frame))
@@ -2382,6 +2407,9 @@ def _detect_reauth_blocker(
         if not _is_accounts_google_auth_url(url):
             continue
         text = _visible_text(surface).casefold()
+        if is_google_account_abandoned(url, text=text):
+            _bring_auth_tab_to_front(surface, page)
+            return ("abandoned", ABANDONED_STOP_MESSAGE)
         if any(m in url for m in _REAUTH_CAPTCHA_URL_MARKERS) or any(
             m in text for m in _REAUTH_CAPTCHA_TEXT_MARKERS
         ):
@@ -2392,6 +2420,9 @@ def _detect_reauth_blocker(
                 on_step=on_step,
             ):
                 return None
+            current_url = _safe_url_folded(surface)
+            if is_google_account_abandoned(current_url, text=_visible_text(surface)):
+                return ("abandoned", ABANDONED_STOP_MESSAGE)
             return (
                 "captcha",
                 "Google 重验证触发人机验证 (reCAPTCHA)，请打开远程桌面 (noVNC) 完成验证后重试",
@@ -2547,6 +2578,11 @@ def _authenticate_until(
         )
         if blocker:
             kind, msg = blocker
+            if kind == "abandoned":
+                raise PaymentsAccountAbandonedError(
+                    msg,
+                    current_url=_first_auth_display_url(page),
+                )
             if kind == "captcha":
                 raise PaymentsManualVerificationError(
                     msg,
@@ -3017,6 +3053,7 @@ def _settings_snapshot_for(
     resume_label: str = "继续改美区",
 ) -> tuple[PaymentsSettingsSnapshot, str]:
     """加载 Settings iframe 并处理可能出现的 TOTP 验证。"""
+    _raise_if_google_account_abandoned(page)
     authuser = _navigate_payments_wrapper(page, PAYMENTS_SETTINGS_PATH, authuser, cancel_token)
     if _is_no_profile_landing(page):
         return PaymentsSettingsSnapshot(raw_text="No payments profile"), authuser
@@ -3049,6 +3086,7 @@ def _settings_snapshot_for(
     while not frame and time.monotonic() < deadline:
         if cancel_token is not None and cancel_token.is_cancelled:
             break
+        _raise_if_google_account_abandoned(page)
         if _is_no_profile_landing(page):
             return PaymentsSettingsSnapshot(raw_text="No payments profile"), authuser
         current_url = safe_url(page)
@@ -3063,6 +3101,7 @@ def _settings_snapshot_for(
                     deadline = max(deadline, time.monotonic() + 30.0)
                     _sleep_cancel(0.3)
                     continue
+                _raise_if_google_account_abandoned(page)
                 raise PaymentsManualVerificationError(
                     f"Google 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成验证后点击「{resume_label}」",
                     error_code=ErrorCode.CAPTCHA_REQUIRED,
@@ -3090,6 +3129,11 @@ def _settings_snapshot_for(
         )
         if reauth_blocker:
             blocker_kind, blocker_msg = reauth_blocker
+            if blocker_kind == "abandoned":
+                raise PaymentsAccountAbandonedError(
+                    blocker_msg,
+                    current_url=_first_auth_display_url(page),
+                )
             if blocker_kind == "captcha":
                 raise PaymentsManualVerificationError(
                     blocker_msg,
@@ -3954,6 +3998,11 @@ def _cancel_single_google_ads_account(
                     deadline = max(deadline, time.monotonic() + 30.0)
                     _sleep_cancel(0.3)
                     continue
+                abandoned_url = _safe_url_folded(tab)
+                if is_google_account_abandoned(abandoned_url, text=_visible_text(tab)):
+                    raise PaymentsAccountAbandonedError(
+                        current_url=sanitize_url_for_display(abandoned_url),
+                    )
                 raise PaymentsManualVerificationError(
                     f"Google Ads 触发人机验证 (reCAPTCHA)，请先打开远程桌面 (noVNC) 完成后点击「{resume_label}」",
                     error_code=ErrorCode.CAPTCHA_REQUIRED,
@@ -5626,6 +5675,7 @@ def _open_instrument_manager(
     cancel_token=None,
     on_step=None,
 ):
+    _raise_if_google_account_abandoned(page)
     current_url = safe_url(page).casefold()
     already_on_signup = "payments.google.com" in current_url and "/signup" in current_url
     if already_on_signup:
@@ -5659,12 +5709,18 @@ def _open_instrument_manager(
             authuser = _navigate_payments_wrapper(page, "home/signup", authuser, cancel_token)
             already_on_signup = False
         blocker = _detect_reauth_blocker(page, on_step=on_step)
-        if blocker and blocker[0] == "captcha":
-            raise PaymentsManualVerificationError(
-                blocker[1],
-                error_code=ErrorCode.CAPTCHA_REQUIRED,
-                current_url=_first_auth_display_url(page),
-            )
+        if blocker:
+            if blocker[0] == "abandoned":
+                raise PaymentsAccountAbandonedError(
+                    blocker[1],
+                    current_url=_first_auth_display_url(page),
+                )
+            if blocker[0] == "captcha":
+                raise PaymentsManualVerificationError(
+                    blocker[1],
+                    error_code=ErrorCode.CAPTCHA_REQUIRED,
+                    current_url=_first_auth_display_url(page),
+                )
         _enter_auth_if_present(page, password, totp_secret)
         _sleep_cancel(1.0)
     raise PaymentsProtocolError("美国 Payments signup 页面未加载 instrument_manager")
@@ -5890,6 +5946,7 @@ def change_payments_country_sync(
     check_active_cancel(cancel_token)
     authuser = ""
     try:
+        _raise_if_google_account_abandoned(page)
         close_resume_ctx = _detect_active_close_profile_context(page)
         if (
             not close_resume_ctx
@@ -5908,12 +5965,18 @@ def change_payments_country_sync(
         if close_resume_ctx:
             if close_resume_ctx == "popup_reauth":
                 blocker = _detect_reauth_blocker(page, on_step=tracker.step)
-                if blocker and blocker[0] == "captcha":
-                    raise PaymentsManualVerificationError(
-                        blocker[1],
-                        error_code=ErrorCode.CAPTCHA_REQUIRED,
-                        current_url=_first_auth_display_url(page),
-                    )
+                if blocker:
+                    if blocker[0] == "abandoned":
+                        raise PaymentsAccountAbandonedError(
+                            blocker[1],
+                            current_url=_first_auth_display_url(page),
+                        )
+                    if blocker[0] == "captcha":
+                        raise PaymentsManualVerificationError(
+                            blocker[1],
+                            error_code=ErrorCode.CAPTCHA_REQUIRED,
+                            current_url=_first_auth_display_url(page),
+                        )
             tracker.step("读取当前 Payments Settings", "info")
             snapshot, authuser = _read_existing_settings_snapshot(page, authuser)
             if snapshot is not None:
@@ -6091,6 +6154,20 @@ def change_payments_country_sync(
         check_active_cancel(cancel_token)
         _record_result(account_id, result, extra)
         return result
+    except PaymentsAccountAbandonedError as exc:
+        current_url = exc.current_url or _first_auth_display_url(page)
+        extra.update(
+            needs_manual=False,
+            current_url=current_url,
+        )
+        extra.pop("resume_action", None)
+        return tracker.result(
+            False,
+            str(exc) or ABANDONED_STOP_MESSAGE,
+            step="abandoned",
+            extra=extra,
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+        )
     except PaymentsManualVerificationError as exc:
         current_url = exc.current_url or _first_auth_display_url(page)
         extra.update(
@@ -6204,6 +6281,7 @@ def close_payments_profile_sync(
     check_active_cancel(cancel_token)
     authuser = ""
     try:
+        _raise_if_google_account_abandoned(page)
         close_resume_ctx = _detect_active_close_profile_context(page)
         if (
             not close_resume_ctx
@@ -6267,12 +6345,18 @@ def close_payments_profile_sync(
                     on_step=tracker.step,
                     task_label=_CLOSE_PROFILE_TASK_LABEL,
                 )
-                if blocker and blocker[0] == "captcha":
-                    raise PaymentsManualVerificationError(
-                        blocker[1],
-                        error_code=ErrorCode.CAPTCHA_REQUIRED,
-                        current_url=_first_auth_display_url(page),
-                    )
+                if blocker:
+                    if blocker[0] == "abandoned":
+                        raise PaymentsAccountAbandonedError(
+                            blocker[1],
+                            current_url=_first_auth_display_url(page),
+                        )
+                    if blocker[0] == "captcha":
+                        raise PaymentsManualVerificationError(
+                            blocker[1],
+                            error_code=ErrorCode.CAPTCHA_REQUIRED,
+                            current_url=_first_auth_display_url(page),
+                        )
             tracker.step("读取当前支付资料", "info", "检测到待继续的关闭资料会话")
             snapshot, authuser = _read_existing_settings_snapshot(page, authuser)
             if snapshot is None:
@@ -6444,6 +6528,20 @@ def close_payments_profile_sync(
         )
         check_active_cancel(cancel_token)
         return result
+    except PaymentsAccountAbandonedError as exc:
+        current_url = exc.current_url or _first_auth_display_url(page)
+        extra.update(
+            needs_manual=False,
+            current_url=current_url,
+        )
+        extra.pop("resume_action", None)
+        return tracker.result(
+            False,
+            str(exc) or ABANDONED_STOP_MESSAGE,
+            step="abandoned",
+            extra=extra,
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+        )
     except PaymentsManualVerificationError as exc:
         current_url = exc.current_url or _first_auth_display_url(page)
         extra.update(

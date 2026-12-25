@@ -184,12 +184,11 @@ const GroupDetailPage: React.FC = () => {
                   isRunning={controller.browserRunning.has(account.id)}
                   isBrowserLoading={controller.browserLoading.has(account.id)}
                   isCheckedForUpload={controller.selectedForUpload.has(account.id)}
-                  onClearStatus={controller.handleClearStatus}
                   onCopyOAuthJson={controller.handleCopyOAuthJson}
                   onCopyText={controller.copyToClipboard}
                   onCopyTOTP={controller.copyTOTPCode}
                   onDownloadOAuth={controller.handleDownloadOAuth}
-                  onMarkUnusable={controller.handleMarkUnusable}
+                  onStatusChange={controller.handleStatusChange}
                   onOAuth={controller.handleOAuth}
                   onOperationClick={controller.handleOperationClick}
                   onPhoneVerify={controller.handlePhoneVerify}

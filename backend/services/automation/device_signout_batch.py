@@ -20,6 +20,7 @@ from typing import Any, Literal
 from core.constants import ACTION_SIGNOUT_OTHER_DEVICES
 from models.database import get_db_session
 from models.orm import Account
+from services.account_abandoned import disable_manual_handoff, mark_account_abandoned
 from services.automation.browser_profiles import ensure_account_browser_profile
 from services.automation.job_manager import (
     AutomationJob,
@@ -40,7 +41,7 @@ from services.browser import browser_manager
 logger = logging.getLogger(__name__)
 
 BatchStatus = Literal["running", "completed", "partial", "failed", "cancelled"]
-ItemStatus = Literal["pending", "running", "success", "failed", "cancelled"]
+ItemStatus = Literal["pending", "running", "success", "failed", "cancelled", "skipped"]
 
 BATCH_RETENTION_SECONDS = 1800.0
 
@@ -153,9 +154,10 @@ class DeviceSignoutBatchJob:
         success_count = sum(1 for item in self.items if item.status == "success")
         failed_count = sum(1 for item in self.items if item.status == "failed")
         cancelled_count = sum(1 for item in self.items if item.status == "cancelled")
+        skipped_count = sum(1 for item in self.items if item.status == "skipped")
         running_count = sum(1 for item in self.items if item.status == "running")
         pending_count = sum(1 for item in self.items if item.status == "pending")
-        completed_count = success_count + failed_count + cancelled_count
+        completed_count = success_count + failed_count + cancelled_count + skipped_count
         running_ids = [item.account_id for item in self.items if item.status == "running"]
         return {
             "batch_id": self.batch_id,
@@ -166,6 +168,7 @@ class DeviceSignoutBatchJob:
             "success_count": success_count,
             "failed_count": failed_count,
             "cancelled_count": cancelled_count,
+            "skipped_count": skipped_count,
             "running_count": running_count,
             "pending_count": pending_count,
             "active_account_id": running_ids[0] if running_ids else None,
@@ -276,6 +279,8 @@ class DeviceSignoutBatchManager:
                     raise ValueError(f"账号 {account_id} 不属于原批量登出任务")
                 if item.status == "success":
                     raise ValueError(f"账号 {item.email} 已成功登出其他设备，无需重试")
+                if item.status == "skipped":
+                    raise ValueError(f"账号 {item.email} 已判定为废弃号，不能重试")
                 if item.status in ("pending", "running"):
                     raise DeviceSignoutBatchConflictError(
                         f"账号 {item.email} 正在执行中，请等待本次尝试结束"
@@ -316,20 +321,22 @@ class DeviceSignoutBatchManager:
 
     @staticmethod
     def _resolve_batch_concurrency() -> int:
-        """读取系统浏览器并发上限；测试替身回退为 3。"""
+        """读取浏览器并发设置；0 表示不限并发，测试替身缺省时回退为 3。"""
         getter = getattr(browser_manager, "_get_max_concurrent_browsers", None)
         if callable(getter):
             try:
                 value = int(getter())
-                if value >= 1:
-                    return min(value, 10)
+                if value >= 0:
+                    return value
             except Exception:
                 pass
         return 3
 
-    def _ensure_semaphore(self, batch: DeviceSignoutBatchJob) -> asyncio.Semaphore:
+    def _ensure_semaphore(self, batch: DeviceSignoutBatchJob) -> asyncio.Semaphore | None:
         if batch._semaphore is None:
-            batch._semaphore = asyncio.Semaphore(self._resolve_batch_concurrency())
+            limit = self._resolve_batch_concurrency()
+            if limit > 0:
+                batch._semaphore = asyncio.Semaphore(limit)
         return batch._semaphore
 
     @staticmethod
@@ -385,11 +392,18 @@ class DeviceSignoutBatchManager:
             if batch.cancel_token.is_cancelled:
                 self._mark_item_cancelled(item)
                 return
-            async with self._ensure_semaphore(batch):
+            semaphore = self._ensure_semaphore(batch)
+            if semaphore is None:
                 if batch.cancel_token.is_cancelled:
                     self._mark_item_cancelled(item)
                     return
                 await self._run_single_item(batch, item)
+            else:
+                async with semaphore:
+                    if batch.cancel_token.is_cancelled:
+                        self._mark_item_cancelled(item)
+                        return
+                    await self._run_single_item(batch, item)
         except asyncio.CancelledError:
             self._mark_item_cancelled(item)
             raise
@@ -418,6 +432,12 @@ class DeviceSignoutBatchManager:
                 if not account:
                     item.status = "failed"
                     item.message = "账号不存在或已被删除"
+                    return
+                if (getattr(account, "status", "") or "") == "abandoned":
+                    item.status = "skipped"
+                    item.error_code = ErrorCode.ACCOUNT_ABANDONED.value
+                    item.message = "账号已判定为废弃号，已停止并跳过"
+                    item.needs_manual = False
                     return
                 email = account.email
                 current_password = decrypt_field(account.password)
@@ -532,10 +552,18 @@ class DeviceSignoutBatchManager:
                         item.current_session_kept = bool(extra.get("current_session_kept", True))
                     else:
                         is_cancelled = job.cancel_token.is_cancelled or batch.cancel_token.is_cancelled
-                        item.status = "cancelled" if is_cancelled else "failed"
-                        item.message = result.message or "登出其他设备失败"
-                        item.error_code = result.error_code.value if result.error_code else ""
-                        item.needs_manual = bool(extra.get("needs_manual"))
+                        if result.error_code == ErrorCode.ACCOUNT_ABANDONED:
+                            disable_manual_handoff(result)
+                            mark_account_abandoned(item.account_id)
+                            item.status = "skipped"
+                            item.message = "账号已判定为废弃号，已停止并跳过"
+                            item.error_code = ErrorCode.ACCOUNT_ABANDONED.value
+                            item.needs_manual = False
+                        else:
+                            item.status = "cancelled" if is_cancelled else "failed"
+                            item.message = result.message or "登出其他设备失败"
+                            item.error_code = result.error_code.value if result.error_code else ""
+                            item.needs_manual = bool(extra.get("needs_manual"))
                         item.current_url = str(extra.get("current_url") or "")
                         item.signed_out_count = int(extra.get("signed_out_count") or 0)
 
@@ -681,11 +709,12 @@ class DeviceSignoutBatchManager:
             success_count = sum(1 for item in batch.items if item.status == "success")
             failed_count = sum(1 for item in batch.items if item.status == "failed")
             cancelled_count = sum(1 for item in batch.items if item.status == "cancelled")
+            skipped_count = sum(1 for item in batch.items if item.status == "skipped")
             if batch.cancel_token.is_cancelled and success_count == 0 and failed_count == 0:
                 batch.status = "cancelled"
             elif success_count == len(batch.items):
                 batch.status = "completed"
-            elif success_count > 0:
+            elif success_count > 0 or (skipped_count > 0 and failed_count > 0):
                 batch.status = "partial"
             elif cancelled_count > 0 and failed_count == 0:
                 batch.status = "cancelled"

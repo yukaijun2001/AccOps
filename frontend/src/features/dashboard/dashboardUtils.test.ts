@@ -204,6 +204,7 @@ describe('dashboardUtils - duration, actions, status & seats', () => {
     expect(getAccountStatusMeta('')).toBeNull();
     expect(getAccountStatusMeta('unusable')?.label).toBe('不可用');
     expect(getAccountStatusMeta('retired')?.label).toBe('已退组');
+    expect(getAccountStatusMeta('abandoned')).toEqual({ label: '废弃号', color: 'gold' });
 
     expect(getSubscriptionMeta('ultra')).toEqual({ label: 'Ultra', color: 'purple' });
     expect(getSubscriptionMeta('free')).toEqual({ label: 'Free', color: 'default' });

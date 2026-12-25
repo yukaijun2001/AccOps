@@ -49,6 +49,7 @@ _LOGIN_ERROR_CODE_MAP: dict[str, ErrorCode] = {
     "manual_verification_required": ErrorCode.MANUAL_VERIFICATION_REQUIRED,
     "invalid_credentials": ErrorCode.INVALID_CREDENTIALS,
     "login_rejected": ErrorCode.LOGIN_REJECTED,
+    "account_abandoned": ErrorCode.ACCOUNT_ABANDONED,
 }
 
 # 多语言折叠栏匹配词（小写比对）

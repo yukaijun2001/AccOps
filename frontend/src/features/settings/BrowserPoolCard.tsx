@@ -130,7 +130,7 @@ function BrowserPoolCard({ settings, onSettingsUpdated }: BrowserPoolCardProps) 
 
   const slotTagColor = !pool
     ? 'default'
-    : pool.running_count >= pool.max_concurrent
+    : pool.max_concurrent > 0 && pool.running_count >= pool.max_concurrent
       ? 'warning'
       : pool.running_count > 0
         ? 'processing'
@@ -145,7 +145,8 @@ function BrowserPoolCard({ settings, onSettingsUpdated }: BrowserPoolCardProps) 
           <span>浏览器并发与内存保护</span>
           {pool && (
             <Tag color={slotTagColor} style={{ margin: 0 }}>
-              运行 {pool.running_count}/{pool.max_concurrent}
+              运行 {pool.running_count}/
+              {pool.max_concurrent > 0 ? pool.max_concurrent : '无上限'}
             </Tag>
           )}
           {memory?.available && (
@@ -168,11 +169,11 @@ function BrowserPoolCard({ settings, onSettingsUpdated }: BrowserPoolCardProps) 
     >
       <div>
         <Text strong style={{ fontSize: 15 }}>
-          防 OOM 并发配额与自动回收策略
+          浏览器并发与自动回收策略
         </Text>
         <Paragraph type="secondary" style={{ marginBottom: 14, marginTop: 4 }}>
-          限制同时运行的 Chromium 实例数并按空闲超时 / 单实例内存阈值自动保存 Cookies
-          后回收，防止容器因浏览器占用过高触发 OOM。
+          浏览器并发默认不设上限，也可按需填写正整数限流；同时按空闲超时 / 单实例内存阈值
+          自动保存 Cookies 后回收，防止容器因浏览器占用过高触发 OOM。
         </Paragraph>
 
         {/* 实时池与内存摘要条 */}
@@ -199,7 +200,8 @@ function BrowserPoolCard({ settings, onSettingsUpdated }: BrowserPoolCardProps) 
                   <Text style={{ fontSize: 13 }}>
                     当前浏览器槽位：
                     <Text strong style={{ marginLeft: 4 }}>
-                      {pool.running_count} / {pool.max_concurrent}
+                      {pool.running_count} /{' '}
+                      {pool.max_concurrent > 0 ? pool.max_concurrent : '无上限'}
                     </Text>
                     {pool.launching_count > 0 ? (
                       <Text type="secondary" style={{ marginLeft: 6, fontSize: 12 }}>
@@ -249,12 +251,12 @@ function BrowserPoolCard({ settings, onSettingsUpdated }: BrowserPoolCardProps) 
         <Row gutter={[16, 14]}>
           <Col xs={24} sm={12}>
             <Text strong style={{ fontSize: 13 }}>
-              最大并发浏览器数
+              最大并发浏览器数（0 = 无上限）
             </Text>
             <div style={{ marginTop: 6 }}>
               <InputNumber
                 min={BROWSER_POOL_LIMITS.max_concurrent_browsers.min}
-                max={BROWSER_POOL_LIMITS.max_concurrent_browsers.max}
+                max={BROWSER_POOL_LIMITS.max_concurrent_browsers.max ?? undefined}
                 precision={0}
                 addonAfter="个"
                 style={{ width: '100%' }}
@@ -270,7 +272,7 @@ function BrowserPoolCard({ settings, onSettingsUpdated }: BrowserPoolCardProps) 
               />
             </div>
             <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }}>
-              建议 2~4（范围 1~10），超限时后台任务自动进入队列等待
+              0 表示无上限；填写正整数时按该数值限流，不设最大可填值
             </Text>
           </Col>
 

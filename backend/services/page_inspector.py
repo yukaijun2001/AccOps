@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from services.account_abandoned import is_google_account_abandoned
+
 logger = logging.getLogger(__name__)
 
 FLOW_LABELS: dict[str, str] = {
@@ -35,6 +37,7 @@ FLOW_LABELS: dict[str, str] = {
 }
 
 STAGE_LABELS: dict[str, str] = {
+    "abandoned": "废弃号（Google 拒绝验证身份）",
     "recaptcha": "人机验证 (reCAPTCHA)",
     "manual_verify": "人工验证关卡",
     "password": "密码验证页",
@@ -102,6 +105,7 @@ _ACTION_RESUME_LABELS: dict[str, str] = {
 
 # 多标签页同时存在时的阶段优先级（数值越大越应作为当前焦点状态展示）
 _STAGE_PRIORITY: dict[str, int] = {
+    "abandoned": 110,
     "recaptcha": 100,
     "manual_verify": 95,
     "password": 90,
@@ -139,7 +143,6 @@ _MANUAL_VERIFY_CHALLENGE_MARKERS = (
     "/challenge/sk",
     "/challenge/webauthn",
     "/challenge/pk",
-    "/signin/rejected",
     "/signin/recovery",
 )
 
@@ -367,6 +370,18 @@ def classify_tab_state(tab: PageTabSnapshot, *, last_action: str = "") -> TabCla
                 else "login"
             )
 
+        # 截图中的 /v3/signin/rejected 不是可人工接管的挑战页，而是账号废弃页。
+        if is_google_account_abandoned(raw_url):
+            return TabClassification(
+                tab_id=tab.tab_id,
+                url=clean_url,
+                title=title,
+                flow=inferred_flow,
+                stage="abandoned",
+                needs_manual=False,
+                can_auto_resume=False,
+                continue_flow=continue_flow,
+            )
         if "challenge/recaptcha" in path or "challenge/captcha" in path:
             return TabClassification(
                 tab_id=tab.tab_id,
@@ -688,6 +703,8 @@ def _build_summary(
     flow_label = FLOW_LABELS.get(flow, flow)
     stage_label = STAGE_LABELS.get(stage, stage)
 
+    if stage == "abandoned":
+        return f"当前处于「{flow_label} · {stage_label}」，账号已标记为废弃号，当前任务已停止"
     if stage == "recaptcha":
         return f"当前处于「{flow_label} · {stage_label}」，请先在下方远程桌面完成人机验证"
     if stage == "manual_verify":
@@ -796,7 +813,11 @@ def classify_browser_tabs(
         fallback_flow = _ACTION_TO_FLOW.get((last_action or "").strip().lower(), "")
         recommended_action = _FLOW_TO_RECOMMENDED_ACTION.get(fallback_flow) or "login"
 
-    recommended_label = _ACTION_RESUME_LABELS.get(recommended_action or "", "我已完成验证，继续登录")
+    if primary.stage == "abandoned":
+        recommended_action = None
+        recommended_label = ""
+    else:
+        recommended_label = _ACTION_RESUME_LABELS.get(recommended_action or "", "我已完成验证，继续登录")
     summary = _build_summary(
         flow=overall_flow,
         stage=primary.stage,

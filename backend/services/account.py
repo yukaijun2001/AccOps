@@ -18,6 +18,17 @@ logger = logging.getLogger(__name__)
 
 EXPORT_SEPARATOR = "----"
 IMPORT_CHUNK_SIZE = 500
+# 允许手动设置的账号状态；空字符串表示恢复正常
+ACCOUNT_STATUS_NORMAL = ""
+ACCOUNT_STATUS_UNUSABLE = "unusable"
+ACCOUNT_STATUS_RETIRED = "retired"
+ACCOUNT_STATUS_ABANDONED = "abandoned"
+MANUAL_ACCOUNT_STATUSES = frozenset({
+    ACCOUNT_STATUS_NORMAL,
+    ACCOUNT_STATUS_UNUSABLE,
+    ACCOUNT_STATUS_RETIRED,
+    ACCOUNT_STATUS_ABANDONED,
+})
 EXPORT_ID_CHUNK_SIZE = 500
 EXPORT_YIELD_SIZE = 1000
 
@@ -1219,6 +1230,17 @@ class AccountService:
         self.db.commit()
         return True
 
+    def mark_abandoned(self, account_id: int) -> bool:
+        """自动标记账号为黄色「废弃号」"""
+        account = self.db.get(Account, account_id)
+        if not account:
+            return False
+        if account.status != "abandoned":
+            account.status = "abandoned"
+            account.updated_at = datetime.now(UTC)
+            self.db.commit()
+        return True
+
     def clear_status(self, account_id: int) -> bool:
         """清除账号状态标记，恢复正常"""
         account = self.db.get(Account, account_id)
@@ -1226,5 +1248,28 @@ class AccountService:
             return False
         account.status = None
         account.updated_at = datetime.now(UTC)
+        self.db.commit()
+        return True
+
+    def set_status(self, account_id: int, status: str) -> bool:
+        """手动设置账号状态。
+
+        ``status`` 取值：""（正常）、unusable（无法使用）、retired（已退组）、
+        abandoned（废弃号）。非法取值抛出 ``ValueError``。
+        """
+        normalized = (status or "").strip().lower()
+        if normalized not in MANUAL_ACCOUNT_STATUSES:
+            raise ValueError(f"不支持的账号状态: {status!r}")
+        account = self.db.get(Account, account_id)
+        if not account:
+            return False
+        now = datetime.now(UTC)
+        account.status = normalized or None
+        if normalized == ACCOUNT_STATUS_RETIRED:
+            if not account.retired_at:
+                account.retired_at = now
+        elif normalized == ACCOUNT_STATUS_NORMAL:
+            account.retired_at = None
+        account.updated_at = now
         self.db.commit()
         return True

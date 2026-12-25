@@ -649,6 +649,27 @@ def test_browser_manager_enforces_cap_and_lru_evicts_oldest_idle(isolated_browse
     asyncio.run(_run())
 
 
+def test_browser_manager_zero_means_unlimited_concurrency(isolated_browser_env):
+    env = isolated_browser_env
+    mgr: BrowserManager = env.manager
+    env.set_cfg("max_concurrent_browsers", 0)
+
+    async def _run():
+        for profile_id in range(1, 16):
+            await mgr.launch(
+                _make_profile(
+                    profile_id,
+                    account_id=100 + profile_id,
+                    email=f"u{profile_id}@gmail.com",
+                )
+            )
+        assert set(mgr.get_running_ids()) == set(range(1, 16))
+        assert all(not page.quit_called for page in env.created_pages)
+        await mgr.stop_all()
+
+    asyncio.run(_run())
+
+
 def test_browser_manager_never_evicts_busy_or_unexpired_waiting_manual(isolated_browser_env):
     env = isolated_browser_env
     mgr: BrowserManager = env.manager
@@ -1222,6 +1243,53 @@ def test_job_manager_respects_runtime_config_browser_limit_increase(monkeypatch:
         runtime_config.invalidate()
 
 
+def test_job_manager_zero_means_unlimited_browser_slots(monkeypatch: pytest.MonkeyPatch):
+    cfg = {"max_concurrent_browsers": "0"}
+    runtime_config.invalidate()
+    monkeypatch.setattr(runtime_config, "_read_from_db", lambda k: cfg.get(k, "0"))
+
+    async def _run():
+        mgr = jm_mod.AutomationJobManager()
+        gate = asyncio.Event()
+        started = [asyncio.Event() for _ in range(15)]
+
+        def make_runner(index: int):
+            async def runner(job):
+                started[index].set()
+                await gate.wait()
+                await job.send_json({"type": "result", "success": True, "message": "ok"})
+
+            return runner
+
+        jobs = [
+            mgr.start_job(
+                account_id=index + 1,
+                action="login",
+                op_key="login",
+                slot_type="browser",
+                runner=make_runner(index),
+            )
+            for index in range(15)
+        ]
+        await asyncio.wait_for(
+            asyncio.gather(*(event.wait() for event in started)),
+            timeout=1.0,
+        )
+        assert all(job.status == "running" for job in jobs)
+
+        gate.set()
+        await asyncio.wait_for(
+            asyncio.gather(*(job._task for job in jobs)),
+            timeout=1.0,
+        )
+        assert all(job.status == "completed" for job in jobs)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        runtime_config.invalidate()
+
+
 def test_job_manager_cancel_queued_job_immediately_without_starting_runner():
     async def _run():
         mgr = jm_mod.AutomationJobManager(browser_limit=1)
@@ -1639,16 +1707,16 @@ def test_settings_api_reads_updates_and_validates_bounds(api_env):
     resp = client.get("/api/v1/settings")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["max_concurrent_browsers"] == 3
+    assert body["max_concurrent_browsers"] == 0
     assert body["browser_idle_timeout_minutes"] == 10
     assert body["browser_manual_wait_minutes"] == 20
     assert body["browser_max_rss_mb"] == 1200
 
-    # 合法更新（包含 0 禁用边界值）
+    # 合法更新：不再把并发数限制在 10 以内
     upd = client.put(
         "/api/v1/settings",
         json={
-            "max_concurrent_browsers": 5,
+            "max_concurrent_browsers": 50,
             "browser_idle_timeout_minutes": 0,
             "browser_manual_wait_minutes": 30,
             "browser_max_rss_mb": 2048,
@@ -1656,7 +1724,7 @@ def test_settings_api_reads_updates_and_validates_bounds(api_env):
     )
     assert upd.status_code == 200
     updated = upd.json()
-    assert updated["max_concurrent_browsers"] == 5
+    assert updated["max_concurrent_browsers"] == 50
     assert updated["browser_idle_timeout_minutes"] == 0
     assert updated["browser_manual_wait_minutes"] == 30
     assert updated["browser_max_rss_mb"] == 2048
@@ -1664,15 +1732,14 @@ def test_settings_api_reads_updates_and_validates_bounds(api_env):
     # 清缓存后从 DB 重读，确认已真实落库
     runtime_config.invalidate()
     reloaded = client.get("/api/v1/settings").json()
-    assert reloaded["max_concurrent_browsers"] == 5
+    assert reloaded["max_concurrent_browsers"] == 50
     assert reloaded["browser_idle_timeout_minutes"] == 0
     assert reloaded["browser_manual_wait_minutes"] == 30
     assert reloaded["browser_max_rss_mb"] == 2048
 
     # 越界值全部返回 422
     invalid_payloads = [
-        {"max_concurrent_browsers": 0},
-        {"max_concurrent_browsers": 11},
+        {"max_concurrent_browsers": -1},
         {"browser_idle_timeout_minutes": -1},
         {"browser_idle_timeout_minutes": 121},
         {"browser_manual_wait_minutes": 4},
@@ -1683,6 +1750,11 @@ def test_settings_api_reads_updates_and_validates_bounds(api_env):
     for bad in invalid_payloads:
         bad_resp = client.put("/api/v1/settings", json=bad)
         assert bad_resp.status_code == 422, f"payload {bad} 应被拒绝，实际返回 {bad_resp.status_code}"
+
+    # 0 表示无上限，必须允许保存
+    zero_resp = client.put("/api/v1/settings", json={"max_concurrent_browsers": 0})
+    assert zero_resp.status_code == 200
+    assert zero_resp.json()["max_concurrent_browsers"] == 0
 
 
 def test_browser_pool_and_reclaim_idle_api_endpoints(api_env, monkeypatch: pytest.MonkeyPatch):
@@ -1736,7 +1808,7 @@ def test_browser_pool_and_reclaim_idle_api_endpoints(api_env, monkeypatch: pytes
     assert pool["running_count"] == 2
     assert pool["busy_count"] == 1
     assert pool["idle_count"] == 1
-    assert pool["max_concurrent"] == 3
+    assert pool["max_concurrent"] == 0
     assert pool["memory"]["used_mb"] == 2400.0
 
     reclaim_resp = client.post("/api/v1/browser-profiles/pool/reclaim-idle")
@@ -1887,7 +1959,7 @@ def test_dashboard_api_includes_resources_summary_and_preserves_runtime_summary(
 
     # 新增 resources_summary 结构完整且聚合了邮箱、实例状态、排队数与内存水位
     resources = data["resources_summary"]
-    assert resources["max_concurrent_browsers"] == 3
+    assert resources["max_concurrent_browsers"] == 0
     assert resources["running_browsers"] == 1
     assert resources["launching_browsers"] == 0
     assert resources["busy_browsers"] == 0
@@ -1910,3 +1982,37 @@ def test_dashboard_api_includes_resources_summary_and_preserves_runtime_summary(
     assert mem["used_mb"] == 3200.0
     assert mem["limit_mb"] == 4096.0
     assert mem["pressure_level"] == "elevated"
+
+
+def test_batch_managers_treat_zero_concurrency_as_unlimited(monkeypatch: pytest.MonkeyPatch):
+    from services.automation import device_signout_batch as signout_batch_mod
+    from services.automation import password_batch as password_batch_mod
+
+    class _UnlimitedBrowserManager:
+        @staticmethod
+        def _get_max_concurrent_browsers() -> int:
+            return 0
+
+    monkeypatch.setattr(password_batch_mod, "browser_manager", _UnlimitedBrowserManager())
+    monkeypatch.setattr(signout_batch_mod, "browser_manager", _UnlimitedBrowserManager())
+
+    password_manager = password_batch_mod.PasswordBatchManager()
+    password_batch = password_batch_mod.PasswordBatchJob(
+        batch_id="password-unlimited",
+        mode="random_shared",
+        password_length=12,
+        shared_password="",
+        auto_close_browser=True,
+        items=[],
+    )
+    assert password_manager._resolve_batch_concurrency() == 0
+    assert password_manager._ensure_semaphore(password_batch) is None
+
+    signout_manager = signout_batch_mod.DeviceSignoutBatchManager()
+    signout_batch = signout_batch_mod.DeviceSignoutBatchJob(
+        batch_id="signout-unlimited",
+        auto_close_browser=True,
+        items=[],
+    )
+    assert signout_manager._resolve_batch_concurrency() == 0
+    assert signout_manager._ensure_semaphore(signout_batch) is None

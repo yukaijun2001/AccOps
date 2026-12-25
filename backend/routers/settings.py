@@ -49,7 +49,8 @@ class SettingsUpdateRequest(BaseModel):
     cliproxy_api_key: str | None = None
     nocaptcha_enabled: bool | None = None
     nocaptcha_api_key: str | None = None
-    max_concurrent_browsers: int | None = Field(default=None, ge=1, le=10)
+    # 0 表示无上限；正整数表示按需限流。不设置最大值。
+    max_concurrent_browsers: int | None = Field(default=None, ge=0)
     browser_idle_timeout_minutes: int | None = Field(default=None, ge=0, le=120)
     browser_manual_wait_minutes: int | None = Field(default=None, ge=5, le=120)
     browser_max_rss_mb: int | None = Field(default=None, ge=0, le=8192)
@@ -96,7 +97,7 @@ def _build_response() -> SettingsResponse:
         nocaptcha_enabled=runtime_config.get_bool("nocaptcha_enabled"),
         nocaptcha_api_key=runtime_config.get_str("nocaptcha_api_key"),
         max_concurrent_browsers=runtime_config.get_int(
-            "max_concurrent_browsers", min_value=1, max_value=10
+            "max_concurrent_browsers", min_value=0
         ),
         browser_idle_timeout_minutes=runtime_config.get_int(
             "browser_idle_timeout_minutes", min_value=0, max_value=120

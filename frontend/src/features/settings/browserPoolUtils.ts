@@ -9,7 +9,8 @@ export interface BrowserPoolSettingsValues {
 }
 
 export const BROWSER_POOL_LIMITS = {
-  max_concurrent_browsers: { min: 1, max: 10, defaultValue: 3 },
+  // 0 表示无上限；正整数可按需限流，不再设置最大值。
+  max_concurrent_browsers: { min: 0, max: null, defaultValue: 0 },
   browser_idle_timeout_minutes: { min: 0, max: 120, defaultValue: 10 },
   browser_manual_wait_minutes: { min: 5, max: 120, defaultValue: 20 },
   browser_max_rss_mb: { min: 0, max: 8192, defaultValue: 1200 },
@@ -18,13 +19,14 @@ export const BROWSER_POOL_LIMITS = {
 export function clampInt(
   value: number | null | undefined,
   min: number,
-  max: number,
+  max: number | null,
   fallback: number,
 ): number {
   if (value == null || !Number.isFinite(value)) {
     return fallback;
   }
-  return Math.min(max, Math.max(min, Math.round(value)));
+  const rounded = Math.max(min, Math.round(value));
+  return max == null ? rounded : Math.min(max, rounded);
 }
 
 export function normalizeBrowserPoolSettings(

@@ -15,9 +15,7 @@ import {
   PhoneOutlined,
   PoweroffOutlined,
   SafetyCertificateOutlined,
-  StopOutlined,
   TeamOutlined,
-  UndoOutlined,
   UserDeleteOutlined,
   UserOutlined,
 } from '@ant-design/icons'
@@ -35,7 +33,8 @@ import { maskEmail, maskSecret } from '@/utils/mask'
 import { TotpQrIcon } from '@/components/icons/TotpQrIcon'
 import type { Account } from '@/types'
 import { isAccountOpCancelling, isAccountOpQueued } from '@/types/automation'
-import { isAbnormalStatus } from '@/constants/accountStatus'
+import type { AccountStatus } from '@/constants/accountStatus'
+import { AccountStatusSelect } from '@/components/AccountStatusSelect'
 import { useAccountOpState } from '@/contexts/automationContext'
 
 const { Text } = Typography
@@ -48,17 +47,16 @@ interface GroupAccountCardProps {
   isRunning: boolean
   isBrowserLoading: boolean
   isCheckedForUpload: boolean
-  onClearStatus: (accountId: number) => void
   onCopyOAuthJson: (accountId: number) => void
   onCopyText: (text: string, label: string) => void
   onCopyTOTP: (secret: string) => void
   onDownloadOAuth: (accountId: number) => void
-  onMarkUnusable: (accountId: number) => void
   onOAuth: (accountId: number) => void
   onOperationClick: (accountId: number, operation: AutomationOperationDefinition) => void
   onPhoneVerify: (accountId: number, validationUrl: string) => void
   onRemoveFromGroup: (accountId: number) => void
   onSelect: (accountId: number) => void
+  onStatusChange: (accountId: number, status: AccountStatus) => void
   onToggleBrowser: (accountId: number, running: boolean) => void
   onToggleUploadSelect: (accountId: number) => void
 }
@@ -71,17 +69,16 @@ export function GroupAccountCard({
   isRunning,
   isBrowserLoading,
   isCheckedForUpload,
-  onClearStatus,
   onCopyOAuthJson,
   onCopyText,
   onCopyTOTP,
   onDownloadOAuth,
-  onMarkUnusable,
   onOAuth,
   onOperationClick,
   onPhoneVerify,
   onRemoveFromGroup,
   onSelect,
+  onStatusChange,
   onToggleBrowser,
   onToggleUploadSelect,
 }: GroupAccountCardProps) {
@@ -202,6 +199,13 @@ export function GroupAccountCard({
           ) : null}
           {account.subscription_status === 'ultra' ? (
             <Tag color="purple" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>Ultra</Tag>
+          ) : null}
+          {account.status === 'abandoned' ? (
+            <Tag color="gold" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>废弃号</Tag>
+          ) : account.status === 'unusable' ? (
+            <Tag color="red" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>无法使用</Tag>
+          ) : account.status === 'retired' ? (
+            <Tag color="default" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>已退组</Tag>
           ) : null}
           <Tooltip title={regionMeta.tooltip}>
             <Tag
@@ -354,15 +358,11 @@ export function GroupAccountCard({
                   <Button type="text" size="small" icon={<CopyOutlined style={{ color: '#faad14' }} />} onClick={() => onCopyText(account.password, '密码')} style={{ padding: '0 4px' }} />
                 </Tooltip>
               ) : null}
-              {isAbnormalStatus(account.status) ? (
-                <Tooltip title="恢复正常">
-                  <Button type="text" size="small" icon={<UndoOutlined style={{ color: '#52c41a' }} />} onClick={() => onClearStatus(account.id)} style={{ padding: '0 4px' }} />
-                </Tooltip>
-              ) : (
-                <Tooltip title="标记无法使用">
-                  <Button type="text" size="small" icon={<StopOutlined style={{ color: '#ff4d4f', opacity: 0.6 }} />} onClick={() => onMarkUnusable(account.id)} style={{ padding: '0 4px' }} />
-                </Tooltip>
-              )}
+              <AccountStatusSelect
+                status={account.status}
+                style={{ width: 96 }}
+                onChange={(status) => onStatusChange(account.id, status)}
+              />
               <Tooltip title={PAYMENTS_COUNTRY_OPERATION.label}>
                 <Button
                   type="text"
@@ -432,15 +432,11 @@ export function GroupAccountCard({
                   <Button type="text" size="small" icon={<CopyOutlined style={{ color: '#faad14' }} />} onClick={() => onCopyText(account.password, '密码')} style={{ padding: '0 4px' }} />
                 </Tooltip>
               ) : null}
-              {isAbnormalStatus(account.status) ? (
-                <Tooltip title="恢复正常">
-                  <Button type="text" size="small" icon={<UndoOutlined style={{ color: '#52c41a' }} />} onClick={() => onClearStatus(account.id)} style={{ padding: '0 4px' }} />
-                </Tooltip>
-              ) : (
-                <Tooltip title="标记无法使用">
-                  <Button type="text" size="small" icon={<StopOutlined style={{ color: '#ff4d4f', opacity: 0.6 }} />} onClick={() => onMarkUnusable(account.id)} style={{ padding: '0 4px' }} />
-                </Tooltip>
-              )}
+              <AccountStatusSelect
+                status={account.status}
+                style={{ width: 96 }}
+                onChange={(status) => onStatusChange(account.id, status)}
+              />
               <Tooltip title="OAuth 授权">
                 <Button
                   type="text"

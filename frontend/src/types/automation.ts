@@ -95,6 +95,7 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   manual_verification_required: '需人工确认',
   invalid_credentials: '凭据异常',
   login_rejected: '登录受限',
+  account_abandoned: '废弃号',
   home_address_preflight_failed: '住址检查失败',
   cookies_expired: '登录态失效',
   no_google_one_subscription: '未订阅 Google One',
@@ -178,6 +179,10 @@ export function jobSnapshotToOpState(job: AutomationJobSnapshot): AccountOpState
 
 export function needsManualDesktopIntervention(opState: AccountOpState | null): boolean {
   if (!opState || opState.resultSuccess !== false) {
+    return false
+  }
+  // 废弃号必须立即终止，即使旧服务端结果误带了 needs_manual 也不能展示人工接管入口。
+  if (opState.resultErrorCode === 'account_abandoned') {
     return false
   }
   if (opState.resultExtra?.needs_manual) {

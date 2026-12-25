@@ -34,6 +34,10 @@ from core.constants import (
     SEL_PASSWORD_INPUT,
 )
 from core.parsing import with_google_hl
+from services.account_abandoned import (
+    ABANDONED_STOP_MESSAGE,
+    is_google_account_abandoned,
+)
 from services.auth_steps import (
     click_try_another_way,
     enter_password,
@@ -360,6 +364,18 @@ def diagnose_google_login_state(
     haystack = text_lower or html_lower
     clean_url = _sanitize_url_for_display(url)
 
+    # 0. 截图中的 Google 账号废弃页：无可用验证入口，必须优先于 reCAPTCHA
+    # 与通用 login_rejected 判定，立即停止且不进入人工接管/打码器。
+    if is_google_account_abandoned(url, html, text):
+        return LoginOutcome(
+            success=False,
+            reason=ABANDONED_STOP_MESSAGE,
+            error_code="account_abandoned",
+            step=phase,
+            url=clean_url,
+            needs_manual=False,
+        )
+
     # 1. reCAPTCHA / 人机验证
     is_known_non_captcha = any(m in url_lower for m in _KNOWN_NON_CAPTCHA_CHALLENGES)
     if (
@@ -569,6 +585,33 @@ def diagnose_google_login_state(
         )
 
     return None
+
+
+def _abandoned_login_outcome(
+    url: str,
+    html: str = "",
+    text: str = "",
+    *,
+    has_totp: bool = False,
+    phase: str = "login",
+) -> LoginOutcome | None:
+    """仅当页面精确命中 Google 废弃号入口时生成立即终止结果。"""
+    if not is_google_account_abandoned(url, html, text):
+        return None
+    return diagnose_google_login_state(
+        url,
+        html,
+        text,
+        has_totp=has_totp,
+        phase=phase,
+    ) or LoginOutcome(
+        success=False,
+        reason=ABANDONED_STOP_MESSAGE,
+        error_code="account_abandoned",
+        step=phase,
+        url=_sanitize_url_for_display(url),
+        needs_manual=False,
+    )
 
 
 _MYACCOUNT_INTERSTITIAL_PATH_MARKERS = (
@@ -1632,7 +1675,8 @@ class BrowserManager:
     @staticmethod
     def _get_max_concurrent_browsers() -> int:
         from services.runtime_config import get_int
-        return get_int("max_concurrent_browsers", default=3, min_value=1, max_value=10)
+        # 0 表示不限制并发；正整数表示按需限流。
+        return get_int("max_concurrent_browsers", default=0, min_value=0)
 
     @staticmethod
     def _get_idle_timeout_seconds() -> float:
@@ -1970,7 +2014,7 @@ class BrowserManager:
         wait_timeout: float = 0.0,
         cancel_token=None,
     ) -> BrowserInstance:
-        """启动 DrissionPage 浏览器实例（带全局并发池控制、LRU 空闲腾位、内存水位线与线程安全锁）。
+        """启动 DrissionPage 浏览器实例（可选并发限流、LRU 空闲腾位、内存水位线与线程安全锁）。
 
         Args:
             profile: BrowserProfile ORM 对象或 profile_id
@@ -2056,7 +2100,7 @@ class BrowserManager:
                 if profile_id in self._instances or profile_id in self._launching_profiles:
                     raise RuntimeError(f"Profile {profile_id} 已在运行中")
                 in_use = len(self._instances) + len(self._launching_profiles)
-                if in_use < max_browsers:
+                if max_browsers <= 0 or in_use < max_browsers:
                     self._launching_profiles.add(profile_id)
                     try:
                         reserved_port = self._allocate_port()
@@ -3279,6 +3323,8 @@ def _finish_login_with_diagnosis(
             has_totp=has_totp,
             phase="challenge",
         )
+        if pre_diagnosed is not None and pre_diagnosed.error_code == "account_abandoned":
+            return pre_diagnosed
         if pre_diagnosed is not None and pre_diagnosed.error_code in {
             "invalid_credentials",
             "captcha_required",
@@ -3504,6 +3550,19 @@ def login_with_detail(
         for candidate in identity_candidates
     )
 
+    # 当前页若已经是 Google 的 /signin/rejected 废弃页，不得再导航到 myaccount
+    # 或重新尝试登录；否则会冲掉现场并出现额外等待。
+    diagnosed = _abandoned_login_outcome(
+        cur_url,
+        cur_html,
+        cur_text,
+        has_totp=has_totp,
+        phase="login",
+    )
+    if diagnosed is not None:
+        _emit("检查登录状态", "fail", diagnosed.reason)
+        return diagnosed
+
     if _wait_for_login_success(page, email, timeout=0):
         logger.info("账号当前已在登录态, email=%s", email)
         _emit("检查登录状态", "ok", "账号已登录")
@@ -3522,26 +3581,41 @@ def login_with_detail(
             phase="recaptcha",
         )
         if diagnosed is not None and diagnosed.error_code == "captcha_required":
-            if solve_recaptcha_if_enabled(
+            solved = solve_recaptcha_if_enabled(
                 page,
                 task_label="登录",
                 on_step=_emit,
                 cancel_token=cancel_token,
-            ):
+            )
+            if solved:
                 wait_page_stable(page, timeout=5)
                 sleep_active_cancel(0.3, cancel_token)
-                cur_url, cur_html, cur_text = _page_text_snapshot(page)
-                cur_url_lower = cur_url.casefold()
-                cur_html_lower = cur_html.casefold()
-                cur_text_lower = cur_text.casefold()
-                cur_has_identity = any(
-                    candidate in cur_html_lower or candidate in cur_text_lower
-                    for candidate in identity_candidates
-                )
             else:
                 logger.warning("当前页面仍停在人机验证: %s", diagnosed.url)
-                _emit("人机验证拦截", "fail", diagnosed.reason)
-                return diagnosed
+            # 打码结束或失败后都重新看一次当前页；若 Google 已把页面导向
+            # /signin/rejected，废弃号判定必须覆盖旧的 reCAPTCHA 结果。
+            cur_url, cur_html, cur_text = _page_text_snapshot(page)
+            cur_url_lower = cur_url.casefold()
+            cur_html_lower = cur_html.casefold()
+            cur_text_lower = cur_text.casefold()
+            cur_has_identity = any(
+                candidate in cur_html_lower or candidate in cur_text_lower
+                for candidate in identity_candidates
+            )
+
+        abandoned = _abandoned_login_outcome(
+            cur_url,
+            cur_html,
+            cur_text,
+            has_totp=has_totp,
+            phase="recaptcha",
+        )
+        if abandoned is not None:
+            _emit("检查登录状态", "fail", abandoned.reason)
+            return abandoned
+        if diagnosed is not None and diagnosed.error_code == "captcha_required":
+            _emit("人机验证拦截", "fail", diagnosed.reason)
+            return diagnosed
 
     resume_stage = ""
     login_entry_ready = False
@@ -3558,6 +3632,16 @@ def login_with_detail(
             cur_html_lower = cur_html.casefold()
             cur_text_lower = cur_text.casefold()
             chooser_selected = chooser_action == "selected"
+            abandoned = _abandoned_login_outcome(
+                cur_url,
+                cur_html,
+                cur_text,
+                has_totp=has_totp,
+                phase="account_chooser",
+            )
+            if abandoned is not None:
+                _emit("选择登录账号", "fail", abandoned.reason)
+                return abandoned
             if _wait_for_login_success(page, email, timeout=0):
                 _emit("选择登录账号", "ok", "账号已自动登录")
                 return LoginOutcome(
@@ -3580,6 +3664,16 @@ def login_with_detail(
                 cur_url_lower = cur_url.casefold()
                 cur_html_lower = cur_html.casefold()
                 cur_text_lower = cur_text.casefold()
+                abandoned = _abandoned_login_outcome(
+                    cur_url,
+                    cur_html,
+                    cur_text,
+                    has_totp=has_totp,
+                    phase="account_chooser",
+                )
+                if abandoned is not None:
+                    _emit("选择登录账号", "fail", abandoned.reason)
+                    return abandoned
                 if _wait_for_login_success(page, email, timeout=0):
                     _emit("选择登录账号", "ok", "账号已自动登录")
                     return LoginOutcome(
@@ -3633,6 +3727,15 @@ def login_with_detail(
         url_lower = url.casefold()
         html_lower = html.casefold()
         _, url_path = _url_host_path(url_lower)
+        abandoned = _abandoned_login_outcome(
+            url,
+            html,
+            has_totp=has_totp,
+            phase="check_session",
+        )
+        if abandoned is not None:
+            _emit("检查已有会话", "fail", abandoned.reason)
+            return abandoned
         if _is_myaccount_authenticated_url(url_lower):
             if any(candidate in html_lower for candidate in identity_candidates):
                 logger.info("账号已登录 (session 有效), email=%s", email)
@@ -3664,12 +3767,32 @@ def login_with_detail(
         # 已有登录 Cookie 时，/signin 仍可能跳到 accountchooser。
         # 复用同一个选择器，避免旧逻辑只识别英文按钮而卡住。
         signin_url, signin_html, signin_text = _page_text_snapshot(page)
+        abandoned = _abandoned_login_outcome(
+            signin_url,
+            signin_html,
+            signin_text,
+            has_totp=has_totp,
+            phase="signin",
+        )
+        if abandoned is not None:
+            _emit("打开 Google 登录页", "fail", abandoned.reason)
+            return abandoned
         if _is_account_chooser_url(signin_url):
             chooser_action = _select_or_switch_account_on_chooser(page, email)
             if chooser_action:
                 _emit("选择登录账号", "ok", f"已处理账号选择页（{chooser_action}）")
                 signin_url, signin_html, signin_text = _wait_for_account_chooser_transition(page)
                 chooser_selected = chooser_action == "selected"
+                abandoned = _abandoned_login_outcome(
+                    signin_url,
+                    signin_html,
+                    signin_text,
+                    has_totp=has_totp,
+                    phase="account_chooser",
+                )
+                if abandoned is not None:
+                    _emit("选择登录账号", "fail", abandoned.reason)
+                    return abandoned
                 if _wait_for_login_success(page, email, timeout=0):
                     _emit("选择登录账号", "ok", "账号已自动登录")
                     return LoginOutcome(
@@ -3688,6 +3811,16 @@ def login_with_detail(
                     _emit("选择登录账号", "info", "改为使用其他账号登录")
                     chooser_selected = False
                     signin_url, signin_html, signin_text = _wait_for_account_chooser_transition(page)
+                    abandoned = _abandoned_login_outcome(
+                        signin_url,
+                        signin_html,
+                        signin_text,
+                        has_totp=has_totp,
+                        phase="account_chooser",
+                    )
+                    if abandoned is not None:
+                        _emit("选择登录账号", "fail", abandoned.reason)
+                        return abandoned
 
             signin_url_lower = signin_url.casefold()
             signin_host, signin_path = _url_host_path(signin_url_lower)
@@ -3724,6 +3857,17 @@ def login_with_detail(
             if use_another:
                 safe_click(use_another, page=page)
                 wait_page_stable(page, timeout=8)
+                url, html, text = _page_text_snapshot(page)
+                abandoned = _abandoned_login_outcome(
+                    url,
+                    html,
+                    text,
+                    has_totp=has_totp,
+                    phase="email",
+                )
+                if abandoned is not None:
+                    _emit("输入邮箱", "fail", abandoned.reason)
+                    return abandoned
                 email_input = safe_ele(page, SEL_EMAIL_INPUT, timeout=10)
         if not email_input:
             url, html, text = _page_text_snapshot(page)
