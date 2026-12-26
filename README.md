@@ -112,15 +112,16 @@
 
 `./start.sh` 部署成功后会安装当前用户的两个 LaunchAgent：`com.accops.update-check` 约每 5 分钟检查一次 GitHub `main`，`com.accops.update-apply` 监听页面提交的更新请求。检测器只执行 `git ls-remote`，**不会自动拉取或重启**；结果写入项目下的 `.accops/updater/update-status.json`，再通过只读挂载提供给后端。页面会对比“实际部署 SHA”和“GitHub 最新 SHA”，因此即使宿主机源码已经手动 `git pull`，容器仍运行旧镜像时也不会误报为已更新。
 
-发现新提交后，登录后的页面顶部会显示更新横幅。点击“立即更新”会写入更新请求，由宿主机上的 `com.accops.update-apply` 执行 `update-safe.sh --yes`；页面会持续显示进度，容器重建完成后自动刷新。重建期间即使接口短暂不可达，页面也会继续等待并恢复查询。
+发现新提交后，登录后的页面顶部会显示更新横幅。点击“强制更新”会写入更新请求，由宿主机上的 `com.accops.update-apply` 执行 `update-safe.sh --yes --force`；页面会持续显示进度，容器重建完成后自动刷新。重建期间即使接口短暂不可达，页面也会继续等待并恢复查询。
 
-更新执行前会再次确认代码没有未提交改动、分支没有分叉，并检查自动化任务、批量任务和人工接管浏览器是否仍在运行；存在占用时会拒绝更新并显示原因。PostgreSQL、`app-config`、账号、支付资料、浏览器 Profile 和自动化日志都会保留。**不要用会清空数据的 `./update.sh` 作为日常更新入口。**
+强制更新不再检查自动化任务、批量任务、人工接管浏览器等进度，会在代码快进后立即停止 `frontend` / `backend` 容器及其中运行中的任务，再重建并启动容器。代码仍有未提交改动或分支分叉时仍会拒绝覆盖本地源码。PostgreSQL、`app-config`、账号、支付资料、浏览器 Profile 和自动化日志都会保留。**不要用会清空数据的 `./update.sh` 作为日常更新入口。**
 
-仍可在终端手动兜底执行（默认要求人工确认，`--yes` 跳过交互确认）：
+仍可在终端手动执行（普通模式保留任务空闲检查，`--force` 强制停止站点；`--yes` 跳过交互确认）：
 
 ```bash
 ./scripts/update-safe.sh
 ./scripts/update-safe.sh --yes
+./scripts/update-safe.sh --yes --force
 ```
 
 管理后台更新任务：

@@ -133,7 +133,7 @@ if [[ -z "$REQUEST_ID" || -z "$TARGET_SHA" ]]; then
 fi
 
 DEPLOYED_BEFORE="$("${CHECK_SCRIPT}" --print-deployed-sha 2>/dev/null || true)"
-write_operation "running" "applying" "$DEPLOYED_BEFORE" "正在同步 GitHub 最新源码并重建容器，请保持页面打开"
+write_operation "running" "applying" "$DEPLOYED_BEFORE" "正在停止当前任务并强制更新，请保持页面打开"
 
 # 先写入 running 状态再删除请求，保证页面轮询不会遇到短暂空白窗口。
 rm -f -- "$REQUEST_FILE"
@@ -146,7 +146,7 @@ if [[ ! -f "$UPDATE_SAFE_SCRIPT" ]]; then
 else
   set +e
   # 更新过程中不能再次卸载正在运行的 LaunchAgent；新版本启动脚本会跳过重装。
-  ACCOPS_INSTALL_UPDATE_AGENT=0 /bin/bash "$UPDATE_SAFE_SCRIPT" --yes >> "$LOG_FILE" 2>&1
+  ACCOPS_INSTALL_UPDATE_AGENT=0 /bin/bash "$UPDATE_SAFE_SCRIPT" --yes --force >> "$LOG_FILE" 2>&1
   EXIT_CODE=$?
   set -e
 fi

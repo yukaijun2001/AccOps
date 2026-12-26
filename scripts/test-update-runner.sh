@@ -70,7 +70,7 @@ write_request
 run_requested_update 0
 
 [[ ! -e "$request_file" ]]
-[[ "$(cat "$invocation_file")" == "--yes" ]]
+[[ "$(cat "$invocation_file")" == "--yes --force" ]]
 grep -q '^install_agent=0$' "$env_file"
 runner_copy="$(sed -n 's/^runner_copy=//p' "$env_file")"
 [[ -n "$runner_copy" ]]

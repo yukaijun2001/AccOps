@@ -310,7 +310,7 @@ def test_update_apply_endpoint_queues_once_and_reports_progress(tmp_path, monkey
         assert progress.json()["status"] == "completed"
 
 
-def test_update_apply_is_blocked_while_tasks_are_running(tmp_path, monkeypatch):
+def test_update_apply_ignores_busy_tasks_and_queues_forced_update(tmp_path, monkeypatch):
     request_path, _operation_path = _configure_update_paths(tmp_path, monkeypatch)
     status_path = _write_status(tmp_path, update_available=True)
     monkeypatch.setenv("ACCOPS_UPDATE_STATUS_PATH", str(status_path))
@@ -332,7 +332,6 @@ def test_update_apply_is_blocked_while_tasks_are_running(tmp_path, monkeypatch):
         headers={"Authorization": f"Bearer {token}"},
     )
 
-    assert response.status_code == 409
-    assert "自动化任务" in response.json()["detail"]
-    assert "占用中的浏览器" in response.json()["detail"]
-    assert not request_path.exists()
+    assert response.status_code == 200
+    assert response.json()["status"] == "queued"
+    assert request_path.exists()

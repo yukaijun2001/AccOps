@@ -10,21 +10,24 @@ GIT_BIN="${ACCOPS_UPDATE_GIT_BIN:-git}"
 START_SCRIPT="${ACCOPS_UPDATE_START_SCRIPT:-${PROJECT_DIR}/start.sh}"
 DOCKER_BIN="${ACCOPS_DOCKER_BIN:-docker}"
 YES=0
+FORCE=0
 
 usage() {
   cat <<'EOF'
 用法：
   ./scripts/update-safe.sh
   ./scripts/update-safe.sh --yes
+  ./scripts/update-safe.sh --yes --force
 
 流程：
   1. 检查本地代码干净、分支未分叉，并读取 GitHub main 最新提交
-  2. 确认当前没有运行中的自动化任务、批量任务或人工接管浏览器
+  2. 普通模式确认当前没有运行中的任务；--force 模式跳过检查并强制停止站点
   3. 人工确认后快进源码，执行 start.sh 重建容器
   4. 保留 PostgreSQL 数据卷、账号、支付资料和浏览器 Profile
 
 说明：
   --yes 用于跳过交互确认，适合已经明确确认更新时使用。
+  --force 会立即停止 frontend/backend 容器与其中运行中的任务，再执行更新。
   本脚本不会调用会清空数据的 update.sh 或 stop.sh。
 EOF
 }
@@ -33,6 +36,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --yes|-y)
       YES=1
+      ;;
+    --force|-f)
+      FORCE=1
       ;;
     --help|-h)
       usage
@@ -192,10 +198,41 @@ PY
   return 1
 }
 
-BUSY_RC=0
-check_readiness || BUSY_RC=$?
-if [[ $BUSY_RC -ne 0 ]]; then
-  die "当前不满足安全更新条件，请等待任务结束或稍后重试。当前源码尚未修改。"
+stop_running_site() {
+  if ! command -v "$DOCKER_BIN" >/dev/null 2>&1; then
+    die "强制更新需要可用的 Docker，但未检测到 docker 命令。"
+  fi
+  if ! "$DOCKER_BIN" info >/dev/null 2>&1; then
+    die "强制更新无法访问 Docker Engine，请先启动 Docker。"
+  fi
+
+  local running services=()
+  if ! running="$("$DOCKER_BIN" compose -f docker-compose.yml ps --status running --services 2>/dev/null)"; then
+    die "无法读取 Docker Compose 服务状态，强制更新已中止。"
+  fi
+  for service in frontend backend; do
+    if printf '%s\n' "$running" | grep -qx "$service"; then
+      services+=("$service")
+    fi
+  done
+
+  if [[ ${#services[@]} -eq 0 ]]; then
+    info "站点容器当前未运行，将直接重新部署"
+    return 0
+  fi
+
+  info "强制停止站点及其中任务：${services[*]}"
+  if ! "$DOCKER_BIN" compose -f docker-compose.yml stop -t 3 "${services[@]}"; then
+    die "强制停止站点失败，更新已中止。"
+  fi
+}
+
+if [[ "$FORCE" != "1" ]]; then
+  BUSY_RC=0
+  check_readiness || BUSY_RC=$?
+  if [[ $BUSY_RC -ne 0 ]]; then
+    die "当前不满足安全更新条件，请等待任务结束或稍后重试。当前源码尚未修改。"
+  fi
 fi
 
 if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
@@ -210,6 +247,9 @@ cat <<'EOF'
   • 保留 PostgreSQL、账号、支付资料、浏览器 Profile 与自动化日志
   • 不使用会清空数据的 update.sh / stop.sh
 EOF
+if [[ "$FORCE" == "1" ]]; then
+  printf '  • 强制模式会立即停止 frontend/backend 容器及其中正在运行的任务\n'
+fi
 
 if [[ "$YES" != "1" ]]; then
   if [[ ! -t 0 ]]; then
@@ -238,10 +278,14 @@ if [[ "$DEPLOY_SHA" != "$LOCAL_SHA" && "$DEPLOY_SHA" != "$REMOTE_SHA" ]]; then
   die "源码提交状态异常，已中止重启。"
 fi
 
-BUSY_RC=0
-check_readiness || BUSY_RC=$?
-if [[ $BUSY_RC -ne 0 ]]; then
-  die "源码已快进到 ${DEPLOY_SHA:0:7}，但检测到新任务开始运行，尚未重启。请等待任务结束后重新运行 ./scripts/update-safe.sh。"
+if [[ "$FORCE" == "1" ]]; then
+  stop_running_site
+else
+  BUSY_RC=0
+  check_readiness || BUSY_RC=$?
+  if [[ $BUSY_RC -ne 0 ]]; then
+    die "源码已快进到 ${DEPLOY_SHA:0:7}，但检测到新任务开始运行，尚未重启。请等待任务结束后重新运行 ./scripts/update-safe.sh。"
+  fi
 fi
 
 if [[ ! -f "$START_SCRIPT" ]]; then

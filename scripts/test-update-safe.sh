@@ -37,12 +37,15 @@ v1_sha="$(git -C "$seed" rev-parse HEAD)"
 
 cat > "$fake_bin/docker" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${TEST_DOCKER_LOG:-}" ]]; then
+  printf '%s\n' "$*" >> "$TEST_DOCKER_LOG"
+fi
 case " $* " in
   *" info "*)
     exit 0
     ;;
   *" ps --status running --services "*)
-    printf 'backend\n'
+    printf 'postgres\nbackend\nfrontend\n'
     exit 0
     ;;
   *" exec -T backend python - "*)
@@ -80,6 +83,7 @@ v2_sha="$(git -C "$seed" rev-parse HEAD)"
 run_safe() {
   PATH="$fake_bin:$PATH" \
   TEST_START_MARKER="$marker" \
+  TEST_DOCKER_LOG="${docker_log:-}" \
   ACCOPS_UPDATE_PROJECT_DIR="$project" \
   ACCOPS_UPDATE_START_SCRIPT="$sandbox/start-stub.sh" \
     /bin/bash "$project/scripts/update-safe.sh" "$@"
@@ -127,5 +131,28 @@ ACCOPS_UPDATE_PROJECT_DIR="$project" \
 run_safe --yes > "$sandbox/redeploy.log"
 grep -q '^called$' "$marker"
 grep -q "^head=${v2_sha}$" "$marker"
+
+printf 'version=3\n' > "$seed/app.txt"
+git -C "$seed" add app.txt
+git -C "$seed" commit -q -m v3
+git -C "$seed" push -q origin main
+v3_sha="$(git -C "$seed" rev-parse HEAD)"
+
+# --force 跳过繁忙状态检查，先强制停止站点，再快进和部署。
+ACCOPS_UPDATE_PROJECT_DIR="$project" \
+  /bin/bash "$project/scripts/check-update.sh" --record-deployment "$v2_sha"
+: > "$marker"
+docker_log="$sandbox/docker-force.log"
+: > "$docker_log"
+FAKE_READINESS_EXIT=3 FAKE_READINESS_OUTPUT='busy' \
+  run_safe --yes --force > "$sandbox/force.log"
+[[ "$(git -C "$project" rev-parse HEAD)" == "$v3_sha" ]]
+grep -q '^called$' "$marker"
+grep -q "^head=${v3_sha}$" "$marker"
+grep -q 'compose -f docker-compose.yml stop -t 3 frontend backend' "$docker_log"
+if grep -q 'exec -T backend python' "$docker_log"; then
+  echo "force update must skip readiness query" >&2
+  exit 1
+fi
 
 printf 'update-safe tests passed\n'

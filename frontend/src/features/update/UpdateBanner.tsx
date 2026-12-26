@@ -171,7 +171,7 @@ const UpdateBanner: React.FC = () => {
       const response = await startUpdate();
       setOperation(response.data);
       if (isUpdateOperationActive(response.data)) {
-        message.info('已提交更新请求，正在自动更新');
+        message.info('已提交强制更新，正在停止当前任务');
       }
     } catch (error: unknown) {
       message.error(getErrorMessage(error, '启动更新失败'));
@@ -206,9 +206,9 @@ const UpdateBanner: React.FC = () => {
     ? `更新失败：${failedMessage}`
     : operationActive
       ? (operation?.status === 'queued'
-          ? '更新请求已提交，正在等待宿主机执行…'
-          : '正在更新并重建服务，请保持此页面打开；完成后会自动刷新。')
-      : '点击“立即更新”后会自动同步 GitHub 最新源码并重建容器，保留数据库、账号、浏览器数据以及当前操作结果。';
+          ? '强制更新请求已提交，正在等待宿主机停止当前任务…'
+          : '正在停止当前任务并重建服务，请保持此页面打开；完成后会自动刷新。')
+      : '强制更新会立即停止当前任务、同步 GitHub 最新源码并重建容器，保留数据库、账号和浏览器数据。';
 
   return (
     <section
@@ -270,8 +270,8 @@ const UpdateBanner: React.FC = () => {
             : operationActive
               ? '正在更新…'
               : operationFailed
-                ? '重试更新'
-                : '立即更新'}
+                ? '重试强制更新'
+                : '强制更新'}
         </Button>
         <Tooltip
           title={operationActive
