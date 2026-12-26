@@ -201,6 +201,24 @@ class AccountDeleteTests(unittest.TestCase):
             # 运行中不强删磁盘目录，交由后台孤儿巡检在停止后回收
             self.assertTrue(pdir.exists())
 
+    def test_delete_account_invalidates_related_batch_results(self) -> None:
+        from services.automation.device_signout_batch import device_signout_batch_manager
+        from services.automation.password_batch import password_batch_manager
+
+        account = Account(email="batch-cleanup@example.com")
+        self.session.add(account)
+        self.session.commit()
+        account_id = account.id
+
+        with (
+            patch.object(password_batch_manager, "discard_deleted_accounts") as clear_change,
+            patch.object(device_signout_batch_manager, "discard_deleted_accounts") as clear_signout,
+        ):
+            self.assertTrue(self.service.delete(account_id))
+
+        clear_change.assert_called_once_with([account_id])
+        clear_signout.assert_called_once_with([account_id])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 """账号服务 - 处理账号 CRUD"""
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 
 from sqlalchemy import case, distinct, func
@@ -31,6 +31,22 @@ MANUAL_ACCOUNT_STATUSES = frozenset({
 })
 EXPORT_ID_CHUNK_SIZE = 500
 EXPORT_YIELD_SIZE = 1000
+
+
+def _discard_deleted_account_batches(account_ids: Iterable[int]) -> None:
+    """账号删除后同步失效关联的批量任务结果，防止旧快照重新出现在前端。"""
+    ids = [int(account_id) for account_id in account_ids]
+    if not ids:
+        return
+    try:
+        from services.automation.device_signout_batch import device_signout_batch_manager
+        from services.automation.password_batch import password_batch_manager
+
+        password_batch_manager.discard_deleted_accounts(ids)
+        device_signout_batch_manager.discard_deleted_accounts(ids)
+    except Exception as exc:
+        # 账号已成功删除；批次缓存清理失败不能反向影响删除结果。
+        logger.warning("账号删除后清理批量任务缓存失败: %s", exc)
 
 
 def format_account_export_line(email: str, password: str, totp_secret: str) -> str:
@@ -1208,6 +1224,7 @@ class AccountService:
             self.db.rollback()
             raise
 
+        _discard_deleted_account_batches(deleted_ids)
         self._cleanup_profile_directories(profile_ids_by_account)
         return {"deleted_ids": deleted_ids, "missing_ids": missing_ids}
 

@@ -126,6 +126,7 @@ import {
   useManualResumeReadiness,
   type ManualResumeCandidate,
 } from '@/features/automation/useManualResumeReadiness';
+import { pickActiveBatchSnapshot } from '@/features/automation/batchSnapshots';
 import { useOnboarding } from '@/features/onboarding/onboardingContext';
 import { IMPORT_FORMAT_SAMPLE } from '@/features/onboarding/onboardingUtils';
 import { ChangePasswordModal } from '@/features/password/ChangePasswordModal';
@@ -258,6 +259,45 @@ const AccountsPage: React.FC = () => {
     completed: number;
     status: string;
   } | null>(null);
+
+  const loadBatchSnapshots = useCallback(async () => {
+    const [passwordResult, signoutResult] = await Promise.allSettled([
+      listPasswordBatches(),
+      listDeviceSignoutBatches(),
+    ]);
+
+    if (passwordResult.status === 'fulfilled') {
+      const latest = pickActiveBatchSnapshot(passwordResult.value.data?.batches);
+      if (latest) {
+        lastBatchProgressRef.current = {
+          batchId: latest.batch_id,
+          completed: latest.completed_count,
+          status: latest.status,
+        };
+        setActivePasswordBatch(latest);
+      } else {
+        lastBatchProgressRef.current = null;
+        setActivePasswordBatch(null);
+        setPasswordDrawerOpen(false);
+      }
+    }
+
+    if (signoutResult.status === 'fulfilled') {
+      const latest = pickActiveBatchSnapshot(signoutResult.value.data?.batches);
+      if (latest) {
+        lastSignoutBatchProgressRef.current = {
+          batchId: latest.batch_id,
+          completed: latest.completed_count,
+          status: latest.status,
+        };
+        setActiveSignoutBatch(latest);
+      } else {
+        lastSignoutBatchProgressRef.current = null;
+        setActiveSignoutBatch(null);
+        setSignoutDrawerOpen(false);
+      }
+    }
+  }, []);
 
   const { execute: executeAutomation, clearOpState, cancel: cancelAutomation } = useAutomation();
   const automationOpStates = useAutomationOpStates();
@@ -414,28 +454,11 @@ const AccountsPage: React.FC = () => {
 
   useBrowserStatusSync(loadBrowserStatus, browserRunning.size > 0);
 
-  // 页面加载或刷新后自动恢复进行中或近期的改密任务
+  // 页面加载或账号删除后重新同步进行中/近期的批量任务；
+  // 后端已失效或已无账号关联的旧批次不会重新污染工具栏。
   useEffect(() => {
-    let cancelled = false;
-    void listPasswordBatches()
-      .then(({ data }) => {
-        if (cancelled || !data?.batches?.length) return;
-        const running = data.batches.find((b) => b.status === 'running');
-        const latest = running ?? data.batches[0];
-        if (latest) {
-          lastBatchProgressRef.current = {
-            batchId: latest.batch_id,
-            completed: latest.completed_count,
-            status: latest.status,
-          };
-          setActivePasswordBatch(latest);
-        }
-      })
-      .catch(() => { /* silent */ });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    void loadBatchSnapshots();
+  }, [loadBatchSnapshots]);
 
   // 运行中改密任务轮询同步进度与本地账号列表
   const activeBatchId = activePasswordBatch?.batch_id ?? null;
@@ -476,7 +499,12 @@ const AccountsPage: React.FC = () => {
             msg.warning(`改密失败 (${data.failed_count}/${data.total})，请查看详情`);
           }
         }
-      } catch {
+      } catch (error: unknown) {
+        if (!cancelled && getHttpStatus(error) === 404) {
+          lastBatchProgressRef.current = null;
+          setActivePasswordBatch(null);
+          setPasswordDrawerOpen(false);
+        }
         // 轮询瞬时错误不打断下一次拉取
       }
     };
@@ -488,29 +516,6 @@ const AccountsPage: React.FC = () => {
       clearInterval(timer);
     };
   }, [activeBatchId, activeBatchRunning, loadAccounts, loadBrowserStatus, msg]);
-
-  // 页面加载或刷新后自动恢复进行中或近期的批量登出任务
-  useEffect(() => {
-    let cancelled = false;
-    void listDeviceSignoutBatches()
-      .then(({ data }) => {
-        if (cancelled || !data?.batches?.length) return;
-        const running = data.batches.find((batch) => batch.status === 'running');
-        const latest = running ?? data.batches[0];
-        if (latest) {
-          lastSignoutBatchProgressRef.current = {
-            batchId: latest.batch_id,
-            completed: latest.completed_count,
-            status: latest.status,
-          };
-          setActiveSignoutBatch(latest);
-        }
-      })
-      .catch(() => { /* silent */ });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   const activeSignoutBatchId = activeSignoutBatch?.batch_id ?? null;
   const activeSignoutBatchRunning = activeSignoutBatch?.status === 'running';
@@ -550,7 +555,12 @@ const AccountsPage: React.FC = () => {
             msg.warning(`批量登出失败 (${data.failed_count}/${data.total})，请查看详情`);
           }
         }
-      } catch {
+      } catch (error: unknown) {
+        if (!cancelled && getHttpStatus(error) === 404) {
+          lastSignoutBatchProgressRef.current = null;
+          setActiveSignoutBatch(null);
+          setSignoutDrawerOpen(false);
+        }
         // 轮询瞬时错误不打断下一次拉取
       }
     };
@@ -1269,6 +1279,7 @@ const AccountsPage: React.FC = () => {
             return next;
           });
           void loadAccounts();
+          void loadBatchSnapshots();
           void loadGroups();
           void refreshOnboarding({ silent: true });
         } catch { msg.error('删除失败'); }
@@ -1341,6 +1352,7 @@ const AccountsPage: React.FC = () => {
           } else {
             void loadAccounts();
           }
+          void loadBatchSnapshots();
           void loadGroups();
           void loadBrowserStatus();
           void refreshOnboarding({ silent: true });
@@ -1999,7 +2011,7 @@ const AccountsPage: React.FC = () => {
               {selectedRowKeys.length > 0 ? `删除 ${selectedRowKeys.length}` : null}
             </Button>
           </Tooltip>
-          {activePasswordBatch ? (
+          {activePasswordBatch && !showEmptyOnboarding ? (
             <Tooltip title="查看修改密码进度与结果">
               <Button
                 size="small"
@@ -2020,7 +2032,7 @@ const AccountsPage: React.FC = () => {
               </Button>
             </Tooltip>
           ) : null}
-          {activeSignoutBatch ? (
+          {activeSignoutBatch && !showEmptyOnboarding ? (
             <Tooltip title="查看批量登出设备进度与结果">
               <Button
                 size="small"
@@ -2376,7 +2388,7 @@ const AccountsPage: React.FC = () => {
         onStarted={handlePasswordBatchStarted}
       />
       <PasswordBatchProgressDrawer
-        open={passwordDrawerOpen}
+        open={passwordDrawerOpen && !showEmptyOnboarding}
         batch={activePasswordBatch}
         cancelling={passwordBatchCancelling}
         retrying={passwordBatchRetrying}
@@ -2387,7 +2399,7 @@ const AccountsPage: React.FC = () => {
         onOpenRemoteDesktop={handleOpenRemoteDesktopFromBatch}
       />
       <DeviceSignoutBatchProgressDrawer
-        open={signoutDrawerOpen}
+        open={signoutDrawerOpen && !showEmptyOnboarding}
         batch={activeSignoutBatch}
         cancelling={signoutBatchCancelling}
         retrying={signoutBatchRetrying}

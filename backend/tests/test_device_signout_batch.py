@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 from deps import create_access_token
 from routers import automation, automation_ws
 from services.automation.device_signout_batch import (
+    DeviceSignoutBatchItem,
+    DeviceSignoutBatchJob,
     DeviceSignoutBatchManager,
 )
 from services.automation.job_manager import automation_job_manager
@@ -315,3 +317,40 @@ def test_device_signout_batch_rest_endpoints_and_cancel(api_test_app, monkeypatc
     finally:
         batch_mod.device_signout_batch_manager.clear()
         automation_job_manager.clear()
+
+
+def test_device_signout_batch_manager_discards_deleted_account_results():
+    """删除账号后：已结束批次立即清理，运行中批次结束后不再回到列表。"""
+    manager = DeviceSignoutBatchManager()
+    now = time.time()
+
+    def make_batch(batch_id: str, account_ids: list[int], *, running: bool) -> DeviceSignoutBatchJob:
+        return DeviceSignoutBatchJob(
+            batch_id=batch_id,
+            auto_close_browser=True,
+            items=[
+                DeviceSignoutBatchItem(account_id=account_id, email=f"u{account_id}@example.com")
+                for account_id in account_ids
+            ],
+            status="running" if running else "completed",
+            finished_at=None if running else now,
+        )
+
+    finished = make_batch("finished", [1, 2], running=False)
+    partial_running = make_batch("partial-running", [1, 3], running=True)
+    all_deleted_running = make_batch("all-deleted-running", [1], running=True)
+    unaffected = make_batch("unaffected", [3], running=False)
+    for batch in (finished, partial_running, all_deleted_running, unaffected):
+        manager._batches[batch.batch_id] = batch
+
+    manager.discard_deleted_accounts([1])
+
+    assert manager._batches.get("finished") is None
+    assert manager._batches.get("all-deleted-running") is None
+    assert all_deleted_running.cancel_token.is_cancelled is True
+    assert manager._batches.get("partial-running") is partial_running
+    assert manager._batches.get("unaffected") is unaffected
+
+    partial_running.status = "partial"
+    partial_running.finished_at = now
+    assert manager.get_batch("partial-running") is None

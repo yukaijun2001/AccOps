@@ -15,6 +15,7 @@ import logging
 import queue
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -202,6 +203,7 @@ class PasswordBatchManager:
     def __init__(self, retention_seconds: float = BATCH_RETENTION_SECONDS):
         self._retention_seconds = retention_seconds
         self._batches: dict[str, PasswordBatchJob] = {}
+        self._discard_when_finished: set[str] = set()
 
     def _prune_expired(self) -> None:
         now = time.time()
@@ -214,6 +216,39 @@ class PasswordBatchManager:
         ]
         for bid in expired:
             self._batches.pop(bid, None)
+            self._discard_when_finished.discard(bid)
+
+        # 账号删除后，关联批次在运行期间仍可展示；一旦结束即彻底清除，
+        # 避免空账号页或新批次任务继续看到旧结果。
+        for bid in list(self._discard_when_finished):
+            batch = self._batches.get(bid)
+            if batch is None or not batch.is_running:
+                self._batches.pop(bid, None)
+                self._discard_when_finished.discard(bid)
+
+    def discard_deleted_accounts(self, account_ids: Iterable[int]) -> None:
+        """清除包含已删除账号的批次结果。
+
+        已结束批次立即移除；仍在运行的批次先保留进度，结束后由
+        ``_prune_expired`` 自动回收，避免把已删除账号的旧结果重新带回页面。
+        """
+        deleted_ids = {int(account_id) for account_id in account_ids}
+        if not deleted_ids:
+            return
+        self._prune_expired()
+        for batch_id, batch in list(self._batches.items()):
+            if not any(item.account_id in deleted_ids for item in batch.items):
+                continue
+            if batch.is_running:
+                if all(item.account_id in deleted_ids for item in batch.items):
+                    # 所有账号都已删除：立即停止后台任务并从结果列表中移除，
+                    # 运行中的浏览器会通过取消令牌自行收尾。
+                    batch.cancel_token.cancel()
+                    self._batches.pop(batch_id, None)
+                else:
+                    self._discard_when_finished.add(batch_id)
+            else:
+                self._batches.pop(batch_id, None)
 
     def start_batch(
         self,
@@ -814,6 +849,7 @@ class PasswordBatchManager:
     def clear(self) -> None:
         """测试用：清空所有批量改密任务。"""
         self._batches.clear()
+        self._discard_when_finished.clear()
 
 
 password_batch_manager = PasswordBatchManager()

@@ -16,6 +16,8 @@ from routers import automation, automation_ws
 from services.automation.core import password_ops
 from services.automation.job_manager import automation_job_manager
 from services.automation.password_batch import (
+    PasswordBatchItem,
+    PasswordBatchJob,
     PasswordBatchManager,
     password_batch_manager,
 )
@@ -1763,3 +1765,43 @@ def test_retry_password_batch_endpoint_reuses_custom_password_and_guards(api_tes
         assert retry_items[12]["new_password"] == "NewRestPass987"
 
     assert persisted == [(11, "NewRestPass987"), (12, "NewRestPass987")]
+
+
+def test_batch_password_manager_discards_deleted_account_results():
+    """删除账号后：已结束批次立即清理，运行中批次结束后不再回到列表。"""
+    manager = PasswordBatchManager()
+    now = time.time()
+
+    def make_batch(batch_id: str, account_ids: list[int], *, running: bool) -> PasswordBatchJob:
+        return PasswordBatchJob(
+            batch_id=batch_id,
+            mode="random_each",
+            password_length=12,
+            shared_password="",
+            auto_close_browser=True,
+            items=[
+                PasswordBatchItem(account_id=account_id, email=f"u{account_id}@example.com")
+                for account_id in account_ids
+            ],
+            status="running" if running else "completed",
+            finished_at=None if running else now,
+        )
+
+    finished = make_batch("finished", [1, 2], running=False)
+    partial_running = make_batch("partial-running", [1, 3], running=True)
+    all_deleted_running = make_batch("all-deleted-running", [1], running=True)
+    unaffected = make_batch("unaffected", [3], running=False)
+    for batch in (finished, partial_running, all_deleted_running, unaffected):
+        manager._batches[batch.batch_id] = batch
+
+    manager.discard_deleted_accounts([1])
+
+    assert manager._batches.get("finished") is None
+    assert manager._batches.get("all-deleted-running") is None
+    assert all_deleted_running.cancel_token.is_cancelled is True
+    assert manager._batches.get("partial-running") is partial_running
+    assert manager._batches.get("unaffected") is unaffected
+
+    partial_running.status = "partial"
+    partial_running.finished_at = now
+    assert manager.get_batch("partial-running") is None
