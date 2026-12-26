@@ -19,11 +19,11 @@ client.interceptors.request.use((config) => {
   return config;
 });
 
-// 响应拦截器 - 401 自动跳登录
+// 只有已登录会话失效才跳转；登录表单自己的 401 留给页面展示。
 client.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 && localStorage.getItem('token')) {
       localStorage.removeItem('token');
       window.location.href = '/';
     }

@@ -49,11 +49,16 @@ export function useManualResumeReadiness(
     .map((item) => `${item.accountId}:${item.profileId}:${item.action}`)
     .sort()
     .join('|')
-  const [readyIds, setReadyIds] = useState<Set<number>>(() => new Set())
+  // Keep the signature that produced the ready set alongside the set itself.
+  // Candidate lists can change while the previous page-state poll is still in
+  // flight; hiding an older result until the new signature is checked avoids
+  // briefly offering a resume action for the wrong batch.
+  const [readyState, setReadyState] = useState<{ signature: string; ids: Set<number> }>(
+    () => ({ signature: '', ids: new Set() }),
+  )
 
   useEffect(() => {
     if (signature === '') {
-      setReadyIds((previous) => (previous.size === 0 ? previous : new Set()))
       return
     }
 
@@ -81,14 +86,16 @@ export function useManualResumeReadiness(
           next.add(entries[index].accountId)
         }
       })
-      setReadyIds((previous) => {
+      setReadyState((previous) => {
+        const previousIds = previous.signature === signature ? previous.ids : new Set<number>()
         if (
-          previous.size === next.size
-          && Array.from(previous).every((accountId) => next.has(accountId))
+          previous.signature === signature
+          && previousIds.size === next.size
+          && Array.from(previousIds).every((accountId) => next.has(accountId))
         ) {
           return previous
         }
-        return next
+        return { signature, ids: next }
       })
     }
 
@@ -102,5 +109,7 @@ export function useManualResumeReadiness(
     }
   }, [signature])
 
-  return readyIds
+  return signature !== '' && readyState.signature === signature
+    ? readyState.ids
+    : new Set<number>()
 }

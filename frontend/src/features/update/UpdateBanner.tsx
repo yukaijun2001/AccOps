@@ -257,6 +257,8 @@ const UpdateBanner: React.FC = () => {
       </div>
       <div className="update-banner__actions">
         <Button
+          className="update-banner__start"
+          aria-busy={startingUpdate || operationActive}
           type="primary"
           size="small"
           danger={operationFailed}
@@ -283,7 +285,7 @@ const UpdateBanner: React.FC = () => {
             size="small"
             icon={<CloseOutlined />}
             onClick={handleDismiss}
-            disabled={operationActive}
+            disabled={startingUpdate || operationActive}
           >
             本次忽略
           </Button>

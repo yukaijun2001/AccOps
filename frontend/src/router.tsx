@@ -16,7 +16,7 @@ function renderLazy(element: ReactNode) {
     <Suspense
       fallback={(
         <Flex justify="center" align="center" style={{ minHeight: '50vh' }}>
-          <Spin size="large" />
+          <Spin size="large" delay={120} aria-label="正在加载页面" />
         </Flex>
       )}
     >

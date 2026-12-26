@@ -80,7 +80,7 @@ export const GroupCapacityPanel: React.FC<GroupCapacityPanelProps> = ({
       style={{ height: '100%', borderColor: token.colorBorderSecondary }}
       title={
         <Flex align="center" gap={8}>
-          <TeamOutlined style={{ color: '#9254de' }} />
+          <TeamOutlined style={{ color: token.colorInfoText }} />
           <span>家庭组容量一览</span>
           {totalGroups > 0 && (
             <Tag style={{ margin: 0, fontSize: 11 }}>{totalGroups} 组</Tag>
@@ -104,7 +104,7 @@ export const GroupCapacityPanel: React.FC<GroupCapacityPanelProps> = ({
           </Button>
         </Empty>
       ) : (
-        <Flex vertical gap={10}>
+        <Flex vertical>
           {items.map((group) => {
             const seat = getSeatUsageMeta(
               group.member_count,
@@ -122,18 +122,14 @@ export const GroupCapacityPanel: React.FC<GroupCapacityPanelProps> = ({
             return (
               <div
                 key={group.id}
-                className="dashboard-row-item dashboard-row-item-clickable hover-card"
+                className="dashboard-row-item"
                 onClick={() => onNavigate(`/groups/${group.id}`)}
-                style={{
-                  background: token.colorFillAlter,
-                  border: `1px solid ${token.colorBorderSecondary}`,
-                }}
               >
                 <Flex justify="space-between" align="center" gap={8} wrap>
                   <Flex align="center" gap={8} style={{ minWidth: 0, flex: '1 1 180px' }}>
-                    <Text strong className="dashboard-ellipsis" style={{ fontSize: 14 }}>
+                    <button type="button" className="dashboard-row-action dashboard-ellipsis">
                       {group.name}
-                    </Text>
+                    </button>
                     {subMeta && (
                       <Tag color={subMeta.color} style={{ margin: 0, fontSize: 11, flexShrink: 0 }}>
                         {subMeta.label}
@@ -157,7 +153,7 @@ export const GroupCapacityPanel: React.FC<GroupCapacityPanelProps> = ({
                       className="dashboard-tabular"
                       style={{
                         fontSize: 12,
-                        color: seat.available > 0 ? token.colorSuccess : token.colorTextTertiary,
+                        color: seat.available > 0 ? token.colorSuccessText : token.colorTextTertiary,
                       }}
                     >
                       {seat.available > 0 ? `剩 ${seat.available} 位` : '已满'}
@@ -214,12 +210,14 @@ export const GroupCapacityPanel: React.FC<GroupCapacityPanelProps> = ({
 
 interface AlertsPanelProps {
   alerts: DashboardAlert[];
+  stale?: boolean;
   loading: boolean;
   onNavigate: (path: string) => void;
 }
 
 export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   alerts,
+  stale,
   loading,
   onNavigate,
 }) => {
@@ -254,10 +252,12 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
       title={
         <Flex align="center" gap={8}>
           <AlertOutlined
-            style={{ color: alertIconColor }}
+            style={{ color: loading || stale ? token.colorTextSecondary : alertIconColor }}
           />
           <span>待处理与异常提醒</span>
-          {alerts.length > 0 ? (
+          {loading ? null : stale ? (
+            <Tag>上次数据</Tag>
+          ) : alerts.length > 0 ? (
             <Tag
               color={hasError ? 'error' : hasWarning ? 'warning' : 'blue'}
               style={{ margin: 0, fontSize: 11 }}
@@ -276,31 +276,23 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
     >
       {alerts.length === 0 ? (
         <Flex vertical align="center" justify="center" gap={8} style={{ padding: '20px 0' }}>
-          <CheckCircleOutlined style={{ fontSize: 32, color: token.colorSuccess }} />
+          {!stale && <CheckCircleOutlined style={{ fontSize: 28, color: token.colorSuccess }} />}
           <Text strong style={{ fontSize: 14 }}>
-            当前状态健康，暂无待处理异常
-          </Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            所有正常账号均已登录、配置 2FA 且地区均已确认为美区
+            {stale ? '上次刷新时没有待处理异常' : '暂无待处理异常'}
           </Text>
         </Flex>
       ) : (
-        <Flex vertical gap={10}>
+        <Flex vertical>
           {alerts.map((alert) => {
             const style = severityStyle(alert.severity);
             return (
               <div
                 key={alert.key}
-                className="dashboard-row-item"
-                style={{
-                  background: token.colorFillAlter,
-                  border: `1px solid ${token.colorBorderSecondary}`,
-                  borderLeft: `3px solid ${style.accent}`,
-                  padding: '10px 14px',
-                }}
+                className="dashboard-alert-item"
               >
                 <Flex justify="space-between" align="center" gap={8}>
                   <Flex align="center" gap={8} style={{ minWidth: 0 }}>
+                    <Badge color={style.accent} />
                     <Text strong style={{ fontSize: 13 }}>
                       {alert.title}
                     </Text>
@@ -341,20 +333,14 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
                           key={`${alert.key}-${sample.id}`}
                           title={`点击定位 ${sample.email}`}
                         >
-                          <Tag
+                          <button
+                            type="button"
+                            className="dashboard-sample dashboard-ellipsis"
                             onClick={() => onNavigate(targetRoute)}
-                            style={{
-                              margin: 0,
-                              cursor: 'pointer',
-                              fontSize: 11,
-                              maxWidth: '100%',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                            }}
                           >
                             {sample.email}
                             {sample.detail ? ` · ${sample.detail}` : ''}
-                          </Tag>
+                          </button>
                         </Tooltip>
                       );
                     })}
@@ -446,8 +432,8 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
       style={{ height: '100%', borderColor: token.colorBorderSecondary }}
       title={
         <Flex align="center" gap={8} wrap>
-          <RocketOutlined style={{ color: token.colorPrimary }} />
-          <span>最近后台自动化任务</span>
+          <RocketOutlined style={{ color: token.colorInfoText }} />
+          <span>最近后台任务</span>
           {(runtime?.running_jobs ?? 0) > 0 && (
             <Tag color="processing" style={{ margin: 0, fontSize: 11 }}>
               {runtime?.running_jobs} 运行中
@@ -566,9 +552,8 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
                   }
                   return (
                     <Tooltip key={inst.profile_id} title={tooltipParts.join(' · ')}>
-                      <div
-                        role="button"
-                        tabIndex={0}
+                      <button
+                        type="button"
                         onClick={() =>
                           onOpenDesktop({
                             accountId: inst.account_id,
@@ -576,15 +561,6 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
                             email: inst.email,
                           })
                         }
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            onOpenDesktop({
-                              accountId: inst.account_id,
-                              profileId: inst.profile_id,
-                              email: inst.email,
-                            });
-                          }
-                        }}
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
@@ -618,7 +594,7 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
                             {formatMb(inst.rss_mb)}
                           </Text>
                         )}
-                      </div>
+                      </button>
                     </Tooltip>
                   );
                 })}
@@ -627,9 +603,9 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
               <Flex align="center" gap={6} wrap>
                 {browsers.map((browser) => (
                   <Tooltip key={browser.profile_id} title="点击置顶该浏览器窗口">
-                    <Tag
-                      color="blue"
-                      style={{ margin: 0, cursor: 'pointer', fontSize: 11 }}
+                    <button
+                      type="button"
+                      className="dashboard-sample dashboard-ellipsis"
                       onClick={() =>
                         onOpenDesktop({
                           accountId: browser.account_id,
@@ -639,7 +615,7 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
                       }
                     >
                       {browser.email}
-                    </Tag>
+                    </button>
                   </Tooltip>
                 ))}
               </Flex>
@@ -661,7 +637,7 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
           </Button>
         </Flex>
       ) : (
-        <Flex vertical gap={8}>
+        <Flex vertical>
           {jobs.map((job) => {
             const actionMeta = getAutomationActionMeta(job.op_key || job.action);
             const statusMeta = getJobStatusMeta(job.status);
@@ -670,7 +646,7 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
             return (
               <div
                 key={job.job_id}
-                className="dashboard-row-item dashboard-row-item-clickable hover-card"
+                className="dashboard-row-item"
                 onClick={() => {
                   if (job.account_email) {
                     onNavigate(buildAccountSearchRoute(job.account_email));
@@ -678,25 +654,19 @@ export const RuntimeJobsPanel: React.FC<RuntimeJobsPanelProps> = ({
                     onNavigate('/accounts');
                   }
                 }}
-                style={{
-                  background: token.colorFillAlter,
-                  border: `1px solid ${token.colorBorderSecondary}`,
-                  padding: '10px 12px',
-                }}
               >
                 <Flex justify="space-between" align="center" gap={8} wrap>
                   <Flex align="center" gap={6} style={{ minWidth: 0, flex: '1 1 180px' }}>
                     <Tag color={actionMeta.color} style={{ margin: 0, fontSize: 11, flexShrink: 0 }}>
                       {actionMeta.label}
                     </Tag>
-                    <Text
-                      strong
-                      className="dashboard-ellipsis"
-                      style={{ fontSize: 13 }}
+                    <button
+                      type="button"
+                      className="dashboard-row-action dashboard-ellipsis"
                       title={job.account_email || `账号 #${job.account_id ?? '-'}`}
                     >
                       {job.account_email || `账号 #${job.account_id ?? '-'}`}
-                    </Text>
+                    </button>
                   </Flex>
                   <Flex align="center" gap={8} style={{ flexShrink: 0 }}>
                     <Badge status={statusMeta.badgeStatus} text={statusMeta.label} />
@@ -762,7 +732,7 @@ export const RecentAccountsPanel: React.FC<RecentAccountsPanelProps> = ({
       style={{ height: '100%', borderColor: token.colorBorderSecondary }}
       title={
         <Flex align="center" gap={8}>
-          <ClockCircleOutlined style={{ color: token.colorPrimary }} />
+          <ClockCircleOutlined style={{ color: token.colorInfoText }} />
           <span>最近更新账号</span>
         </Flex>
       }
@@ -781,7 +751,7 @@ export const RecentAccountsPanel: React.FC<RecentAccountsPanelProps> = ({
       {accounts.length === 0 ? (
         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无账号数据" />
       ) : (
-        <Flex vertical gap={8}>
+        <Flex vertical>
           {accounts.map((item) => {
             const regionMeta = getAccountRegionMeta({
               regionCode: item.region_code,
@@ -796,24 +766,18 @@ export const RecentAccountsPanel: React.FC<RecentAccountsPanelProps> = ({
             return (
               <div
                 key={item.id}
-                className="dashboard-row-item dashboard-row-item-clickable hover-card"
+                className="dashboard-row-item"
                 onClick={() => onNavigate(buildAccountSearchRoute(item.email))}
-                style={{
-                  background: token.colorFillAlter,
-                  border: `1px solid ${token.colorBorderSecondary}`,
-                  padding: '10px 12px',
-                }}
               >
                 <Flex justify="space-between" align="center" gap={8} wrap>
                   <Flex align="center" gap={6} style={{ minWidth: 0, flex: '1 1 180px' }}>
-                    <Text
-                      strong
-                      className="dashboard-ellipsis"
-                      style={{ fontSize: 13 }}
+                    <button
+                      type="button"
+                      className="dashboard-row-action dashboard-ellipsis"
                       title={item.email}
                     >
                       {item.email}
-                    </Text>
+                    </button>
                     {statusMeta && (
                       <Tag color={statusMeta.color} style={{ margin: 0, fontSize: 11, flexShrink: 0 }}>
                         {statusMeta.label}
@@ -844,16 +808,16 @@ export const RecentAccountsPanel: React.FC<RecentAccountsPanelProps> = ({
                 >
                   <div style={{ minWidth: 0 }}>
                     {item.group_id && item.group_name ? (
-                      <Text
-                        className="clickable-link"
-                        style={{ fontSize: 12, color: token.colorTextSecondary }}
+                      <button
+                        type="button"
+                        className="dashboard-group-link"
                         onClick={(e) => {
                           e.stopPropagation();
                           onNavigate(`/groups/${item.group_id}`);
                         }}
                       >
                         分组：{item.group_name}
-                      </Text>
+                      </button>
                     ) : (
                       <Text type="secondary" style={{ fontSize: 12 }}>
                         未分组

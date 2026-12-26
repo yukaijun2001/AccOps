@@ -33,7 +33,6 @@ import {
   ImportOutlined,
   DownloadOutlined,
   DeleteOutlined,
-  LoadingOutlined,
   LogoutOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
@@ -133,6 +132,7 @@ import { ChangePasswordModal } from '@/features/password/ChangePasswordModal';
 import { PasswordBatchProgressDrawer } from '@/features/password/PasswordBatchProgressDrawer';
 import { DeviceSignoutBatchProgressDrawer } from '@/features/device-signout/DeviceSignoutBatchProgressDrawer';
 import { GroupOperationLogPanel } from '@/features/group-detail/components/GroupOperationLogPanel';
+import { BatchStatusIsland } from '@/features/automation/BatchStatusIsland';
 
 const { Text } = Typography;
 
@@ -1754,9 +1754,37 @@ const AccountsPage: React.FC = () => {
     searchText.trim() || tagFilter.length > 0 || familyFilter || regionFilter,
   );
   const showEmptyOnboarding = !loading && total === 0 && !hasActiveFilters;
+  const selectedCount = selectedRowKeys.length;
+  const selectedOnCurrentPageCount = tableRows.filter(
+    (row) => row._rowKind === 'account' && selectedRowKeys.some((key) => Number(key) === row.id),
+  ).length;
+  const selectedAcrossPages = selectedCount > selectedOnCurrentPageCount;
+  const clearSelection = () => {
+    setSelectedRowKeys([]);
+    setSelectedAccountsMap(new Map());
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      {selectedCount > 0 ? (
+        <div className="accounts-selection-bar" role="region" aria-label="批量操作">
+          <Flex align="center" gap={10} wrap>
+            <span className="accounts-selection-mark" aria-hidden="true" />
+            <div className="accounts-selection-copy">
+              <Text strong>已选择 {selectedCount} 个账号</Text>
+              <Text type="secondary">
+                {selectedAcrossPages
+                  ? `当前页 ${selectedOnCurrentPageCount} 个 · 已保留跨页选择`
+                  : '可直接执行批量操作'}
+              </Text>
+            </div>
+            <Button type="link" size="small" onClick={clearSelection}>清空选择</Button>
+          </Flex>
+          <Text className="accounts-selection-hint" type="secondary">
+            选中账号会在翻页后保留，操作完成后可在进度岛查看每个账号的结果。
+          </Text>
+        </div>
+      ) : null}
       {/* 工具栏 */}
       <Flex justify="space-between" align="center" style={{ marginBottom: 16, flexShrink: 0 }} wrap gap={12}>
         <Flex gap={8} wrap>
@@ -2011,53 +2039,29 @@ const AccountsPage: React.FC = () => {
               {selectedRowKeys.length > 0 ? `删除 ${selectedRowKeys.length}` : null}
             </Button>
           </Tooltip>
-          {activePasswordBatch && !showEmptyOnboarding ? (
-            <Tooltip title="查看修改密码进度与结果">
-              <Button
-                size="small"
-                type={activePasswordBatch.status === 'running' ? 'primary' : 'default'}
-                ghost={activePasswordBatch.status === 'running'}
-                icon={
-                  activePasswordBatch.status === 'running' ? (
-                    <LoadingOutlined />
-                  ) : (
-                    <SafetyOutlined style={{ color: '#722ed1' }} />
-                  )
-                }
-                onClick={() => setPasswordDrawerOpen(true)}
-              >
-                {activePasswordBatch.status === 'running'
-                  ? `改密中 ${activePasswordBatch.completed_count}/${activePasswordBatch.total}`
-                  : `改密结果 ${activePasswordBatch.success_count}/${activePasswordBatch.total}`}
-              </Button>
-            </Tooltip>
-          ) : null}
-          {activeSignoutBatch && !showEmptyOnboarding ? (
-            <Tooltip title="查看批量登出设备进度与结果">
-              <Button
-                size="small"
-                type={activeSignoutBatch.status === 'running' ? 'primary' : 'default'}
-                ghost={activeSignoutBatch.status === 'running'}
-                icon={
-                  activeSignoutBatch.status === 'running' ? (
-                    <LoadingOutlined />
-                  ) : (
-                    <LogoutOutlined style={{ color: '#1677ff' }} />
-                  )
-                }
-                onClick={() => setSignoutDrawerOpen(true)}
-              >
-                {activeSignoutBatch.status === 'running'
-                  ? `登出中 ${activeSignoutBatch.completed_count}/${activeSignoutBatch.total}`
-                  : `登出结果 ${activeSignoutBatch.success_count}/${activeSignoutBatch.total}`}
-              </Button>
-            </Tooltip>
-          ) : null}
           <Tooltip title={masked ? '显示邮箱与新密码' : '隐藏邮箱与新密码'}>
             <Button type="text" icon={masked ? <EyeInvisibleOutlined /> : <EyeOutlined />} onClick={() => setMasked((v) => !v)} />
           </Tooltip>
         </Flex>
       </Flex>
+      {!showEmptyOnboarding && (activePasswordBatch || activeSignoutBatch) ? (
+        <div className="accounts-batch-islands" aria-label="后台批量任务">
+          {activePasswordBatch ? (
+            <BatchStatusIsland
+              kind="password"
+              batch={activePasswordBatch}
+              onOpen={() => setPasswordDrawerOpen(true)}
+            />
+          ) : null}
+          {activeSignoutBatch ? (
+            <BatchStatusIsland
+              kind="signout"
+              batch={activeSignoutBatch}
+              onOpen={() => setSignoutDrawerOpen(true)}
+            />
+          ) : null}
+        </div>
+      ) : null}
 
       {/* 表格 */}
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>

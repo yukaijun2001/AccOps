@@ -4,18 +4,71 @@
   box-sizing: border-box;
 }
 
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto',
-    'Helvetica Neue', Arial, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  background: #f5f7fa;
-  transition: background-color 0.3s;
+:root {
+  color-scheme: light;
+  --ui-font: 'Avenir Next', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, sans-serif;
+  --ui-page: #f6f8fb;
+  --ui-surface: #fff;
+  --ui-surface-muted: #f3f6fa;
+  --ui-line: #e3e8ef;
+  --ui-ink: #17243b;
+  --ui-muted: #55647b;
+  --ui-accent: #285ed8;
+  --ui-accent-soft: #eaf1ff;
+  --ui-fast: 100ms;
+  --ui-ease: cubic-bezier(.22, .8, .28, 1);
 }
 
-[data-theme='dark'] body {
-  background: #0a0a0a;
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --ui-page: #0e131c;
+  --ui-surface: #151b26;
+  --ui-surface-muted: #1d2635;
+  --ui-line: #2b3546;
+  --ui-ink: #e8edf6;
+  --ui-muted: #abb8cd;
+  --ui-accent: #9abaff;
+  --ui-accent-soft: #213457;
+}
+
+body {
+  font-family: var(--ui-font);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: var(--ui-page);
+  color: var(--ui-ink);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+:where(a, button, [role='button']):focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :where(.ant-btn:not(:disabled, .ant-btn-loading, .ant-btn-link)):active {
+    translate: 0 1px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 code {
@@ -24,7 +77,8 @@ code {
 
 #root {
   height: 100vh;
-  width: 100vw;
+  height: 100dvh;
+  width: 100%;
 }
 
 /* 滚动条美化 */
@@ -61,8 +115,76 @@ code {
 }
 
 .clickable-link:hover {
-  color: #1677ff !important;
+  color: var(--ui-accent) !important;
   opacity: 0.85;
+}
+
+/* Accounts bulk-operation feedback: a quiet selection rail and status islands
+   keep long-running work visible without covering the table. */
+.accounts-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--ui-accent) 24%, var(--ui-line));
+  border-radius: 11px;
+  background: linear-gradient(90deg, var(--ui-accent-soft), var(--ui-surface));
+}
+
+.accounts-selection-bar .ant-typography {
+  font-size: 12px;
+}
+
+.accounts-selection-mark {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  border-radius: 50%;
+  background: var(--ui-accent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--ui-accent) 13%, transparent);
+}
+
+.accounts-selection-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.accounts-selection-hint {
+  font-size: 11px !important;
+  text-align: right;
+}
+
+.accounts-batch-islands {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: -3px 0 12px;
+}
+
+[data-theme='dark'] .accounts-selection-bar {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ui-accent-soft) 70%, var(--ui-surface)), var(--ui-surface));
+}
+
+@media (max-width: 900px) {
+  .accounts-batch-islands {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 620px) {
+  .accounts-selection-bar {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .accounts-selection-hint {
+    padding-left: 18px;
+    text-align: left;
+  }
 }
 
 /* 卡片悬浮效果 */
@@ -70,23 +192,7 @@ code {
   transition: border-color 0.2s;
 }
 .hover-card:hover {
-  border-color: #91caff !important;
-}
-
-/* 全局过渡动画 */
-.fade-in {
-  animation: fadeIn 0.3s ease-in-out;
-}
-
-@keyframes fadeIn {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+  border-color: var(--ui-accent) !important;
 }
 
 /* 表格可拖拽列宽 — Excel 风格 */
@@ -150,11 +256,7 @@ code {
   position: sticky;
   top: 0;
   z-index: 3;
-  background: #fafbfc;
-}
-
-[data-theme='dark'] .accounts-table-excel .ant-table-thead > tr > th {
-  background: #1f1f1f;
+  background: var(--ui-surface-muted);
 }
 
 /* 没有 fixed 列, 但 antd 在 scroll.x 启用 + 横向有内容溢出时,

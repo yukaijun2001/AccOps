@@ -1,0 +1,119 @@
+.batch-status-island {
+  display: grid;
+  grid-template-columns: minmax(150px, auto) minmax(180px, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-width: min(100%, 420px);
+  padding: 7px 8px 7px 10px;
+  border: 1px solid var(--ui-line);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--ui-surface) 94%, var(--ui-accent-soft));
+  box-shadow: 0 5px 18px rgb(33 57 97 / 6%);
+  transition: border-color 160ms var(--ui-ease), box-shadow 160ms var(--ui-ease);
+}
+
+.batch-status-island:hover {
+  border-color: color-mix(in srgb, var(--ui-accent) 42%, var(--ui-line));
+  box-shadow: 0 7px 22px rgb(33 57 97 / 10%);
+}
+
+.batch-status-island-running {
+  border-color: color-mix(in srgb, var(--ui-accent) 38%, var(--ui-line));
+}
+
+.batch-status-island-success {
+  border-color: color-mix(in srgb, #52c41a 36%, var(--ui-line));
+}
+
+.batch-status-island-warning {
+  border-color: color-mix(in srgb, #faad14 42%, var(--ui-line));
+}
+
+.batch-status-island-main,
+.batch-status-island-copy {
+  min-width: 0;
+}
+
+.batch-status-island-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-status-island-icon {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  flex: 0 0 28px;
+  border-radius: 8px;
+  color: var(--ui-accent);
+  background: var(--ui-accent-soft);
+}
+
+.batch-status-island-copy .ant-typography {
+  font-size: 12px;
+}
+
+.batch-status-island-count {
+  display: block;
+  margin-top: 1px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.batch-status-island-tag {
+  margin: 0;
+  border: 0;
+  padding-inline: 5px;
+  font-size: 10px;
+  line-height: 18px;
+}
+
+.batch-status-island-progress {
+  min-width: 0;
+}
+
+.batch-status-island-progress .ant-progress {
+  display: block;
+  margin: 0 0 2px;
+}
+
+.batch-status-island-stats {
+  min-height: 16px;
+  color: var(--ui-muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.batch-stat-success { color: #389e0d; }
+.batch-stat-failed { color: #cf1322; }
+.batch-stat-manual { color: #d48806; }
+
+[data-theme='dark'] .batch-status-island {
+  background: color-mix(in srgb, var(--ui-surface) 90%, var(--ui-accent-soft));
+  box-shadow: 0 7px 22px rgb(0 0 0 / 16%);
+}
+
+@media (max-width: 820px) {
+  .batch-status-island {
+    grid-template-columns: minmax(140px, auto) minmax(130px, 1fr) auto;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 620px) {
+  .batch-status-island {
+    grid-template-columns: 1fr auto;
+    min-width: 100%;
+  }
+
+  .batch-status-island-progress {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .batch-status-island { transition: none; }
+}

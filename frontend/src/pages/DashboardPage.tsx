@@ -1,15 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  App,
+  Alert,
   Button,
-  Col,
   Flex,
-  Row,
   Switch,
   Tag,
   Tooltip,
   Typography,
-  theme as antTheme,
 } from 'antd';
 import {
   CheckCircleOutlined,
@@ -45,51 +42,47 @@ const { Text } = Typography;
 const AUTO_REFRESH_INTERVAL_MS = 10_000;
 
 const DashboardPage: React.FC = () => {
-  const { message } = App.useApp();
-  const { token } = antTheme.useToken();
   const navigate = useNavigate();
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(DEFAULT_DASHBOARD_AUTO_REFRESH);
   const [remoteDesktopTarget, setRemoteDesktopTarget] = useState<RemoteDesktopTarget | null>(null);
   const [remoteDesktopOpen, setRemoteDesktopOpen] = useState(false);
 
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  // 刷新、轮询和事件可能同时返回，禁止旧响应覆盖已经展示的新结果。
+  const requests = useRef({ next: 0, applied: 0 });
 
   const loadStats = useCallback(async (opts?: { silent?: boolean }) => {
     const silent = Boolean(opts?.silent);
+    const ids = requests.current;
+    const requestId = ++ids.next;
     if (!silent) {
       setRefreshing(true);
     }
     try {
       const { data } = await getDashboardStats();
-      if (!mountedRef.current) return;
+      if (requestId <= ids.applied) return;
+      if (!data || !Array.isArray(data.alerts)) throw new Error('仪表盘数据不完整');
       setStats(data);
+      setLoadFailed(false);
       setLastRefreshedAt(new Date());
     } catch {
-      if (!silent && mountedRef.current) {
-        message.error('加载统计数据失败');
-      }
+      if (requestId > ids.applied) setLoadFailed(true);
     } finally {
-      if (mountedRef.current) {
-        setLoading(false);
+      if (requestId > ids.applied) {
+        ids.applied = requestId;
         setRefreshing(false);
       }
     }
-  }, [message]);
+  }, []);
 
   useEffect(() => {
+    const ids = requests.current;
     void loadStats();
+    return () => { ids.applied = ids.next; };
   }, [loadStats]);
 
   useEffect(() => {
@@ -109,15 +102,12 @@ const DashboardPage: React.FC = () => {
     },
   });
 
-  const handleToggleAutoRefresh = (checked: boolean) => {
-    setAutoRefresh(checked);
-  };
-
   const handleOpenDesktop = (target?: RemoteDesktopTarget) => {
     setRemoteDesktopTarget(target ?? {});
     setRemoteDesktopOpen(true);
   };
 
+  const loading = !stats && !loadFailed;
   const alerts = stats?.alerts ?? [];
   const errorAlertCount = alerts.filter((a) => a.severity === 'error').length;
   const warningAlertCount = alerts.filter((a) => a.severity === 'warning').length;
@@ -128,26 +118,23 @@ const DashboardPage: React.FC = () => {
     queuedJobs > 0;
 
   return (
-    <div className="fade-in dashboard-page">
+    <div className="dashboard-page">
       {/* 顶部运营状态操作条 */}
       <Flex
+        className="dashboard-status-bar"
         justify="space-between"
         align="center"
         gap={12}
         wrap
-        style={{
-          marginBottom: 16,
-          padding: '10px 14px',
-          borderRadius: 10,
-          background: token.colorFillAlter,
-          border: `1px solid ${token.colorBorderSecondary}`,
-        }}
       >
         <Flex align="center" gap={10} wrap>
-          <Text strong style={{ fontSize: 14 }}>
+          <Text strong style={{ fontSize: 16 }}>
             运营总览
           </Text>
-          {!loading && stats && (
+          {loadFailed && stats && (
+            <Tag color="warning" role="status">刷新失败，显示上次数据</Tag>
+          )}
+          {!loadFailed && stats && (
             <>
               {alerts.length === 0 ? (
                 <Tag color="success" icon={<CheckCircleOutlined />} style={{ margin: 0 }}>
@@ -182,29 +169,30 @@ const DashboardPage: React.FC = () => {
           )}
         </Flex>
 
-        <Flex align="center" gap={12} wrap>
+        <Flex className="dashboard-refresh" align="center" gap={12} wrap>
           <Text type="secondary" className="dashboard-tabular" style={{ fontSize: 12 }}>
-            更新于 {formatClockTime(lastRefreshedAt)}
+            {lastRefreshedAt ? '更新于 ' + formatClockTime(lastRefreshedAt) : loading ? '正在加载…' : '未更新'}
           </Text>
           <Tooltip title="每 10 秒自动静默刷新一次仪表盘数据">
-            <Flex align="center" gap={6}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                自动刷新
-              </Text>
+            <label className="dashboard-auto-refresh">
+              自动刷新
               <Switch
                 size="small"
+                aria-label="自动刷新"
                 checked={autoRefresh}
-                onChange={handleToggleAutoRefresh}
+                onChange={setAutoRefresh}
               />
-            </Flex>
+            </label>
           </Tooltip>
           <Button
             size="small"
             icon={<ReloadOutlined />}
-            loading={refreshing && !loading}
+            aria-busy={refreshing}
+            loading={refreshing && { delay: 120 }}
+            disabled={refreshing || loading}
             onClick={() => void loadStats()}
           >
-            刷新
+            {loadFailed ? '重试' : '刷新'}
           </Button>
         </Flex>
       </Flex>
@@ -212,55 +200,46 @@ const DashboardPage: React.FC = () => {
       {/* 新设备快速上手引导卡片（全部 5 步完成或手动收起后自动隐藏） */}
       <OnboardingBannerCard />
 
-      {/* 顶部 4 张 KPI 卡片 + 可选接码余额汇总条 */}
-      <div className="dashboard-grid-wrap">
-      <DashboardKpiRow
-        stats={stats}
-        loading={loading}
-        onNavigate={(path) => navigate(path)}
-        onOpenDesktop={() => handleOpenDesktop()}
-      />
+      {loadFailed && !stats ? (
+        <Alert type="error" showIcon title="暂时无法加载仪表盘数据，请点击重试。" />
+      ) : (
+        <>
+          <DashboardKpiRow
+            stats={stats}
+            loading={loading}
+            onNavigate={(path) => navigate(path)}
+            onOpenDesktop={() => handleOpenDesktop()}
+          />
 
-      {/* 中部两栏：家庭组容量一览 + 待处理与异常提醒 */}
-      <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
-        <Col xs={24} lg={13}>
-          <GroupCapacityPanel
-            items={stats?.groups_summary?.items ?? []}
-            totalGroups={stats?.groups_summary?.total_groups ?? 0}
-            loading={loading}
-            onNavigate={(path) => navigate(path)}
-          />
-        </Col>
-        <Col xs={24} lg={11}>
-          <AlertsPanel
-            alerts={alerts}
-            loading={loading}
-            onNavigate={(path) => navigate(path)}
-          />
-        </Col>
-      </Row>
-
-      {/* 下部两栏：最近后台自动化任务 + 最近更新账号（升级版） */}
-      <Row gutter={[16, 16]} style={{ paddingBottom: 8 }}>
-        <Col xs={24} lg={12}>
-          <RuntimeJobsPanel
-            runtime={stats?.runtime_summary ?? null}
-            resources={stats?.resources_summary ?? null}
-            loading={loading}
-            onNavigate={(path) => navigate(path)}
-            onOpenDesktop={handleOpenDesktop}
-            onRefresh={() => loadStats({ silent: true })}
-          />
-        </Col>
-        <Col xs={24} lg={12}>
-          <RecentAccountsPanel
-            accounts={stats?.recent_accounts ?? []}
-            loading={loading}
-            onNavigate={(path) => navigate(path)}
-          />
-        </Col>
-      </Row>
-      </div>
+          <div className="dashboard-panels">
+            <GroupCapacityPanel
+              items={stats?.groups_summary?.items ?? []}
+              totalGroups={stats?.groups_summary?.total_groups ?? 0}
+              loading={loading}
+              onNavigate={(path) => navigate(path)}
+            />
+            <AlertsPanel
+              alerts={alerts}
+              stale={loadFailed}
+              loading={loading}
+              onNavigate={(path) => navigate(path)}
+            />
+            <RuntimeJobsPanel
+              runtime={stats?.runtime_summary ?? null}
+              resources={stats?.resources_summary ?? null}
+              loading={loading}
+              onNavigate={(path) => navigate(path)}
+              onOpenDesktop={handleOpenDesktop}
+              onRefresh={() => loadStats({ silent: true })}
+            />
+            <RecentAccountsPanel
+              accounts={stats?.recent_accounts ?? []}
+              loading={loading}
+              onNavigate={(path) => navigate(path)}
+            />
+          </div>
+        </>
+      )}
 
       <RemoteDesktopModal
         open={remoteDesktopOpen}

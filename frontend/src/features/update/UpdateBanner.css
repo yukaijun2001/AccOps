@@ -21,6 +21,7 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .update-banner__title {
@@ -71,7 +72,15 @@
   display: flex;
   align-items: center;
   flex: none;
-  gap: 2px;
+  gap: 6px;
+}
+
+.update-banner__actions .ant-btn {
+  min-height: 32px;
+}
+
+.update-banner__start {
+  min-width: 9em;
 }
 
 @media (max-width: 900px) {
@@ -93,6 +102,10 @@
   .update-banner__actions {
     flex-wrap: wrap;
     padding-left: 0;
+  }
+
+  .update-banner__actions .ant-btn {
+    min-height: 38px;
   }
 
   .update-banner__command > span:first-child {
