@@ -39,6 +39,8 @@ services:
       TZ: "${TZ:-Asia/Shanghai}"
       ACCOPS_DEPLOYED_SHA: "${ACCOPS_DEPLOYED_SHA:-}"
       ACCOPS_UPDATE_STATUS_PATH: "/run/accops/updater/update-status.json"
+      ACCOPS_UPDATE_OPERATION_PATH: "/run/accops/updater/update-operation.json"
+      ACCOPS_UPDATE_REQUEST_PATH: "/run/accops/update-requests/apply-request.json"
     # Docker embedded resolver may inherit an empty upstream list from Colima/VPN DNS.
     dns:
       - 8.8.8.8
@@ -48,6 +50,7 @@ services:
       - app-config:/app/.accops
       - db-secret:/run/accops/db-secret:ro
       - ./.accops/updater:/run/accops/updater:ro
+      - ./.accops/update-requests:/run/accops/update-requests:rw
       - browser-profiles:/app/backend/.browser_profiles
       - automation-logs:/app/backend/.automation_logs
     depends_on:

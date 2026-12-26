@@ -23,7 +23,13 @@ script_root="$(cd -P -- "$(dirname -- "$0")/.." && pwd)"
 mkdir -p "$seed/scripts"
 /bin/cp -- "$script_root/scripts/check-update.sh" "$seed/scripts/check-update.sh"
 /bin/cp -- "$script_root/scripts/install-update-agent.sh" "$seed/scripts/install-update-agent.sh"
-chmod +x "$seed/scripts/check-update.sh" "$seed/scripts/install-update-agent.sh"
+/bin/cp -- "$script_root/scripts/uninstall-update-agent.sh" "$seed/scripts/uninstall-update-agent.sh"
+/bin/cp -- "$script_root/scripts/run-requested-update.sh" "$seed/scripts/run-requested-update.sh"
+chmod +x \
+  "$seed/scripts/check-update.sh" \
+  "$seed/scripts/install-update-agent.sh" \
+  "$seed/scripts/uninstall-update-agent.sh" \
+  "$seed/scripts/run-requested-update.sh"
 printf 'version=1\n' > "$seed/app.txt"
 git -C "$seed" add app.txt scripts
 git -C "$seed" commit -q -m v1
@@ -120,19 +126,35 @@ grep -q '"status":"unknown"' "$status_file"
 grep -q '"latest_sha":""' "$status_file"
 
 agent_dir="$sandbox/agent dir & label"
+test_check_label="com.accops.test-check.$$"
+test_apply_label="com.accops.test-apply.$$"
 ACCOPS_UPDATE_PROJECT_DIR="$project" \
 ACCOPS_UPDATE_AGENT_DIR="$agent_dir" \
+ACCOPS_UPDATE_AGENT_LABEL="$test_check_label" \
+ACCOPS_UPDATE_APPLY_AGENT_LABEL="$test_apply_label" \
 ACCOPS_UPDATE_AGENT_SKIP_LOAD=1 \
   /bin/bash "$project/scripts/install-update-agent.sh" >/dev/null
 
-plist="$agent_dir/com.accops.update-check.plist"
+plist="$agent_dir/${test_check_label}.plist"
+apply_plist="$agent_dir/${test_apply_label}.plist"
 [[ -f "$plist" ]]
+[[ -f "$apply_plist" ]]
 grep -q "<integer>300</integer>" "$plist"
+grep -q "<key>WatchPaths</key>" "$apply_plist"
+grep -q "update-requests" "$apply_plist"
 grep -q 'device user &amp; ops' "$plist"
 if command -v plutil >/dev/null 2>&1; then
   plutil -lint "$plist" >/dev/null
+  plutil -lint "$apply_plist" >/dev/null
 fi
 
 [[ ! -e "$project/.accops/updater/check.lock" ]]
+
+ACCOPS_UPDATE_AGENT_DIR="$agent_dir" \
+ACCOPS_UPDATE_AGENT_LABEL="$test_check_label" \
+ACCOPS_UPDATE_APPLY_AGENT_LABEL="$test_apply_label" \
+  /bin/bash "$project/scripts/uninstall-update-agent.sh" >/dev/null
+[[ ! -e "$plist" ]]
+[[ ! -e "$apply_plist" ]]
 
 printf 'update detection tests passed\n'

@@ -9,6 +9,11 @@ from fastapi.testclient import TestClient
 
 from deps import create_access_token
 from routers import update
+from services.update_apply import (
+    UpdateNotAvailableError,
+    get_update_operation,
+    request_update,
+)
 from services.update_readiness import collect_update_readiness
 from services.update_status import get_update_status
 
@@ -172,3 +177,162 @@ def test_readiness_endpoint_only_accepts_loopback(monkeypatch):
     assert local_response.status_code == 200
     assert local_response.json()["busy"] is False
     assert remote_response.status_code == 403
+
+
+def _configure_update_paths(tmp_path, monkeypatch):
+    request_path = tmp_path / "update-requests" / "apply-request.json"
+    operation_path = tmp_path / "updater" / "update-operation.json"
+    monkeypatch.setenv("ACCOPS_UPDATE_REQUEST_PATH", str(request_path))
+    monkeypatch.setenv("ACCOPS_UPDATE_OPERATION_PATH", str(operation_path))
+    return request_path, operation_path
+
+
+def _write_operation(path, request_id: str, **overrides):
+    payload = {
+        "schema": 1,
+        "request_id": request_id,
+        "status": "running",
+        "phase": "applying",
+        "target_sha": LATEST,
+        "deployed_sha": DEPLOYED,
+        "message": "正在重建容器",
+        "updated_at": CHECKED,
+    }
+    payload.update(overrides)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_request_update_writes_host_request_and_tracks_progress(tmp_path, monkeypatch):
+    request_path, operation_path = _configure_update_paths(tmp_path, monkeypatch)
+    status_path = _write_status(tmp_path, update_available=True)
+    monkeypatch.setenv("ACCOPS_UPDATE_STATUS_PATH", str(status_path))
+
+    queued = request_update()
+
+    assert queued["active"] is True
+    assert queued["status"] == "queued"
+    assert queued["target_sha"] == LATEST
+    request = json.loads(request_path.read_text(encoding="utf-8"))
+    assert request == {
+        "schema": 1,
+        "request_id": queued["request_id"],
+        "target_sha": LATEST,
+        "requested_at": queued["updated_at"],
+    }
+    assert get_update_operation()["status"] == "queued"
+
+    _write_operation(operation_path, queued["request_id"])
+    running = get_update_operation(queued["request_id"])
+    assert running["active"] is True
+    assert running["status"] == "running"
+    assert running["message"] == "正在重建容器"
+
+    _write_operation(
+        operation_path,
+        queued["request_id"],
+        status="completed",
+        phase="completed",
+        deployed_sha=LATEST,
+        message="更新完成",
+    )
+    completed = get_update_operation(queued["request_id"])
+    assert completed == {
+        "active": False,
+        "status": "completed",
+        "phase": "completed",
+        "request_id": queued["request_id"],
+        "target_sha": LATEST,
+        "deployed_sha": LATEST,
+        "message": "更新完成",
+        "updated_at": CHECKED,
+    }
+    assert get_update_operation("f" * 32)["status"] == "idle"
+
+
+def test_request_update_rejects_when_no_update_available(tmp_path, monkeypatch):
+    request_path, _operation_path = _configure_update_paths(tmp_path, monkeypatch)
+    status_path = _write_status(tmp_path, latest_sha=DEPLOYED, update_available=False)
+    monkeypatch.setenv("ACCOPS_UPDATE_STATUS_PATH", str(status_path))
+
+    try:
+        request_update()
+    except UpdateNotAvailableError:
+        pass
+    else:
+        raise AssertionError("expected UpdateNotAvailableError")
+
+    assert not request_path.exists()
+
+
+def test_update_apply_endpoint_queues_once_and_reports_progress(tmp_path, monkeypatch):
+    request_path, operation_path = _configure_update_paths(tmp_path, monkeypatch)
+    status_path = _write_status(tmp_path, update_available=True)
+    monkeypatch.setenv("ACCOPS_UPDATE_STATUS_PATH", str(status_path))
+    monkeypatch.setattr(
+        update,
+        "collect_update_readiness",
+        lambda: {"busy": False, "reasons": [], "counts": {}},
+    )
+
+    app = FastAPI()
+    app.include_router(update.router, prefix="/api/v1")
+    token = create_access_token({"sub": "tester"})
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with TestClient(app) as client:
+        assert client.post("/api/v1/update/apply").status_code in (401, 403)
+        first = client.post("/api/v1/update/apply", headers=headers)
+        second = client.post("/api/v1/update/apply", headers=headers)
+
+        assert first.status_code == 200
+        assert first.headers["cache-control"] == "no-store"
+        assert first.json()["status"] == "queued"
+        assert second.json()["request_id"] == first.json()["request_id"]
+        assert request_path.exists()
+
+        request_id = first.json()["request_id"]
+        _write_operation(
+            operation_path,
+            request_id,
+            status="completed",
+            phase="completed",
+            deployed_sha=LATEST,
+            message="更新完成，页面即将自动刷新",
+        )
+        progress = client.get(
+            "/api/v1/update/operation",
+            params={"request_id": request_id},
+            headers=headers,
+        )
+        assert progress.status_code == 200
+        assert progress.headers["cache-control"] == "no-store"
+        assert progress.json()["status"] == "completed"
+
+
+def test_update_apply_is_blocked_while_tasks_are_running(tmp_path, monkeypatch):
+    request_path, _operation_path = _configure_update_paths(tmp_path, monkeypatch)
+    status_path = _write_status(tmp_path, update_available=True)
+    monkeypatch.setenv("ACCOPS_UPDATE_STATUS_PATH", str(status_path))
+    monkeypatch.setattr(
+        update,
+        "collect_update_readiness",
+        lambda: {
+            "busy": True,
+            "reasons": ["automation_jobs", "browser_busy"],
+            "counts": {},
+        },
+    )
+
+    app = FastAPI()
+    app.include_router(update.router, prefix="/api/v1")
+    token = create_access_token({"sub": "tester"})
+    response = TestClient(app).post(
+        "/api/v1/update/apply",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 409
+    assert "自动化任务" in response.json()["detail"]
+    assert "占用中的浏览器" in response.json()["detail"]
+    assert not request_path.exists()

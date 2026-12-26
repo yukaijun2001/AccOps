@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
-import type { UpdateStatus } from '@/api/update'
+import type { UpdateOperation, UpdateStatus } from '@/api/update'
 import {
   formatUpdateCheckTime,
+  isUpdateOperationActive,
+  isUpdateOperationFailed,
   shouldShowUpdate,
   shortRevision,
 } from './updateNotice'
@@ -39,5 +41,24 @@ describe('update notice', () => {
     expect(shortRevision('')).toBe('')
     expect(formatUpdateCheckTime('')).toBe('')
     expect(formatUpdateCheckTime('not-a-date')).toBe('')
+  })
+
+  it('distinguishes active and failed update operations', () => {
+    const operation: UpdateOperation = {
+      active: true,
+      status: 'queued',
+      phase: 'waiting',
+      request_id: 'a'.repeat(32),
+      target_sha: updateStatus.latest_sha,
+      deployed_sha: updateStatus.deployed_sha,
+      message: '等待执行',
+      updated_at: '2026-12-25T08:00:00Z',
+    }
+    expect(isUpdateOperationActive(operation)).toBe(true)
+    expect(isUpdateOperationFailed(operation)).toBe(false)
+    expect(isUpdateOperationActive({ ...operation, status: 'running' })).toBe(true)
+    expect(isUpdateOperationActive({ ...operation, status: 'completed' })).toBe(false)
+    expect(isUpdateOperationFailed({ ...operation, status: 'failed' })).toBe(true)
+    expect(isUpdateOperationActive(null)).toBe(false)
   })
 })

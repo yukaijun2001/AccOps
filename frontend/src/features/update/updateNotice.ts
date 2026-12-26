@@ -1,8 +1,7 @@
-import type { UpdateStatus } from '@/api/update';
+import type { UpdateOperation, UpdateStatus } from '@/api/update';
 
 export const UPDATE_POLL_INTERVAL_MS = 5 * 60 * 1000;
 export const UPDATE_DISMISS_STORAGE_KEY = 'accops:update-dismissed-sha';
-export const UPDATE_SAFE_COMMAND = './scripts/update-safe.sh';
 
 export function shortRevision(sha: string | null | undefined): string {
   return sha ? sha.slice(0, 7) : '';
@@ -19,6 +18,18 @@ export function shouldShowUpdate(
       && status.latest_sha
       && status.latest_sha !== dismissedSha,
   );
+}
+
+export function isUpdateOperationActive(
+  operation: UpdateOperation | null | undefined,
+): boolean {
+  return operation?.status === 'queued' || operation?.status === 'running';
+}
+
+export function isUpdateOperationFailed(
+  operation: UpdateOperation | null | undefined,
+): boolean {
+  return operation?.status === 'failed';
 }
 
 export function formatUpdateCheckTime(value: string): string {

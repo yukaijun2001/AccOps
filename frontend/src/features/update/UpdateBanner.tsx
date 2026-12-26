@@ -3,17 +3,25 @@ import { App as AntApp, Button, Tooltip, theme } from 'antd';
 import {
   CloudDownloadOutlined,
   CloseOutlined,
-  CopyOutlined,
+  LoadingOutlined,
 } from '@ant-design/icons';
-import { getUpdateStatus, type UpdateStatus } from '@/api/update';
+import {
+  getUpdateOperation,
+  getUpdateStatus,
+  startUpdate,
+  type UpdateOperation,
+  type UpdateStatus,
+} from '@/api/update';
 import {
   formatUpdateCheckTime,
+  isUpdateOperationActive,
+  isUpdateOperationFailed,
   shouldShowUpdate,
   shortRevision,
   UPDATE_DISMISS_STORAGE_KEY,
   UPDATE_POLL_INTERVAL_MS,
-  UPDATE_SAFE_COMMAND,
 } from './updateNotice';
+import { getErrorMessage } from '@/utils/http';
 import './UpdateBanner.css';
 
 function readDismissedRevision(): string {
@@ -28,6 +36,8 @@ const UpdateBanner: React.FC = () => {
   const { token } = theme.useToken();
   const { message } = AntApp.useApp();
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [operation, setOperation] = useState<UpdateOperation | null>(null);
+  const [startingUpdate, setStartingUpdate] = useState(false);
   const [dismissedSha, setDismissedSha] = useState(readDismissedRevision);
   const aliveRef = useRef(true);
   const lastRefreshAtRef = useRef(0);
@@ -54,6 +64,18 @@ const UpdateBanner: React.FC = () => {
       void refresh(true);
     }, 0);
 
+    const resumeOperation = async () => {
+      try {
+        const response = await getUpdateOperation();
+        if (aliveRef.current && isUpdateOperationActive(response.data)) {
+          setOperation(response.data);
+        }
+      } catch {
+        // 页面刷新恰好遇到容器重启时，操作进度稍后仍可继续恢复。
+      }
+    };
+    void resumeOperation();
+
     const timer = window.setInterval(() => {
       if (!document.hidden) {
         void refresh(true);
@@ -76,94 +98,192 @@ const UpdateBanner: React.FC = () => {
     };
   }, [refresh]);
 
-  if (!shouldShowUpdate(status, dismissedSha) || !status) {
+  const operationRequestId = operation?.request_id ?? '';
+
+  useEffect(() => {
+    if (!operationRequestId) {
+      return;
+    }
+
+    let stopped = false;
+    let pollTimer: number | undefined;
+    let reloadTimer: number | undefined;
+
+    const poll = async () => {
+      try {
+        const response = await getUpdateOperation(operationRequestId);
+        if (stopped) {
+          return;
+        }
+        const next = response.data;
+        if (next.status !== 'idle') {
+          setOperation(next);
+        }
+        if (next.status === 'completed') {
+          reloadTimer = window.setTimeout(() => {
+            window.location.reload();
+          }, 800);
+          return;
+        }
+        if (next.status === 'failed') {
+          return;
+        }
+      } catch {
+        // 重建期间后端会短暂不可达，继续轮询以等待新容器恢复。
+      }
+      if (!stopped) {
+        pollTimer = window.setTimeout(() => {
+          void poll();
+        }, 1200);
+      }
+    };
+
+    pollTimer = window.setTimeout(() => {
+      void poll();
+    }, 500);
+    return () => {
+      stopped = true;
+      if (pollTimer !== undefined) {
+        window.clearTimeout(pollTimer);
+      }
+      if (reloadTimer !== undefined) {
+        window.clearTimeout(reloadTimer);
+      }
+    };
+  }, [operationRequestId]);
+
+  const operationActive = isUpdateOperationActive(operation);
+  const operationFailed = isUpdateOperationFailed(operation);
+  if (
+    !operationActive
+    && !operationFailed
+    && !shouldShowUpdate(status, dismissedSha)
+  ) {
     return null;
   }
 
-  const handleCopy = async () => {
+  const handleStartUpdate = async () => {
+    if (startingUpdate || operationActive) {
+      return;
+    }
+    setStartingUpdate(true);
     try {
-      await navigator.clipboard.writeText(UPDATE_SAFE_COMMAND);
-      message.success('已复制安全更新命令');
-    } catch {
-      message.error(`复制失败，请手动输入：${UPDATE_SAFE_COMMAND}`);
+      const response = await startUpdate();
+      setOperation(response.data);
+      if (isUpdateOperationActive(response.data)) {
+        message.info('已提交更新请求，正在自动更新');
+      }
+    } catch (error: unknown) {
+      message.error(getErrorMessage(error, '启动更新失败'));
+      void refresh(true);
+    } finally {
+      setStartingUpdate(false);
     }
   };
 
   const handleDismiss = () => {
+    if (operationActive) {
+      return;
+    }
+    const latestSha = status?.latest_sha || operation?.target_sha || '';
     try {
-      window.localStorage.setItem(UPDATE_DISMISS_STORAGE_KEY, status.latest_sha);
+      window.localStorage.setItem(UPDATE_DISMISS_STORAGE_KEY, latestSha);
     } catch {
       // 本地存储不可用时仍允许本次隐藏。
     }
-    setDismissedSha(status.latest_sha);
+    setDismissedSha(latestSha);
+    if (operationFailed) {
+      setOperation(null);
+    }
   };
 
-  const checkedAt = formatUpdateCheckTime(status.checked_at);
+  const deployedSha = status?.deployed_sha || operation?.deployed_sha || '';
+  const latestSha = status?.latest_sha || operation?.target_sha || '';
+  const branch = status?.branch || 'main';
+  const checkedAt = formatUpdateCheckTime(status?.checked_at || '');
+  const failedMessage = operation?.message || '请稍后重试';
+  const description = operationFailed
+    ? `更新失败：${failedMessage}`
+    : operationActive
+      ? (operation?.status === 'queued'
+          ? '更新请求已提交，正在等待宿主机执行…'
+          : '正在更新并重建服务，请保持此页面打开；完成后会自动刷新。')
+      : '点击“立即更新”后会自动同步 GitHub 最新源码并重建容器，保留数据库、账号、浏览器数据以及当前操作结果。';
 
   return (
     <section
-      className="update-banner"
+      className={`update-banner${operationFailed ? ' update-banner--failed' : ''}`}
       role="status"
       aria-live="polite"
       style={{
-        background: token.colorInfoBg,
-        borderColor: token.colorInfoBorder,
+        background: operationFailed ? token.colorErrorBg : token.colorInfoBg,
+        borderColor: operationFailed ? token.colorErrorBorder : token.colorInfoBorder,
       }}
     >
-      <CloudDownloadOutlined
-        className="update-banner__icon"
-        style={{ color: token.colorInfo }}
-        aria-hidden="true"
-      />
+      {operationActive ? (
+        <LoadingOutlined
+          spin
+          className="update-banner__icon update-banner__icon--spinning"
+          style={{ color: token.colorInfo }}
+          aria-hidden="true"
+        />
+      ) : (
+        <CloudDownloadOutlined
+          className="update-banner__icon"
+          style={{ color: operationFailed ? token.colorError : token.colorInfo }}
+          aria-hidden="true"
+        />
+      )}
       <div className="update-banner__body">
         <div className="update-banner__title">
-          <strong>发现 AccOps 新版本</strong>
+          <strong>{operationActive ? '正在更新 AccOps' : operationFailed ? 'AccOps 更新失败' : '发现 AccOps 新版本'}</strong>
           <span className="update-banner__revisions">
-            当前部署 <code>{shortRevision(status.deployed_sha)}</code>
+            当前部署 <code>{shortRevision(deployedSha)}</code>
             <span aria-hidden="true"> → </span>
-            GitHub {status.branch} <code>{shortRevision(status.latest_sha)}</code>
+            GitHub {branch} <code>{shortRevision(latestSha)}</code>
           </span>
         </div>
         <div
           className="update-banner__description"
-          style={{ color: token.colorTextSecondary }}
+          style={{ color: operationFailed ? token.colorErrorText : token.colorTextSecondary }}
         >
-          不会自动更新。在项目目录运行安全更新命令，人工确认后只重建容器，保留数据库、账号和浏览器数据。
+          {description}
         </div>
-        <div className="update-banner__command">
-          <span>安全更新命令</span>
-          <code
-            className="update-banner__code"
-            style={{
-              color: token.colorText,
-              background: token.colorFillTertiary,
-              borderColor: token.colorBorderSecondary,
-            }}
-          >
-            {UPDATE_SAFE_COMMAND}
-          </code>
-          {checkedAt && (
-            <span style={{ color: token.colorTextTertiary }}>
-              最近检查 {checkedAt}
-            </span>
-          )}
-        </div>
+        {checkedAt && !operationActive && !operationFailed && (
+          <div className="update-banner__command" style={{ color: token.colorTextTertiary }}>
+            最近检查 {checkedAt}
+          </div>
+        )}
       </div>
       <div className="update-banner__actions">
         <Button
           type="primary"
           size="small"
-          icon={<CopyOutlined />}
-          onClick={() => void handleCopy()}
+          danger={operationFailed}
+          loading={startingUpdate || operationActive}
+          disabled={operationActive}
+          icon={!operationActive ? <CloudDownloadOutlined /> : undefined}
+          onClick={() => void handleStartUpdate()}
         >
-          复制更新命令
+          {startingUpdate
+            ? '正在提交…'
+            : operationActive
+              ? '正在更新…'
+              : operationFailed
+                ? '重试更新'
+                : '立即更新'}
         </Button>
-        <Tooltip title="同一版本不再提示；GitHub 出现新提交后会再次显示">
+        <Tooltip
+          title={operationActive
+            ? '更新进行中，完成后页面会自动刷新'
+            : '同一版本不再提示；GitHub 出现新提交后会再次显示'}
+        >
           <Button
             type="text"
             size="small"
             icon={<CloseOutlined />}
             onClick={handleDismiss}
+            disabled={operationActive}
           >
             本次忽略
           </Button>

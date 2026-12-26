@@ -154,10 +154,11 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0:-}" ]]; then
     exit $?
   fi
 
-  # 宿主机状态目录会以只读方式挂载进 backend；提前创建可避免 Docker 创建成 root 所有的空目录。
-  mkdir -p -- .accops/updater
+  # 宿主机状态目录只读挂载、请求队列目录可写挂载；提前创建可避免 Docker 创建成 root 所有的空目录。
+  mkdir -p -- .accops/updater .accops/update-requests
   chmod a+x .accops 2>/dev/null || true
   chmod 0755 .accops/updater 2>/dev/null || true
+  chmod 0777 .accops/update-requests 2>/dev/null || true
 
   auto_update_repo "$@"
 

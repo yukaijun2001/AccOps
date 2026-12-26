@@ -110,25 +110,28 @@
 
 ### 页面更新提醒与无损更新（macOS）
 
-`./start.sh` 部署成功后会安装当前用户的 LaunchAgent `com.accops.update-check`，约每 5 分钟检查一次 GitHub `main`。检测器只执行 `git ls-remote`，**不会自动拉取或重启**；结果写入项目下的 `.accops/updater/update-status.json`，再通过只读挂载提供给后端。页面会对比“实际部署 SHA”和“GitHub 最新 SHA”，因此即使宿主机源码已经手动 `git pull`，容器仍运行旧镜像时也不会误报为已更新。
+`./start.sh` 部署成功后会安装当前用户的两个 LaunchAgent：`com.accops.update-check` 约每 5 分钟检查一次 GitHub `main`，`com.accops.update-apply` 监听页面提交的更新请求。检测器只执行 `git ls-remote`，**不会自动拉取或重启**；结果写入项目下的 `.accops/updater/update-status.json`，再通过只读挂载提供给后端。页面会对比“实际部署 SHA”和“GitHub 最新 SHA”，因此即使宿主机源码已经手动 `git pull`，容器仍运行旧镜像时也不会误报为已更新。
 
-发现新提交后，登录后的页面顶部会显示更新横幅，并提供可复制的安全更新命令。在项目根目录执行：
+发现新提交后，登录后的页面顶部会显示更新横幅。点击“立即更新”会写入更新请求，由宿主机上的 `com.accops.update-apply` 执行 `update-safe.sh --yes`；页面会持续显示进度，容器重建完成后自动刷新。重建期间即使接口短暂不可达，页面也会继续等待并恢复查询。
+
+更新执行前会再次确认代码没有未提交改动、分支没有分叉，并检查自动化任务、批量任务和人工接管浏览器是否仍在运行；存在占用时会拒绝更新并显示原因。PostgreSQL、`app-config`、账号、支付资料、浏览器 Profile 和自动化日志都会保留。**不要用会清空数据的 `./update.sh` 作为日常更新入口。**
+
+仍可在终端手动兜底执行（默认要求人工确认，`--yes` 跳过交互确认）：
 
 ```bash
 ./scripts/update-safe.sh
+./scripts/update-safe.sh --yes
 ```
 
-脚本会先确认代码没有未提交改动、分支没有分叉，并检查自动化任务、批量任务和人工接管浏览器是否仍在运行；确认空闲后要求人工输入 `y`，再快进 Git 源码并调用 `start.sh` 重建容器。PostgreSQL、`app-config`、账号、支付资料、浏览器 Profile 和自动化日志都会保留。无人值守且已明确确认时可加 `--yes`。**不要用会清空数据的 `./update.sh` 作为日常更新入口。**
-
-管理后台检测任务：
+管理后台更新任务：
 
 ```bash
-./scripts/install-update-agent.sh     # 重新安装/刷新 LaunchAgent
-./scripts/uninstall-update-agent.sh   # 卸载，不再定时检测（不删除业务数据）
+./scripts/install-update-agent.sh     # 重新安装/刷新检测与页面更新执行 LaunchAgent
+./scripts/uninstall-update-agent.sh   # 卸载两个 LaunchAgent（不删除业务数据）
 ACCOPS_INSTALL_UPDATE_AGENT=0 ./start.sh  # 本次部署不重新安装 LaunchAgent
 ```
 
-`stop.sh` 在彻底清理本机数据前也会卸载这个 LaunchAgent，避免后台任务在清理完成后重新创建状态目录；下次执行 `start.sh` 会重新安装。
+`stop.sh` 在彻底清理本机数据前也会卸载两个 LaunchAgent，避免后台任务在清理完成后重新创建状态目录；下次执行 `start.sh` 会重新安装。
 
 **Windows**（原生批处理 + PowerShell，纯命令行 Docker，不安装桌面端：优先使用 Scoop，无则自动安装 `scoop`，自动补齐 `docker` / `docker-compose` CLI 并通过无头 WSL2 运行原生 `dockerd`）：
 
