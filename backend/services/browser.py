@@ -36,6 +36,7 @@ from core.constants import (
 from core.parsing import with_google_hl
 from services.account_abandoned import (
     ABANDONED_STOP_MESSAGE,
+    GoogleAccountAbandonedError,
     is_google_account_abandoned,
 )
 from services.auth_steps import (
@@ -46,7 +47,9 @@ from services.auth_steps import (
     is_switchable_challenge_url,
     is_totp_input_page,
     select_authenticator_option,
+    selection_without_authenticator,
     switch_challenge_to_totp,
+    text_indicates_selection_without_authenticator,
 )
 from services.cancellation import (
     CancelledError,
@@ -376,6 +379,18 @@ def diagnose_google_login_state(
             needs_manual=False,
         )
 
+    # 验证方式选择页只提供非 Authenticator 方式时，也视为废弃号。此判定必须
+    # 早于通用 selection 人工接管和短信/通行密钥判定。
+    if text_indicates_selection_without_authenticator(url_lower, haystack):
+        return LoginOutcome(
+            success=False,
+            reason=ABANDONED_STOP_MESSAGE,
+            error_code="account_abandoned",
+            step=phase,
+            url=clean_url,
+            needs_manual=False,
+        )
+
     # 1. reCAPTCHA / 人机验证
     is_known_non_captcha = any(m in url_lower for m in _KNOWN_NON_CAPTCHA_CHALLENGES)
     if (
@@ -605,6 +620,17 @@ def _abandoned_login_outcome(
         has_totp=has_totp,
         phase=phase,
     ) or LoginOutcome(
+        success=False,
+        reason=ABANDONED_STOP_MESSAGE,
+        error_code="account_abandoned",
+        step=phase,
+        url=_sanitize_url_for_display(url),
+        needs_manual=False,
+    )
+
+
+def _selection_no_totp_outcome(url: str, *, phase: str) -> LoginOutcome:
+    return LoginOutcome(
         success=False,
         reason=ABANDONED_STOP_MESSAGE,
         error_code="account_abandoned",
@@ -3240,6 +3266,8 @@ def _wait_for_password_or_blocker(
             return "password", None
 
         url, html, text = _page_text_snapshot(page)
+        if selection_without_authenticator(page, url, text):
+            return "blocked", _selection_no_totp_outcome(url, phase="password")
         diagnosed = diagnose_google_login_state(
             url,
             html,
@@ -3315,6 +3343,23 @@ def _finish_login_with_diagnosis(
         url, html, text = _page_text_snapshot(page)
         url_lower = url.casefold()
         now = time.monotonic()
+
+        if selection_without_authenticator(
+            page,
+            url,
+            text,
+            expanded=(
+                url_lower in selection_try_another_urls
+                or try_another_attempts >= 3
+            ),
+        ):
+            logger.info(
+                "验证方式选择页没有 Authenticator/TOTP，判定为废弃号: %s",
+                _sanitize_url_for_display(url),
+            )
+            emit_result = _selection_no_totp_outcome(url, phase="challenge")
+            _emit("检查验证方式", "fail", ABANDONED_STOP_MESSAGE)
+            return emit_result
 
         pre_diagnosed = diagnose_google_login_state(
             url,
@@ -3601,6 +3646,16 @@ def login_with_detail(
             cur_has_identity = any(
                 candidate in cur_html_lower or candidate in cur_text_lower
                 for candidate in identity_candidates
+            )
+            # 不能用打码前的 diagnosed 继续判断。Google 可能在 token 回填后
+            # 已进入密码页/2FA 页，也可能再次退回 reCAPTCHA；必须按刷新后的
+            # 页面重新诊断，否则会把已经通过的验证误报成旧的 captcha_required。
+            diagnosed = diagnose_google_login_state(
+                cur_url,
+                cur_html,
+                cur_text,
+                has_totp=has_totp,
+                phase="recaptcha",
             )
 
         abandoned = _abandoned_login_outcome(
@@ -4013,8 +4068,12 @@ def handle_reauth_sync(page, password: str, totp_secret: str = "") -> str | None
 
     logger.info("密码重验证...")
 
+    selection_expanded = False
+
     # 密码（若当前已在非密码二次验证页则跳过，避免空等 5s）
     url_lower = url.casefold()
+    if selection_without_authenticator(page, url):
+        raise GoogleAccountAbandonedError(ABANDONED_STOP_MESSAGE)
     if not (
         "challenge/totp" in url_lower
         or is_selection_challenge_url(url_lower)
@@ -4029,11 +4088,14 @@ def handle_reauth_sync(page, password: str, totp_secret: str = "") -> str | None
             cur = safe_url(page)
             if "rapt=" in cur or "challenge" not in cur.casefold():
                 break
+            if selection_without_authenticator(page, cur, expanded=selection_expanded):
+                raise GoogleAccountAbandonedError(ABANDONED_STOP_MESSAGE)
             action = switch_challenge_to_totp(page, totp_secret)
             if action == "totp_submitted":
                 wait_page_stable(page, timeout=10)
                 break
             if action in {"selected_authenticator", "clicked_try_another_way"}:
+                selection_expanded = True
                 wait_page_stable(page, timeout=8)
                 continue
             break
@@ -4044,6 +4106,12 @@ def handle_reauth_sync(page, password: str, totp_secret: str = "") -> str | None
     m = re.search(r'rapt=([^&]+)', url)
     rapt = m.group(1) if m else None
     logger.info(f"rapt: {'获取成功' if rapt else '未获取到'}")
+    if not rapt and selection_without_authenticator(
+        page,
+        safe_url(page),
+        expanded=selection_expanded,
+    ):
+        raise GoogleAccountAbandonedError(ABANDONED_STOP_MESSAGE)
     return rapt
 
 

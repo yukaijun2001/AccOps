@@ -685,6 +685,7 @@ class PasswordBatchManager:
             try:
                 job = automation_job_manager.start_job(
                     account_id=item.account_id,
+                    account_email=item.email,
                     action=ACTION_CHANGE_PASSWORD,
                     op_key=ACTION_CHANGE_PASSWORD,
                     runner=_job_runner,

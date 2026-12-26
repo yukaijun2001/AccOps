@@ -947,6 +947,7 @@ async def automation_websocket(ws: WebSocket):
             try:
                 job = automation_job_manager.start_job(
                     account_id=account_id,
+                    account_email=str(ctx.get("email") or ""),
                     action=action,
                     op_key=op_key,
                     slot_type=_slot_type_for_action(action),

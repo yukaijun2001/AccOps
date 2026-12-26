@@ -64,6 +64,7 @@ class AutomationJob:
 
     job_id: str
     account_id: int
+    account_email: str
     action: str
     op_key: str
     slot_type: SlotType = "browser"
@@ -97,6 +98,10 @@ class AutomationJob:
         if self._closed:
             return
         event = dict(payload)
+        # 所有并发任务共用同一个前端事件通道。把账号标识附着在每条事件上，
+        # 让失败 toast 能明确指出是哪一个账号，而不是让当前打开的账号看起来失败。
+        if self.account_email:
+            event.setdefault("account_email", self.account_email)
         msg_type = event.get("type")
         self.seq += 1
 
@@ -187,6 +192,7 @@ class AutomationJob:
         return {
             "job_id": self.job_id,
             "account_id": self.account_id,
+            "account_email": self.account_email,
             "action": self.action,
             "op_key": self.op_key,
             "slot_type": self.slot_type,
@@ -324,6 +330,7 @@ class AutomationJobManager:
         op_key: str,
         runner: Callable[[AutomationJob], Awaitable[None]],
         slot_type: SlotType = "browser",
+        account_email: str = "",
     ) -> AutomationJob:
         """为指定账号启动后台任务（按 browser/http 独立槽位并发控制，满载时自动排队）。"""
         self._prune_expired()
@@ -341,6 +348,7 @@ class AutomationJobManager:
         job = AutomationJob(
             job_id=uuid.uuid4().hex,
             account_id=account_id,
+            account_email=str(account_email or "").strip(),
             action=action,
             op_key=op_key or action,
             slot_type=slot_type,

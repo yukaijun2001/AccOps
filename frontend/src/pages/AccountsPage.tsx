@@ -122,6 +122,10 @@ import { generateTOTP } from '@/utils/totp';
 import { downloadAccountsTxt } from '@/utils/exportAccount';
 import { maskEmail } from '@/utils/mask';
 import { useAutomation, useAutomationEvents, useAutomationOpStates } from '@/contexts/automationContext';
+import {
+  useManualResumeReadiness,
+  type ManualResumeCandidate,
+} from '@/features/automation/useManualResumeReadiness';
 import { useOnboarding } from '@/features/onboarding/onboardingContext';
 import { IMPORT_FORMAT_SAMPLE } from '@/features/onboarding/onboardingUtils';
 import { ChangePasswordModal } from '@/features/password/ChangePasswordModal';
@@ -591,6 +595,45 @@ const AccountsPage: React.FC = () => {
     }
     return set;
   }, [activeSignoutBatch]);
+
+  const passwordManualCandidates = useMemo<ManualResumeCandidate[]>(() => {
+    const candidates: ManualResumeCandidate[] = [];
+    for (const item of activePasswordBatch?.items ?? []) {
+      if (item.status !== 'failed' || !item.needs_manual || !browserRunning.has(item.account_id)) {
+        continue
+      }
+      const profileId = item.profile_id ?? profileMap[item.account_id]
+      if (profileId) {
+        candidates.push({
+          accountId: item.account_id,
+          profileId,
+          action: 'password-change',
+        })
+      }
+    }
+    return candidates
+  }, [activePasswordBatch, browserRunning, profileMap]);
+
+  const signoutManualCandidates = useMemo<ManualResumeCandidate[]>(() => {
+    const candidates: ManualResumeCandidate[] = [];
+    for (const item of activeSignoutBatch?.items ?? []) {
+      if (item.status !== 'failed' || !item.needs_manual || !browserRunning.has(item.account_id)) {
+        continue
+      }
+      const profileId = item.profile_id ?? profileMap[item.account_id]
+      if (profileId) {
+        candidates.push({
+          accountId: item.account_id,
+          profileId,
+          action: 'signout-others',
+        })
+      }
+    }
+    return candidates
+  }, [activeSignoutBatch, browserRunning, profileMap]);
+
+  const passwordReadyToResumeSet = useManualResumeReadiness(passwordManualCandidates)
+  const signoutReadyToResumeSet = useManualResumeReadiness(signoutManualCandidates)
 
   const tableRows = useMemo<AccountTableRow[]>(
     () => (viewMode === 'grouped' ? buildGroupedAccountRows(accounts) : buildFlatAccountRows(accounts)),
@@ -1595,7 +1638,9 @@ const AccountsPage: React.FC = () => {
     browserRunning,
     passwordRunning: passwordRunningSet,
     passwordNeedsManual: passwordNeedsManualSet,
+    passwordReadyToResume: passwordReadyToResumeSet,
     signoutNeedsManual: signoutNeedsManualSet,
+    signoutReadyToResume: signoutReadyToResumeSet,
     regionLoading,
     shareGoogleOneRunning: shareGoogleOneRunningSet,
     statusUpdating,
@@ -2335,6 +2380,7 @@ const AccountsPage: React.FC = () => {
         batch={activePasswordBatch}
         cancelling={passwordBatchCancelling}
         retrying={passwordBatchRetrying}
+        readyToResume={passwordReadyToResumeSet}
         onClose={() => setPasswordDrawerOpen(false)}
         onCancelBatch={(batchId) => { void handleCancelPasswordBatch(batchId); }}
         onRetryFailed={(items) => { void handleRetryFailedPasswordItems(items); }}
@@ -2345,6 +2391,7 @@ const AccountsPage: React.FC = () => {
         batch={activeSignoutBatch}
         cancelling={signoutBatchCancelling}
         retrying={signoutBatchRetrying}
+        readyToResume={signoutReadyToResumeSet}
         onClose={() => setSignoutDrawerOpen(false)}
         onCancelBatch={(batchId) => { void handleCancelSignoutBatch(batchId); }}
         onRetryFailed={(items) => { void handleRetryFailedSignoutItems(items); }}

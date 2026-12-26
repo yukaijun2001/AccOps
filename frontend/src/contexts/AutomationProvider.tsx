@@ -10,6 +10,7 @@ import {
 
 import { config } from '@/config'
 import { cancelAutomationJob, getAutomationJobs } from '@/api/automation'
+import { formatAutomationToastMessage } from '@/features/automation/notification'
 import {
   createAccountOpState,
   isAutomationJobActive,
@@ -43,6 +44,7 @@ interface WsConnection {
   ws: WebSocket
   opKey: string
   accountId: number
+  accountEmail?: string
   jobId?: string
   opened: boolean
   settled: boolean
@@ -67,6 +69,7 @@ function parseSnapshotMessage(data: StepMsg, fallbackAccountId: number, fallback
   return {
     job_id: data.job_id ?? '',
     account_id: data.account_id ?? fallbackAccountId,
+    account_email: data.account_email,
     action: data.action ?? fallbackOpKey,
     op_key: data.op_key ?? data.action ?? fallbackOpKey,
     slot_type: data.slot_type,
@@ -160,13 +163,13 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
         resultExtra: data.extra ?? null,
       })
       if (success) {
-        msg.success(message)
+        msg.success(formatAutomationToastMessage(message, data.account_email))
         fanOut('onSuccess', (fn) => fn(trackKey, message, accountId))
       } else if (errorCode === 'cancelled') {
-        msg.info(message)
+        msg.info(formatAutomationToastMessage(message, data.account_email))
         fanOut('onFail', (fn) => fn(trackKey, message, accountId))
       } else {
-        msg.warning(message)
+        msg.warning(formatAutomationToastMessage(message, data.account_email))
         fanOut('onFail', (fn) => fn(trackKey, message, accountId))
       }
     },
@@ -174,7 +177,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
   )
 
   const handleErrorMessage = useCallback(
-    (accountId: number, trackKey: string, message: string) => {
+    (accountId: number, trackKey: string, message: string, accountEmail?: string) => {
       patchOpState(accountId, {
         runningOpKey: null,
         lastOpKey: trackKey,
@@ -185,7 +188,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
         resultErrorCode: null,
         resultExtra: null,
       })
-      msg.error(message)
+      msg.error(formatAutomationToastMessage(message, accountEmail))
       fanOut('onError', (fn) => fn(trackKey, message, accountId))
     },
     [fanOut, msg, patchOpState],
@@ -198,6 +201,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
         const snapshot = parseSnapshotMessage(data, accountId, trackKey)
         const resolvedKey = snapshot.op_key || trackKey
         conn.opKey = resolvedKey
+        conn.accountEmail = snapshot.account_email || conn.accountEmail
         if (snapshot.job_id) {
           conn.jobId = snapshot.job_id
         }
@@ -214,6 +218,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
                 accountId,
                 resolvedKey,
                 snapshot.result.message ?? DEFAULT_ERROR_MSG,
+                snapshot.result.account_email || snapshot.account_email || conn.accountEmail,
               )
             } else {
               handleResult(accountId, resolvedKey, snapshot.result)
@@ -243,7 +248,12 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
       if (data.type === 'result') {
         handleResult(accountId, conn.opKey || trackKey, data)
       } else if (data.type === 'error') {
-        handleErrorMessage(accountId, conn.opKey || trackKey, data.message ?? DEFAULT_ERROR_MSG)
+        handleErrorMessage(
+          accountId,
+          conn.opKey || trackKey,
+          data.message ?? DEFAULT_ERROR_MSG,
+          data.account_email || conn.accountEmail,
+        )
       }
       conn.ws.close()
       if (connectionsRef.current.get(accountId) === conn) {

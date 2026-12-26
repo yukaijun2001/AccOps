@@ -27,6 +27,7 @@ import threading
 import time
 
 from core.parsing import with_google_hl
+from services.account_abandoned import ABANDONED_STOP_MESSAGE
 from services.auth_steps import (
     click_try_another_way,
     enter_password,
@@ -34,6 +35,7 @@ from services.auth_steps import (
     is_selection_challenge_url,
     is_switchable_challenge_url,
     select_authenticator_option,
+    selection_without_authenticator,
 )
 from services.automation.types import (
     AutomationResult,
@@ -990,6 +992,26 @@ def _ensure_ready_for_rebind(
 
             if is_selection_challenge_url(url_l):
                 now = time.monotonic()
+                if selection_without_authenticator(
+                    page,
+                    url,
+                    text,
+                    expanded=(
+                        url_l in selection_more_ways_urls
+                        or more_ways_attempts >= 3
+                    ),
+                ):
+                    return tracker.result(
+                        False,
+                        ABANDONED_STOP_MESSAGE,
+                        step="reauth",
+                        extra={
+                            "needs_manual": False,
+                            "current_url": _sanitize_url_for_display(url),
+                            "resume_action": resume_action,
+                        },
+                        error_code=ErrorCode.ACCOUNT_ABANDONED,
+                    )
                 if (
                     has_totp
                     and select_auth_attempts < 3
@@ -1235,6 +1257,17 @@ def rebind_totp_sync(
 
             # 中途被重定向去 accounts.google.com（重验证/人机验证）
             if host == "accounts.google.com":
+                if selection_without_authenticator(page, screen["url"], screen["text"]):
+                    return tracker.result(
+                        False,
+                        ABANDONED_STOP_MESSAGE,
+                        step="rebind_2fa",
+                        extra={
+                            "needs_manual": False,
+                            "current_url": _sanitize_url_for_display(screen["url"]),
+                        },
+                        error_code=ErrorCode.ACCOUNT_ABANDONED,
+                    )
                 abandoned = diagnose_google_login_state(
                     screen["url"],
                     screen["html"],

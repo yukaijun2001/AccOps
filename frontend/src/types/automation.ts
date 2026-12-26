@@ -22,6 +22,7 @@ export interface StepMsg {
   extra?: AutomationResultExtra
   job_id?: string
   account_id?: number
+  account_email?: string
   action?: string
   op_key?: string
   slot_type?: 'browser' | 'http' | string
@@ -36,6 +37,7 @@ export interface StepMsg {
 export interface AutomationJobSnapshot {
   job_id: string
   account_id: number
+  account_email?: string
   action: string
   op_key: string
   slot_type?: 'browser' | 'http' | string

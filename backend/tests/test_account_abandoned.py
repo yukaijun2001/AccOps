@@ -218,6 +218,104 @@ def test_oauth_stops_immediately_on_abandoned_page(monkeypatch):
     assert result.extra["needs_manual"] is False
 
 
+def test_oauth_selection_without_authenticator_is_abandoned(monkeypatch):
+    from services import oauth, runtime_config
+
+    urls = iter(
+        [
+            "https://accounts.google.com/v3/signin/identifier",
+            "https://accounts.google.com/v3/signin/challenge/selection?TL=no2fa",
+        ]
+    )
+    page = MagicMock()
+
+    monkeypatch.setattr(runtime_config, "get_bool", lambda _key: False)
+    monkeypatch.setattr(oauth, "safe_url", lambda _page: next(urls))
+    monkeypatch.setattr(oauth, "build_auth_url", lambda _state: "https://example.test/auth")
+    monkeypatch.setattr(oauth, "safe_navigate", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(oauth, "selection_without_authenticator", lambda *_args, **_kwargs: True)
+
+    result = oauth.oauth_sync(page)
+
+    assert result.success is False
+    assert result.error_code == ErrorCode.ACCOUNT_ABANDONED
+    assert result.extra["needs_manual"] is False
+
+
+@pytest.mark.parametrize("totp_secret", ["SECRET", ""])
+def test_payments_auth_selection_without_authenticator_is_not_swallowed(
+    monkeypatch,
+    totp_secret,
+):
+    surface = SimpleNamespace(
+        url="https://accounts.google.com/v3/signin/challenge/selection?TL=no2fa",
+        run_js=lambda script: "complete" if "readyState" in script else "Use your passkey",
+    )
+    monkeypatch.setattr(payments_ops, "selection_without_authenticator", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "switch_challenge_to_totp",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("must not try to switch after confirming no Authenticator")
+        ),
+    )
+
+    with pytest.raises(payments_ops.PaymentsAccountAbandonedError):
+        payments_ops._enter_auth_if_present_with_context(surface, "pw", totp_secret)
+
+
+@pytest.mark.parametrize("mode", ["remove", "leave"])
+def test_family_reauth_abandoned_signal_becomes_account_abandoned(monkeypatch, mode):
+    from services.account_abandoned import GoogleAccountAbandonedError
+    from services.automation.core import family_ops
+
+    class FakeAPI:
+        client = SimpleNamespace(cookies=None)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def query_members(self):
+            if mode == "remove":
+                return {
+                    "has_family": True,
+                    "members": [
+                        {
+                            "email": "member@example.com",
+                            "name": "Member",
+                            "user_id": "member-1",
+                        }
+                    ],
+                }
+            return {"has_family": True, "is_admin": False}
+
+    monkeypatch.setattr(family_ops.browser_manager, "get_cookies", lambda _profile_id: {})
+    monkeypatch.setattr(family_ops, "get_profile_id_from_page", lambda _page: 1)
+    monkeypatch.setattr(family_ops, "FamilyAPI", lambda _cookies: FakeAPI())
+    monkeypatch.setattr(
+        family_ops,
+        "get_rapt_sync",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(GoogleAccountAbandonedError()),
+    )
+
+    if mode == "remove":
+        result = family_ops.remove_family_member_sync(
+            object(),
+            "member@example.com",
+            "pw",
+            "SECRET",
+        )
+    else:
+        result = family_ops.leave_family_group_sync(object(), "pw", "SECRET")
+
+    assert result.success is False
+    assert result.error_code == ErrorCode.ACCOUNT_ABANDONED
+    assert result.extra["needs_manual"] is False
+
+
 def test_password_batch_skips_account_already_marked_abandoned(monkeypatch):
     from services.automation import password_batch as batch_mod
 

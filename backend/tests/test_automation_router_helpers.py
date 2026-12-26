@@ -175,6 +175,7 @@ class AutomationRouterHelperTests(unittest.IsolatedAsyncioTestCase):
                 "success": True,
                 "message": "登录成功",
                 "duration_ms": 0,
+                "account_email": "user@example.com",
             },
             ws.sent_messages,
         )

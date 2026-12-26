@@ -108,6 +108,7 @@ def test_ws_disconnect_does_not_cancel_running_job_and_resubscribe_recovers(
             first_msg = ws1.receive_json()
             assert first_msg["type"] == "step"
             assert first_msg["name"] == "读取当前 Payments Settings"
+            assert first_msg["account_email"] == "worker@gmail.com"
 
         # WS1 断开后立刻查 REST：任务仍在运行，未触发取消
         resp = client.get(
@@ -344,6 +345,38 @@ def test_merge_step_event_and_retention_pruning():
         assert len(manager.list_jobs()) == 1
         await asyncio.sleep(0.03)
         assert manager.list_jobs() == []
+
+    asyncio.run(_run())
+
+
+def test_job_events_and_snapshot_include_account_email():
+    """并发任务共用事件通道时，每条结果都必须携带账号标识，避免 toast 串号。"""
+    manager = AutomationJobManager(retention_seconds=60.0)
+
+    async def _run():
+        async def quick(job):
+            await job.send_json({
+                "type": "result",
+                "success": False,
+                "message": "触发人机验证",
+                "error_code": "captcha_required",
+                "duration_ms": 1,
+            })
+
+        job = manager.start_job(
+            account_id=7,
+            account_email="worker@gmail.com",
+            action="login",
+            op_key="login",
+            runner=quick,
+        )
+        await job._task
+
+        assert job.result is not None
+        assert job.result["account_email"] == "worker@gmail.com"
+        snapshot = job.to_snapshot()
+        assert snapshot["account_email"] == "worker@gmail.com"
+        assert snapshot["result"]["account_email"] == "worker@gmail.com"
 
     asyncio.run(_run())
 

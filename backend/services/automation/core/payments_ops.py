@@ -26,6 +26,7 @@ from services.auth_steps import (
     enter_totp,
     is_selection_challenge_url,
     is_switchable_challenge_url,
+    selection_without_authenticator,
     switch_challenge_to_totp,
 )
 from services.automation.types import (
@@ -2328,6 +2329,19 @@ def _enter_auth_if_present_with_context(
             raise
         except Exception:
             pass
+    # 不依赖本机是否配置 TOTP：验证方式页已明确只有非 Authenticator 选项时，
+    # 账号即不可用于后续操作，先于任何等待/人工接管立即终止。
+    for surface in surfaces:
+        url = _safe_url_folded(surface)
+        if not is_selection_challenge_url(url):
+            continue
+        if _is_surface_document_loading(surface):
+            continue
+        if selection_without_authenticator(surface, url, _visible_text(surface)):
+            raise PaymentsAccountAbandonedError(
+                ABANDONED_STOP_MESSAGE,
+                current_url=sanitize_url_for_display(url),
+            )
     if totp_secret:
         for surface in surfaces:
             url = _safe_url_folded(surface)
@@ -2338,12 +2352,23 @@ def _enter_auth_if_present_with_context(
                     continue
                 _bring_auth_tab_to_front(surface, page)
                 try:
+                    if selection_without_authenticator(
+                        surface,
+                        url,
+                        _visible_text(surface),
+                    ):
+                        raise PaymentsAccountAbandonedError(
+                            ABANDONED_STOP_MESSAGE,
+                            current_url=sanitize_url_for_display(url),
+                        )
                     action = switch_challenge_to_totp(surface, totp_secret)
                     if action == "totp_submitted":
                         return "totp"
                     if action in {"selected_authenticator", "clicked_try_another_way"}:
                         return action
                 except CancelledError:
+                    raise
+                except PaymentsAccountAbandonedError:
                     raise
                 except Exception:
                     pass
@@ -2407,6 +2432,14 @@ def _detect_reauth_blocker(
         if not _is_accounts_google_auth_url(url):
             continue
         text = _visible_text(surface).casefold()
+        if selection_without_authenticator(
+            surface,
+            url,
+            text,
+            expanded=bool(kinds & {"clicked_try_another_way", "selected_authenticator"}),
+        ):
+            _bring_auth_tab_to_front(surface, page)
+            return ("abandoned", ABANDONED_STOP_MESSAGE)
         if is_google_account_abandoned(url, text=text):
             _bring_auth_tab_to_front(surface, page)
             return ("abandoned", ABANDONED_STOP_MESSAGE)
@@ -4251,6 +4284,12 @@ def _wait_and_click_close_profile_link(
             return "cancelled"
         if _is_no_profile_landing(page):
             return "no_profile"
+        blocker = _detect_reauth_blocker(page)
+        if blocker and blocker[0] == "abandoned":
+            raise PaymentsAccountAbandonedError(
+                blocker[1],
+                current_url=_first_auth_display_url(page),
+            )
         if _click_close_profile_link(page):
             return "clicked"
         if time.monotonic() >= deadline:

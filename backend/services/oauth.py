@@ -26,6 +26,7 @@ from services.account_abandoned import (
     ABANDONED_STOP_MESSAGE,
     is_google_account_abandoned,
 )
+from services.auth_steps import selection_without_authenticator
 from services.cancellation import (
     CancelledError,
     check_active_cancel,
@@ -179,6 +180,18 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                     extra={"needs_manual": False},
                     error_code=ErrorCode.ACCOUNT_ABANDONED,
                 )
+            if selection_without_authenticator(
+                page,
+                current_url,
+                expanded=switch_attempts >= 3,
+            ):
+                return tracker.result(
+                    False,
+                    ABANDONED_STOP_MESSAGE,
+                    step="abandoned",
+                    extra={"needs_manual": False},
+                    error_code=ErrorCode.ACCOUNT_ABANDONED,
+                )
 
             # 1) 检查是否已经回调 (拿到 code)
             code = check_for_code(current_url)
@@ -245,6 +258,12 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
                     if action in {"selected_authenticator", "clicked_try_another_way"}:
                         switch_attempts += 1
                         continue
+                    if is_selection_challenge_url(current_url):
+                        # 选择页上未能识别/点击到入口时，也让循环推进到下一轮；
+                        # 连续几次后 expanded=True 会复核当前页面并快速判废弃，
+                        # 避免在不可能完成的验证方式页空等 60 秒。
+                        switch_attempts += 1
+                        continue
 
                 if not totp_handled and is_totp_page(page):
                     if handle_totp(page, totp_secret, tracker):
@@ -280,7 +299,11 @@ def oauth_sync(page, on_step=None, password: str = "", totp_secret: str = "",
         if not code:
             # 最后一次检查 URL
             final_url = safe_url(page)
-            if is_google_account_abandoned(final_url):
+            if is_google_account_abandoned(final_url) or selection_without_authenticator(
+                page,
+                final_url,
+                expanded=True,
+            ):
                 return tracker.result(
                     False,
                     ABANDONED_STOP_MESSAGE,

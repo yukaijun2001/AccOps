@@ -124,15 +124,25 @@ _NON_AUTHENTICATOR_EXCLUSIONS = (
     "even if it's offline",
     "even if it’s offline",
     "one-time security code",
+    "use your phone",
+    "phone or tablet",
+    "text message",
+    "sms",
+    "phone number",
     "use your passkey",
     "security key",
     "tap yes on your phone",
-    "text message",
     "backup code",
+    "recovery email",
     "备用码",
     "備用碼",
     "通行密钥",
     "密碼金鑰",
+    "手机",
+    "手機",
+    "短信",
+    "簡訊",
+    "备用邮箱",
 )
 
 
@@ -151,6 +161,164 @@ def is_selection_challenge_url(url: str) -> bool:
     """判断 URL 是否为 Google 验证方式选择页 (challenge/selection 或 challenge/choose)。"""
     folded = (url or "").casefold()
     return "challenge/selection" in folded or "challenge/choose" in folded
+
+
+def _text_has_any(text: str, labels: tuple[str, ...]) -> bool:
+    folded = (text or "").casefold()
+    return any(label.casefold() in folded for label in labels)
+
+
+def _inspect_selection_dom(page) -> dict | None:
+    """读取验证方式选择页的可见 DOM，返回语言无关的选项特征。"""
+    if not hasattr(page, "run_js"):
+        return None
+    auth_labels = json.dumps(list(_AUTHENTICATOR_OPTION_LABELS), ensure_ascii=False)
+    more_labels = json.dumps(list(_TRY_ANOTHER_WAY_LABELS), ensure_ascii=False)
+    non_auth_labels = json.dumps(list(_NON_AUTHENTICATOR_EXCLUSIONS), ensure_ascii=False)
+    js = r"""
+    return (function(authLabels, moreLabels, nonAuthLabels) {
+      var norm = function(s) {
+        return String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      };
+      var isVisible = function(el) {
+        if (!el || el.disabled) return false;
+        if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+        if (el.closest && el.closest('[aria-disabled="true"]')) return false;
+        if (el.closest && el.closest('[aria-hidden="true"]')) return false;
+        var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+          return false;
+        }
+        var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        return Boolean(rect && rect.width > 0 && rect.height > 0);
+      };
+      var containsAny = function(text, labels) {
+        for (var i = 0; i < labels.length; i++) {
+          if (text.indexOf(labels[i]) !== -1) return true;
+        }
+        return false;
+      };
+      var challengeNodes = Array.from(
+        document.querySelectorAll('[data-challengetype]')
+      ).filter(isVisible);
+      var type6Nodes = challengeNodes.filter(function(el) {
+        return String(el.getAttribute('data-challengetype') || '') === '6';
+      });
+      var moreNodes = Array.from(
+        document.querySelectorAll('button, a, [role="button"], [role="link"]')
+      ).filter(function(el) {
+        if (!isVisible(el)) return false;
+        var txt = norm(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
+        return txt.length > 0 && txt.length <= 120 && containsAny(txt, moreLabels);
+      });
+      var optionNodes = Array.from(
+        document.querySelectorAll(
+          'li, [data-challengetype], [role="link"], [role="button"], button'
+        )
+      ).filter(function(el) {
+        if (!isVisible(el)) return false;
+        if (el.querySelectorAll && el.querySelectorAll('[data-challengetype], li').length > 1) {
+          return false;
+        }
+        var txt = norm(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
+        return txt.length > 0 && txt.length <= 180;
+      });
+      var authByText = optionNodes.some(function(el) {
+        var txt = norm(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
+        if (!containsAny(txt, authLabels)) return false;
+        return !containsAny(txt, nonAuthLabels);
+      });
+      var nonAuthByText = optionNodes.filter(function(el) {
+        var txt = norm(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
+        return containsAny(txt, nonAuthLabels);
+      });
+      var nonAuthByAttr = challengeNodes.filter(function(el) {
+        return String(el.getAttribute('data-challengetype') || '') !== '6';
+      });
+      return JSON.stringify({
+        ready: document.readyState === 'complete',
+        busy: Boolean(document.querySelector('[aria-busy="true"]')),
+        authenticator: type6Nodes.length > 0 || authByText,
+        more_ways: moreNodes.length > 0,
+        challenge_options: challengeNodes.length,
+        non_auth_options: Math.max(nonAuthByAttr.length, nonAuthByText.length)
+      });
+    })(__ACC_AUTH_LABELS__, __ACC_MORE_LABELS__, __ACC_NON_AUTH_LABELS__);
+    """.replace("__ACC_AUTH_LABELS__", auth_labels).replace(
+        "__ACC_MORE_LABELS__", more_labels
+    ).replace("__ACC_NON_AUTH_LABELS__", non_auth_labels)
+    try:
+        raw = page.run_js(js)
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        return data if isinstance(data, dict) else None
+    except CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("[auth_steps] inspect selection options js error: %s", exc)
+        return None
+
+
+def text_indicates_selection_without_authenticator(url: str, text: str) -> bool:
+    """仅凭可见文本判断选择页是否只剩非 2FA 方式，且没有展开入口。"""
+    if not is_selection_challenge_url(url):
+        return False
+    haystack = (text or "").casefold()
+    if not haystack:
+        return False
+    has_authenticator = _text_has_any(
+        haystack,
+        _AUTHENTICATOR_OPTION_LABELS,
+    ) or 'data-challengetype="6"' in haystack or "data-challengetype='6'" in haystack
+    if has_authenticator or _text_has_any(haystack, _TRY_ANOTHER_WAY_LABELS):
+        return False
+    return _text_has_any(haystack, _NON_AUTHENTICATOR_EXCLUSIONS)
+
+
+def selection_without_authenticator(
+    page,
+    url: str,
+    text: str = "",
+    *,
+    expanded: bool = False,
+) -> bool:
+    """判断验证方式选择页是否已确定没有 Authenticator/TOTP。
+
+    ``expanded=True`` 表示调用方已经点过页面上的所有切换入口。此时即使
+    “Try another way” 仍可见，只要页面始终没有 Authenticator，也视为无 2FA。
+    """
+    if not is_selection_challenge_url(url):
+        return False
+    try:
+        page_text = text or str(page.run_js("return document.body ? document.body.innerText : ''") or "")
+    except CancelledError:
+        raise
+    except Exception:
+        page_text = text or ""
+
+    dom = _inspect_selection_dom(page)
+    if dom is not None:
+        if not dom.get("ready", True) or dom.get("busy"):
+            return False
+        if dom.get("authenticator") or _text_has_any(page_text, _AUTHENTICATOR_OPTION_LABELS):
+            return False
+        if (
+            not expanded
+            and (
+                dom.get("more_ways")
+                or _text_has_any(page_text, _TRY_ANOTHER_WAY_LABELS)
+            )
+        ):
+            return False
+        if int(dom.get("challenge_options") or 0) > 0 and int(dom.get("non_auth_options") or 0) > 0:
+            return True
+
+    haystack = page_text.casefold()
+    has_authenticator = _text_has_any(haystack, _AUTHENTICATOR_OPTION_LABELS)
+    if has_authenticator:
+        return False
+    if not expanded and _text_has_any(haystack, _TRY_ANOTHER_WAY_LABELS):
+        return False
+    return _text_has_any(haystack, _NON_AUTHENTICATOR_EXCLUSIONS)
 
 
 def is_switchable_challenge_url(url: str) -> bool:

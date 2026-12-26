@@ -9,10 +9,13 @@ import html
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -34,12 +37,26 @@ NOCAPTCHA_SOLVE_TIMEOUT_SECONDS = 50.0
 # 两者以前共用 50 秒，恰好卡在边界时客户端会先抛 ReadTimeout，导致已经完成的
 # noCaptcha 任务也被误判为失败。
 NOCAPTCHA_HTTP_TIMEOUT_SECONDS = 75.0
-NOCAPTCHA_REQUEST_ATTEMPTS = 2
+NOCAPTCHA_REQUEST_ATTEMPTS = 3
 NOCAPTCHA_RETRY_DELAY_SECONDS = 1.0
 NOCAPTCHA_SOLVE_WAIT_SECONDS = 15.0
 NOCAPTCHA_PROBE_WAIT_SECONDS = 4.0
+NOCAPTCHA_STABLE_LEAVE_SECONDS = 2.0
+NOCAPTCHA_MAX_CONCURRENCY = 2
+
+# noCaptcha 的额度通常按账号限制并发。浏览器任务可以不限并发，但真正发往打码
+# 服务的请求必须走独立闸门，否则同一瞬间的请求只会成批返回“请求出错”。
+_nocaptcha_request_semaphore = threading.BoundedSemaphore(NOCAPTCHA_MAX_CONCURRENCY)
 
 StepCallback = Callable[[str, str, str], None]
+
+# Google 的 challenge 在 token 被服务端拒绝后会进入不可复用的错误态。继续向同一
+# widget 注入新 token 既不会通过，也会让上游请求成串重复。失败记录按当前挑战会话
+# 的 ``s`` 值隔离；刷新页面拿到新的 ``s`` 后会自动允许重新尝试。
+NOCAPTCHA_REJECTED_WIDGET_TTL_SECONDS = 120.0
+_solve_flight_lock = threading.Lock()
+_solve_flights: dict[tuple[str, str, str, str, str], _SolveFlight] = {}
+_rejected_widgets: dict[tuple[str, str, str, str, str], float] = {}
 
 
 class _NoCaptchaTransientError(ValueError):
@@ -66,6 +83,13 @@ class NoCaptchaToken:
     request_id: str = ""
     cost: str = ""
     user_agent: str = ""
+    sec_ch_ua: str = ""
+
+
+@dataclass
+class _SolveFlight:
+    done: threading.Event = field(default_factory=threading.Event)
+    result: bool = False
 
 
 _PROBE_PAGE_JS = r"""
@@ -374,6 +398,56 @@ def _emit_step(on_step: StepCallback | None, name: str, status: str, message: st
             logger.debug("[nocaptcha] on_step callback failed", exc_info=True)
 
 
+def _page_identity(page) -> tuple[str, str]:
+    """返回当前页面的稳定标识，仅用于进程内单飞与失败会话隔离。"""
+    try:
+        tab_id = str(getattr(page, "tab_id", "") or "").strip()
+    except Exception:
+        tab_id = ""
+    try:
+        address = str(getattr(page, "address", "") or "").strip()
+    except Exception:
+        address = ""
+    if tab_id or address:
+        return tab_id, address
+    return f"object:{id(page)}", ""
+
+
+def _widget_key(
+    page, challenge: RecaptchaChallenge
+) -> tuple[str, str, str, str, str]:
+    tab_id, address = _page_identity(page)
+    return (
+        tab_id,
+        address,
+        challenge.sitekey,
+        challenge.s,
+        challenge.referer,
+    )
+
+
+def _prune_rejected_widgets(now: float) -> None:
+    expired = [
+        key
+        for key, rejected_at in _rejected_widgets.items()
+        if now - rejected_at >= NOCAPTCHA_REJECTED_WIDGET_TTL_SECONDS
+    ]
+    for key in expired:
+        _rejected_widgets.pop(key, None)
+
+
+def _mark_widget_rejected(key: tuple[str, str, str, str, str]) -> None:
+    now = time.monotonic()
+    with _solve_flight_lock:
+        _prune_rejected_widgets(now)
+        _rejected_widgets[key] = now
+
+
+def _clear_rejected_widget(key: tuple[str, str, str, str, str]) -> None:
+    with _solve_flight_lock:
+        _rejected_widgets.pop(key, None)
+
+
 def is_recaptcha_solver_enabled() -> bool:
     """是否已启用且配置了 noCaptcha User-Token。"""
     return runtime_config.get_bool("nocaptcha_enabled") and bool(
@@ -489,10 +563,27 @@ def _build_token_payload(challenge: RecaptchaChallenge) -> dict[str, Any]:
     return payload
 
 
+def _safe_diagnostic_text(value: Any, limit: int = 160) -> str:
+    """把上游诊断字段压成单行短文本；不记录请求头、token 或其余响应内容。"""
+    raw = "" if value is None else str(value)
+    text = " ".join(raw.split())
+    return text[:limit]
+
+
+def _log_failed_response(data: dict[str, Any]) -> None:
+    logger.warning(
+        "[nocaptcha] 调用失败: status=%s msg=%s id=%s",
+        _safe_diagnostic_text(data.get("status"), 32),
+        _safe_diagnostic_text(data.get("msg")),
+        _safe_diagnostic_text(data.get("id"), 96),
+    )
+
+
 def _parse_token_response(data: Any) -> NoCaptchaToken:
     if not isinstance(data, dict):
         raise ValueError("noCaptcha 返回格式无效")
     if str(data.get("status")) != "1":
+        _log_failed_response(data)
         message = str(data.get("msg") or "noCaptcha 调用失败").strip()
         normalized = message.casefold()
         if any(
@@ -507,6 +598,7 @@ def _parse_token_response(data: Any) -> NoCaptchaToken:
                 "timed out",
                 "busy",
                 "rate limit",
+                "请求出错",
             )
         ):
             raise _NoCaptchaTransientError(message[:160])
@@ -522,6 +614,7 @@ def _parse_token_response(data: Any) -> NoCaptchaToken:
         request_id=str(data.get("id") or ""),
         cost=str(data.get("cost") or ""),
         user_agent=str(body.get("user_agent") or ""),
+        sec_ch_ua=str(body.get("sec_ch_ua") or ""),
     )
 
 
@@ -558,6 +651,18 @@ def _request_token(
     return _parse_token_response(data)
 
 
+@contextmanager
+def _no_captcha_request_slot(cancel_token=None):
+    """限制全局同时发出的 noCaptcha 请求数，等待期间可立即响应取消。"""
+    while not _nocaptcha_request_semaphore.acquire(timeout=0.1):
+        check_active_cancel(cancel_token)
+    try:
+        check_active_cancel(cancel_token)
+        yield
+    finally:
+        _nocaptcha_request_semaphore.release()
+
+
 def _is_retryable_request_error(exc: Exception) -> bool:
     return isinstance(exc, (_NoCaptchaTransientError, httpx.TransportError))
 
@@ -573,16 +678,18 @@ def _request_token_with_retry(
     for attempt in range(1, attempts + 1):
         check_active_cancel(cancel_token)
         try:
-            return _request_token(
-                challenge,
-                api_key,
-                cancel_token=cancel_token,
-            )
+            with _no_captcha_request_slot(cancel_token):
+                return _request_token(
+                    challenge,
+                    api_key,
+                    cancel_token=cancel_token,
+                )
         except CancelledError:
             raise
         except Exception as exc:
             if attempt >= attempts or not _is_retryable_request_error(exc):
                 raise
+            retry_delay = NOCAPTCHA_RETRY_DELAY_SECONDS * (2 ** (attempt - 1))
             reason = (
                 "请求超时"
                 if isinstance(exc, httpx.TimeoutException)
@@ -590,14 +697,14 @@ def _request_token_with_retry(
             )
             message = f"noCaptcha {reason}，正在重试（{attempt + 1}/{attempts}）"
             logger.warning(
-                "[nocaptcha] 第 %s/%s 次请求失败（%s），%.1f 秒后重试",
+                "[nocaptcha] 第 %s/%s 次请求失败（%s），%.2f 秒后重试",
                 attempt,
                 attempts,
                 exc,
-                NOCAPTCHA_RETRY_DELAY_SECONDS,
+                retry_delay,
             )
             _emit_step(on_step, "人机验证打码", "info", message)
-            sleep_active_cancel(NOCAPTCHA_RETRY_DELAY_SECONDS, cancel_token)
+            sleep_active_cancel(retry_delay, cancel_token)
     raise AssertionError("noCaptcha 重试循环未返回结果")
 
 
@@ -628,17 +735,44 @@ def _click_challenge_continue(page) -> str:
     return str(label or "").strip()
 
 
-def _is_still_on_challenge(page, original_url: str, original_sitekey: str) -> bool:
+def _url_path_identity(url: str) -> tuple[str, str]:
+    try:
+        parsed = urlsplit(str(url or "").strip())
+    except Exception:
+        return "", ""
+    host = str(parsed.hostname or "").casefold()
+    path = str(parsed.path or "").rstrip("/").casefold()
+    return host, path
+
+
+def _is_recaptcha_challenge_path(path: str) -> bool:
+    return "/challenge/recaptcha" in path or "/challenge/captcha" in path
+
+
+def _is_still_on_challenge(
+    page, original_url: str, original_sitekey: str
+) -> bool | None:
+    """判断是否仍在验证页；``None`` 表示页面探测暂时失败、状态未知。"""
     current_url = _page_url(page)
-    if current_url and original_url and current_url != original_url:
-        return False
+    original_host, original_path = _url_path_identity(original_url)
+    current_host, current_path = _url_path_identity(current_url)
+
+    # challenge 路径相同即仍在当前验证页，TL 等查询参数刷新不能视为通过。
+    if current_path and _is_recaptcha_challenge_path(current_path):
+        return True
+
     probe = _probe_page(page)
     if not probe:
-        return False
+        return None
     current_key = str(probe.get("sitekey") or "").strip()
-    if current_key and original_sitekey and current_key != original_sitekey:
+    if probe.get("present") or current_key:
+        return True
+    if current_url and original_url and (current_host, current_path) != (
+        original_host,
+        original_path,
+    ):
         return False
-    return bool(probe.get("present")) or bool(current_key)
+    return False
 
 
 def _wait_for_challenge_transition(
@@ -652,63 +786,41 @@ def _wait_for_challenge_transition(
     started = time.monotonic()
     clicked = False
     deadline = started + NOCAPTCHA_SOLVE_WAIT_SECONDS
-    first_check = started + 0.8
+    leave_since: float | None = None
     while time.monotonic() < deadline:
         check_active_cancel(cancel_token)
-        if time.monotonic() >= first_check and not _is_still_on_challenge(
+        now = time.monotonic()
+        challenge_state = _is_still_on_challenge(
             page, original_url, challenge.sitekey
-        ):
-            return True
+        )
+        if challenge_state is False:
+            if leave_since is None:
+                leave_since = now
+            elif now - leave_since >= NOCAPTCHA_STABLE_LEAVE_SECONDS:
+                return True
+        else:
+            # 明确仍在验证页或探测暂时失败，都重新开始连续离页计时。
+            leave_since = None
 
         # 有回调时先给页面 1.4 秒自行跳转；没有回调则直接尝试主按钮。
         click_due = started + (1.4 if callbacks_invoked else 0.8)
-        if not clicked and time.monotonic() >= click_due:
+        # 只在明确仍处于 reCAPTCHA 时点击，避免页面已经切到密码页后误点提交。
+        if not clicked and challenge_state is True and now >= click_due:
             clicked = True
             _click_challenge_continue(page)
         sleep_active_cancel(0.35, cancel_token)
-    return not _is_still_on_challenge(page, original_url, challenge.sitekey)
+    return False
 
 
-def solve_recaptcha_if_enabled(
+def _solve_detected_challenge(
     page,
+    challenge: RecaptchaChallenge,
+    api_key: str,
+    widget_key: tuple[str, str, str, str, str],
     *,
-    task_label: str = "当前操作",
     on_step: StepCallback | None = None,
     cancel_token=None,
 ) -> bool:
-    """检测并自动完成当前页面的 Google reCAPTCHA。
-
-    关闭、未配置 Token、识别失败或 noCaptcha 返回失败时均返回 ``False``，让其
-    调用方保留原有人工接管路径。成功只表示 token 已回填并提交；调用方应继续
-    原状态机，由 Google 给出最终结果。
-    """
-    enabled = runtime_config.get_bool("nocaptcha_enabled")
-    api_key = runtime_config.get_str("nocaptcha_api_key").strip()
-    if not enabled:
-        return False
-    if not api_key:
-        message = f"{task_label}触发人机验证，但 noCaptcha User-Token 未配置，已回退人工接管"
-        _emit_step(on_step, "人机验证打码", "fail", message)
-        logger.warning("[nocaptcha] %s", message)
-        return False
-
-    check_active_cancel(cancel_token)
-    challenge = _detect_challenge(page)
-    if challenge is None:
-        message = f"{task_label}触发人机验证，但未从页面识别到 reCAPTCHA sitekey，已回退人工接管"
-        _emit_step(on_step, "人机验证打码", "fail", message)
-        logger.warning("[nocaptcha] %s", message)
-        return False
-
-    action_text = f"，action={challenge.action}" if challenge.action else ""
-    logger.info(
-        "[nocaptcha] 开始打码: enterprise=%s size=%s%s",
-        challenge.enterprise,
-        challenge.size,
-        action_text,
-    )
-    _emit_step(on_step, "人机验证打码", "info", "已检测到 Google reCAPTCHA，正在调用 noCaptcha")
-
     try:
         token = _request_token_with_retry(
             challenge,
@@ -743,16 +855,115 @@ def solve_recaptcha_if_enabled(
         cancel_token=cancel_token,
     )
     if not solved:
-        message = "noCaptcha token 已提交，但页面仍停留在 reCAPTCHA，已回退人工接管"
+        # Google 已实际拒绝这个挑战会话。继续往同一 widget 注入新 token 只会
+        # 反复触发错误态；刷新页面拿到新的 ``s`` 后会自动解除隔离。
+        _mark_widget_rejected(widget_key)
+        message = (
+            "noCaptcha token 未能通过 Google 校验，当前验证组件的会话已失效，"
+            "已停止重复打码并回退人工接管"
+        )
         _emit_step(on_step, "人机验证打码", "fail", message)
         logger.warning("[nocaptcha] %s", message)
         return False
 
+    _clear_rejected_widget(widget_key)
     cost = f"，耗时 {token.cost}" if token.cost else ""
     request_id = f"，id={token.request_id}" if token.request_id else ""
     logger.info("[nocaptcha] 打码完成%s%s", cost, request_id)
     _emit_step(on_step, "人机验证打码", "ok", "noCaptcha 已通过人机验证，继续自动化流程")
     return True
+
+
+def _wait_for_solve_flight(flight: _SolveFlight, cancel_token=None) -> bool:
+    while not flight.done.wait(timeout=0.2):
+        check_active_cancel(cancel_token)
+    return flight.result
+
+
+def solve_recaptcha_if_enabled(
+    page,
+    *,
+    task_label: str = "当前操作",
+    on_step: StepCallback | None = None,
+    cancel_token=None,
+) -> bool:
+    """检测并自动完成当前页面的 Google reCAPTCHA。
+
+    关闭、未配置 Token、识别失败、noCaptcha 失败或 Google 拒绝 token 时均返回
+    ``False``，让其调用方保留原有人工接管路径。成功表示 Google 已离开当前验证
+    页；调用方仍应继续原状态机确认最终结果。
+    """
+    enabled = runtime_config.get_bool("nocaptcha_enabled")
+    api_key = runtime_config.get_str("nocaptcha_api_key").strip()
+    if not enabled:
+        return False
+    if not api_key:
+        message = f"{task_label}触发人机验证，但 noCaptcha User-Token 未配置，已回退人工接管"
+        _emit_step(on_step, "人机验证打码", "fail", message)
+        logger.warning("[nocaptcha] %s", message)
+        return False
+
+    check_active_cancel(cancel_token)
+    challenge = _detect_challenge(page)
+    if challenge is None:
+        message = f"{task_label}触发人机验证，但未从页面识别到 reCAPTCHA sitekey，已回退人工接管"
+        _emit_step(on_step, "人机验证打码", "fail", message)
+        logger.warning("[nocaptcha] %s", message)
+        return False
+
+    widget_key = _widget_key(page, challenge)
+    with _solve_flight_lock:
+        now = time.monotonic()
+        _prune_rejected_widgets(now)
+        flight = _solve_flights.get(widget_key)
+        is_owner = flight is None
+        if is_owner:
+            if widget_key in _rejected_widgets:
+                rejected = True
+            else:
+                rejected = False
+                flight = _SolveFlight()
+                _solve_flights[widget_key] = flight
+        else:
+            rejected = False
+
+    if rejected:
+        message = (
+            f"{task_label}当前 reCAPTCHA 会话已被 Google 判为无效，"
+            "不再重复消耗打码额度，已回退人工接管"
+        )
+        _emit_step(on_step, "人机验证打码", "fail", message)
+        logger.warning("[nocaptcha] %s", message)
+        return False
+
+    if not is_owner:
+        logger.info("[nocaptcha] 同一页面正在打码，复用进行中的结果")
+        return _wait_for_solve_flight(flight, cancel_token)
+
+    action_text = f"，action={challenge.action}" if challenge.action else ""
+    logger.info(
+        "[nocaptcha] 开始打码: enterprise=%s size=%s%s",
+        challenge.enterprise,
+        challenge.size,
+        action_text,
+    )
+    _emit_step(on_step, "人机验证打码", "info", "已检测到 Google reCAPTCHA，正在调用 noCaptcha")
+
+    try:
+        flight.result = _solve_detected_challenge(
+            page,
+            challenge,
+            api_key,
+            widget_key,
+            on_step=on_step,
+            cancel_token=cancel_token,
+        )
+        return flight.result
+    finally:
+        with _solve_flight_lock:
+            if _solve_flights.get(widget_key) is flight:
+                _solve_flights.pop(widget_key, None)
+        flight.done.set()
 
 
 __all__ = [

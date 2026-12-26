@@ -101,6 +101,39 @@ def test_diagnose_google_login_state(
     assert "dsh=" not in outcome.url
 
 
+@pytest.mark.parametrize(
+    ("text", "expected_code"),
+    [
+        (
+            "Choose a way to verify Use your phone or tablet to get a security code "
+            "(even if it’s offline) Use your passkey",
+            "account_abandoned",
+        ),
+        (
+            "Choose a way to verify Use your phone to get a security code Try another way",
+            "manual_verification_required",
+        ),
+        (
+            "Choose a way to verify Get a verification code from the Google Authenticator app "
+            "Use your passkey",
+            "manual_verification_required",
+        ),
+    ],
+)
+def test_diagnose_selection_without_authenticator(text, expected_code):
+    outcome = browser.diagnose_google_login_state(
+        "https://accounts.google.com/v3/signin/challenge/selection?TL=secret",
+        "",
+        text,
+        has_totp=True,
+        phase="challenge",
+    )
+
+    assert outcome is not None
+    assert outcome.error_code == expected_code
+    assert outcome.needs_manual is (expected_code != "account_abandoned")
+
+
 class _FakeLoginPage:
     def __init__(self, url: str, html: str, text: str = ""):
         self.url = url
@@ -138,6 +171,44 @@ def test_auto_login_exposes_recaptcha_reason_and_error_code(monkeypatch):
     assert result.extra["needs_manual"] is True
     assert result.extra["current_url"] == "https://accounts.google.com/v3/signin/challenge/recaptcha"
     # 当前页面已在目标账号的 recaptcha，不应强行重新导航冲掉页面
+    assert page.navigated == []
+
+
+def test_login_with_detail_rediagnoses_page_after_auto_recaptcha_success(monkeypatch):
+    """自动打码通过后必须重新诊断页面，不能返回打码前的旧 captcha_required。"""
+    page = _FakeLoginPage(
+        url="https://accounts.google.com/v3/signin/challenge/recaptcha?TL=sensitive",
+        html="<div>owner.user517@gmail.com</div><iframe src='https://www.google.com/recaptcha/enterprise/anchor'></iframe>",
+        text="Verify it's you Confirm you’re not a robot",
+    )
+    monkeypatch.setattr(browser, "wait_page_stable", lambda *args, **kwargs: True)
+    monkeypatch.setattr(browser, "sleep_active_cancel", lambda *args, **kwargs: None)
+
+    def fake_solve(p, **kwargs):
+        p.url = "https://accounts.google.com/v3/signin/challenge/pwd?TL=next"
+        p.html = "<div>owner.user517@gmail.com</div><input type='password'>"
+        p.text = "Welcome owneruser517@gmail.com Enter your password"
+        return True
+
+    monkeypatch.setattr(browser, "solve_recaptcha_if_enabled", fake_solve)
+    monkeypatch.setattr(browser, "_has_password_input", lambda p: "challenge/pwd" in p.url)
+
+    def fake_enter_password(p, pwd, timeout=10):
+        p.url = "https://myaccount.google.com/"
+        p.html = "<meta content='owneruser517@gmail.com'>"
+        p.text = "Welcome owneruser517@gmail.com"
+        return True
+
+    monkeypatch.setattr(browser, "enter_password", fake_enter_password)
+
+    outcome = browser.login_with_detail(
+        page,
+        "Owner.User517@gmail.com",
+        "secret-pass",
+    )
+
+    assert outcome.success is True
+    assert outcome.error_code == ""
     assert page.navigated == []
 
 
@@ -787,7 +858,7 @@ def test_finish_login_wrong_code_twice_returns_invalid_credentials(monkeypatch):
 
 
 def test_finish_login_selection_without_authenticator_terminates_cleanly(monkeypatch):
-    """selection 页无 Authenticator 时达到上限后干净退出，不死循环。"""
+    """selection 页展开后仍无 Authenticator 时按废弃号立即终止。"""
     page = _FakeLoginPage(
         url="https://accounts.google.com/v3/signin/challenge/selection?TL=noauth",
         html='<script src="https://www.google.com/recaptcha/enterprise.js"></script>',
@@ -811,9 +882,87 @@ def test_finish_login_selection_without_authenticator_terminates_cleanly(monkeyp
         timeout=20.0,
     )
     assert outcome.success is False
-    assert outcome.error_code == "manual_verification_required"
+    assert outcome.error_code == "account_abandoned"
+    assert outcome.needs_manual is False
     # 同一 selection URL 至多尝试点击一次 Try another way
     assert len(try_clicks) == 1
+
+
+def test_finish_login_selection_without_authenticator_marks_abandoned_immediately():
+    """截图场景：只提供手机离线安全码和 Passkey，无 Try another way，直接判废弃号。"""
+    page = _FakeLoginPage(
+        url="https://accounts.google.com/v3/signin/challenge/selection?TL=no2fa",
+        html="",
+        text=(
+            "Verify it's you Choose a way to verify "
+            "Use your phone or tablet to get a security code (even if it’s offline) "
+            "Use your passkey"
+        ),
+    )
+
+    outcome = browser._finish_login_with_diagnosis(
+        page,
+        "user@gmail.com",
+        totp_secret="JBSWY3DPEHPK3PXP",
+        timeout=5.0,
+    )
+
+    assert outcome.success is False
+    assert outcome.error_code == "account_abandoned"
+    assert outcome.needs_manual is False
+
+
+def test_selection_without_authenticator_expands_more_ways_and_handles_all_languages():
+    from services import auth_steps
+
+    class LocalizedSelectionPage:
+        def run_js(self, script: str):
+            if "document.body" in script and "innerText" in script:
+                return "Vyberte způsob ověření Použít váš klíč passkey"
+            return (
+                '{"authenticator":false,"more_ways":false,'
+                '"challenge_options":2,"non_auth_options":2}'
+            )
+
+    url = "https://accounts.google.com/v3/signin/challenge/selection?TL=localized"
+    assert auth_steps.selection_without_authenticator(
+        LocalizedSelectionPage(),
+        url,
+    ) is True
+
+    with_try = _FakeLoginPage(
+        url=url,
+        html="",
+        text="Choose a way to verify Use your phone to get a security code Try another way",
+    )
+    assert auth_steps.selection_without_authenticator(with_try, url) is False
+    assert auth_steps.selection_without_authenticator(with_try, url, expanded=True) is True
+
+    with_authenticator = _FakeLoginPage(
+        url=url,
+        html="",
+        text="Choose a way to verify Get a verification code from the Google Authenticator app",
+    )
+    assert auth_steps.selection_without_authenticator(with_authenticator, url) is False
+
+
+def test_selection_without_authenticator_waits_for_rendered_page():
+    from services import auth_steps
+
+    class LoadingSelectionPage:
+        def run_js(self, script: str):
+            if "document.body" in script and "innerText" in script:
+                return "Choose a way to verify Use your passkey"
+            return (
+                '{"ready":false,"busy":true,"authenticator":false,'
+                '"more_ways":false,"challenge_options":1,"non_auth_options":1}'
+            )
+
+    url = "https://accounts.google.com/v3/signin/challenge/selection?TL=loading"
+    assert auth_steps.selection_without_authenticator(
+        LoadingSelectionPage(),
+        url,
+    ) is False
 
 
 def test_handle_reauth_sync_switches_dp_to_2fa_and_extracts_rapt(monkeypatch):

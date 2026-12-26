@@ -19,6 +19,7 @@ import weakref
 from urllib.parse import parse_qs, urlsplit
 
 from core.parsing import normalize_email, with_google_hl
+from services.auth_steps import selection_without_authenticator
 from services.automation.types import (
     AutomationResult,
     CancelledError,
@@ -33,6 +34,7 @@ from services.browser import (
     _is_myaccount_authenticated_url,
     _page_text_snapshot,
     _sanitize_url_for_display,
+    _selection_no_totp_outcome,
     _url_host_path,
     diagnose_google_login_state,
     login_with_detail,
@@ -643,6 +645,15 @@ def _blocked_page_result(
     """识别登录/人机验证阻断。返回 (失败结果, 是否刚刚解过打码)。"""
     if not _is_auth_page(url):
         return None, False
+
+    if selection_without_authenticator(page, url, text):
+        return (
+            _login_outcome_failure(
+                _selection_no_totp_outcome(url, phase="home_address"),
+                tracker,
+            ),
+            False,
+        )
 
     early_diagnosed = diagnose_google_login_state(
         url,

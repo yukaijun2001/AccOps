@@ -46,7 +46,9 @@ interface CreateAccountTableColumnsOptions {
   browserRunning: Set<number>
   passwordRunning: Set<number>
   passwordNeedsManual?: Set<number>
+  passwordReadyToResume?: Set<number>
   signoutNeedsManual?: Set<number>
+  signoutReadyToResume?: Set<number>
   regionLoading: Set<number>
   shareGoogleOneRunning: Set<number>
   statusUpdating: Set<number>
@@ -81,7 +83,9 @@ export function createAccountTableColumns({
   browserRunning,
   passwordRunning,
   passwordNeedsManual,
+  passwordReadyToResume,
   signoutNeedsManual,
+  signoutReadyToResume,
   regionLoading,
   shareGoogleOneRunning,
   statusUpdating,
@@ -366,6 +370,8 @@ export function createAccountTableColumns({
         const opState = opStates[record.id] ?? null
         const needsManualPassword = passwordNeedsManual?.has(record.id) ?? false
         const needsManualSignout = signoutNeedsManual?.has(record.id) ?? false
+        const readyPassword = passwordReadyToResume?.has(record.id) ?? false
+        const readySignout = signoutReadyToResume?.has(record.id) ?? false
         const busyHint = browserLoading.has(record.id)
           ? '浏览器处理中…'
           : passwordRunning.has(record.id)
@@ -375,14 +381,24 @@ export function createAccountTableColumns({
               : null
 
         if (!opState?.runningOpKey && (needsManualPassword || needsManualSignout)) {
-          const manualLabel = needsManualPassword ? '继续改密' : '继续登出其他设备'
+          const isManualPassword = needsManualPassword
+          const ready = isManualPassword ? readyPassword : readySignout
+          const manualLabel = isManualPassword ? '继续改密' : '继续登出其他设备'
+          const buttonLabel = ready
+            ? isManualPassword
+              ? '可继续改密'
+              : '可继续登出设备'
+            : '需人工验证'
+          const tooltip = ready
+            ? `当前账号页面已就绪，点击打开远程桌面后${manualLabel}`
+            : `触发人机验证，点击打开远程桌面完成验证后${manualLabel}`
           return (
-            <Tooltip title={`触发人机验证，点击打开远程桌面完成验证后${manualLabel}`}>
+            <Tooltip title={tooltip}>
               <Button
                 type="link"
                 size="small"
-                danger
-                icon={<WarningOutlined />}
+                danger={!ready}
+                icon={ready ? <DesktopOutlined /> : <WarningOutlined />}
                 style={{ padding: 0, height: 'auto', fontSize: 12 }}
                 onClick={(e) => {
                   e.stopPropagation()
@@ -390,7 +406,7 @@ export function createAccountTableColumns({
                   else onOpenSignoutManualVerify?.(record.id)
                 }}
               >
-                需人工验证
+                {buttonLabel}
               </Button>
             </Tooltip>
           )

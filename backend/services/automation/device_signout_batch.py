@@ -631,6 +631,7 @@ class DeviceSignoutBatchManager:
             try:
                 job = automation_job_manager.start_job(
                     account_id=item.account_id,
+                    account_email=item.email,
                     action=ACTION_SIGNOUT_OTHER_DEVICES,
                     op_key=ACTION_SIGNOUT_OTHER_DEVICES,
                     runner=_job_runner,

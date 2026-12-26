@@ -20,6 +20,13 @@ ABANDONED_STOP_MESSAGE = (
     "Google 无法确认该账号身份，已判定为废弃号并停止当前任务"
 )
 
+
+class GoogleAccountAbandonedError(RuntimeError):
+    """同步重验证链路中用于立即中断当前账号任务的废弃号信号。"""
+
+    def __init__(self, message: str = ABANDONED_STOP_MESSAGE):
+        super().__init__(message)
+
 _ABANDONED_TEXT_MARKERS = (
     "we couldn't verify it's you",
     "we could not verify it's you",

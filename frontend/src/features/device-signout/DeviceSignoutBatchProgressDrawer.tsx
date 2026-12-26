@@ -38,6 +38,7 @@ interface DeviceSignoutBatchProgressDrawerProps {
   batch: DeviceSignoutBatchSnapshot | null
   cancelling?: boolean
   retrying?: boolean
+  readyToResume?: Set<number>
   onClose: () => void
   onCancelBatch: (batchId: string) => void
   onRetryFailed: (items: DeviceSignoutBatchItem[]) => void
@@ -79,6 +80,7 @@ export function DeviceSignoutBatchProgressDrawer({
   batch,
   cancelling = false,
   retrying = false,
+  readyToResume,
   onClose,
   onCancelBatch,
   onRetryFailed,
@@ -108,6 +110,8 @@ export function DeviceSignoutBatchProgressDrawer({
     () => (batch?.items ?? []).filter((item) => item.status === 'failed' && item.needs_manual),
     [batch?.items],
   )
+  const readyManualCount = manualItems.filter((item) => readyToResume?.has(item.account_id)).length
+  const pendingManualCount = manualItems.length - readyManualCount
   const percent = batch && batch.total > 0
     ? Math.round((batch.completed_count / batch.total) * 100)
     : 0
@@ -137,6 +141,7 @@ export function DeviceSignoutBatchProgressDrawer({
         const badge = formatAutomationErrorBadge(record.error_code)
         const latestStep = record.steps.length > 0 ? record.steps[record.steps.length - 1] : null
         const needsManual = record.status === 'failed' && record.needs_manual
+        const isReady = readyToResume?.has(record.account_id) ?? false
         const canOpenManual = needsManual && record.browser_running
         const canRelaunchManual = needsManual && !record.browser_running
         const canRetry = record.status === 'failed' || record.status === 'cancelled'
@@ -156,7 +161,11 @@ export function DeviceSignoutBatchProgressDrawer({
                   {badge}
                 </Tag>
               ) : null}
-              {needsManual ? <Tag color="orange" style={{ margin: 0, fontSize: 11 }}>需人工验证</Tag> : null}
+              {needsManual ? (
+                <Tag color={isReady ? 'blue' : 'orange'} style={{ margin: 0, fontSize: 11 }}>
+                  {isReady ? '已就绪，可继续登出' : '需人工验证'}
+                </Tag>
+              ) : null}
               {record.status === 'success' ? (
                 <Tag color="blue" style={{ margin: 0, fontSize: 11 }}>
                   已登出 {record.signed_out_count} 台
@@ -175,7 +184,9 @@ export function DeviceSignoutBatchProgressDrawer({
             {canOpenManual || canRelaunchManual || canRetry || record.browser_running ? (
               <Space size={6} wrap>
                 {canOpenManual ? (
-                  <Tooltip title="打开远程桌面完成人机验证，再点击「我已完成验证，继续登出其他设备」">
+                  <Tooltip title={isReady
+                    ? '当前页面已就绪；打开远程桌面后点击「我已完成验证，继续登出其他设备」'
+                    : '打开远程桌面完成人机验证，再点击「我已完成验证，继续登出其他设备」'}>
                     <Button
                       size="small"
                       type="primary"
@@ -185,7 +196,7 @@ export function DeviceSignoutBatchProgressDrawer({
                         onOpenRemoteDesktop(record)
                       }}
                     >
-                      人工验证
+                      {isReady ? '继续登出' : '人工验证'}
                     </Button>
                   </Tooltip>
                 ) : record.browser_running ? (
@@ -312,10 +323,14 @@ export function DeviceSignoutBatchProgressDrawer({
             <Alert
               type="warning"
               showIcon
-              title={`${manualItems.length} 个账号触发了人机验证，需要人工处理`}
+              title={pendingManualCount > 0
+                ? `${pendingManualCount} 个账号仍需人工验证${readyManualCount > 0 ? `，${readyManualCount} 个账号已就绪可继续` : ''}`
+                : `${readyManualCount} 个账号已登录就绪，可以继续执行`}
               description={
                 <span>
-                  点击对应行的「人工验证」打开远程桌面；验证完成后点击「我已完成验证，继续登出其他设备」即可从当前页面续跑。
+                  {pendingManualCount > 0
+                    ? '点击对应行的「人工验证」打开远程桌面，完成验证后点击「我已完成验证，继续登出其他设备」；已显示「已就绪」的账号可直接继续。'
+                    : '点击对应行的「继续登出」打开远程桌面，再点击「我已完成验证，继续登出其他设备」即可从当前页面续跑。'}
                   {batch.status === 'running' ? ' 验证期间其他账号会继续并行执行，不会被打断。' : ''}
                 </span>
               }

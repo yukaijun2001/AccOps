@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from core.parsing import with_google_hl
+from services.account_abandoned import ABANDONED_STOP_MESSAGE
 from services.auth_steps import (
     click_try_another_way,
     enter_password,
@@ -24,6 +25,7 @@ from services.auth_steps import (
     is_switchable_challenge_url,
     is_totp_input_page,
     select_authenticator_option,
+    selection_without_authenticator,
 )
 from services.automation.types import (
     AutomationResult,
@@ -956,6 +958,25 @@ def _ensure_at_password_form(
             # 4b. challenge/selection：优先选 Authenticator，其次选输入当前密码
             if is_selection_challenge_url(url_l):
                 now = time.monotonic()
+                if selection_without_authenticator(
+                    page,
+                    url,
+                    text,
+                    expanded=(
+                        url_l in selection_more_ways_urls
+                        or more_ways_attempts >= 3
+                    ),
+                ):
+                    return tracker.result(
+                        False,
+                        ABANDONED_STOP_MESSAGE,
+                        step="reauth",
+                        extra={
+                            "needs_manual": False,
+                            "current_url": _sanitize_url_for_display(url),
+                        },
+                        error_code=ErrorCode.ACCOUNT_ABANDONED,
+                    )
                 if (
                     has_totp
                     and select_auth_attempts < 3

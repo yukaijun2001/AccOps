@@ -48,6 +48,7 @@ interface PasswordBatchProgressDrawerProps {
   batch: PasswordBatchSnapshot | null
   cancelling?: boolean
   retrying?: boolean
+  readyToResume?: Set<number>
   onClose: () => void
   onCancelBatch: (batchId: string) => void
   onRetryFailed: (items: PasswordBatchItem[]) => void
@@ -135,6 +136,7 @@ export function PasswordBatchProgressDrawer({
   batch,
   cancelling = false,
   retrying = false,
+  readyToResume,
   onClose,
   onCancelBatch,
   onRetryFailed,
@@ -166,6 +168,8 @@ export function PasswordBatchProgressDrawer({
     () => (batch?.items ?? []).filter((item) => item.status === 'failed' && item.needs_manual),
     [batch?.items],
   )
+  const readyManualCount = manualItems.filter((item) => readyToResume?.has(item.account_id)).length
+  const pendingManualCount = manualItems.length - readyManualCount
 
   const succeededCount = batch?.success_count ?? 0
   const percent = batch && batch.total > 0
@@ -263,6 +267,7 @@ export function PasswordBatchProgressDrawer({
         const badge = formatAutomationErrorBadge(record.error_code)
         const latestStep = record.steps.length > 0 ? record.steps[record.steps.length - 1] : null
         const needsManual = record.status === 'failed' && record.needs_manual
+        const isReady = readyToResume?.has(record.account_id) ?? false
         const canOpenManual = needsManual && record.browser_running
         const canRelaunchManual = needsManual && !record.browser_running
         const canRetry = record.status === 'failed' || record.status === 'cancelled'
@@ -278,8 +283,8 @@ export function PasswordBatchProgressDrawer({
                 </Tag>
               ) : null}
               {needsManual ? (
-                <Tag color="orange" style={{ margin: 0, fontSize: 11 }}>
-                  需人工验证
+                <Tag color={isReady ? 'blue' : 'orange'} style={{ margin: 0, fontSize: 11 }}>
+                  {isReady ? '已就绪，可继续改密' : '需人工验证'}
                 </Tag>
               ) : null}
               <Text
@@ -296,7 +301,9 @@ export function PasswordBatchProgressDrawer({
             {(canOpenManual || canRelaunchManual || canRetry || record.browser_running) ? (
               <Space size={6} wrap>
                 {canOpenManual ? (
-                  <Tooltip title="打开远程桌面完成人机验证，然后点击「我已完成验证，继续改密」">
+                  <Tooltip title={isReady
+                    ? '当前页面已就绪；打开远程桌面后点击「我已完成验证，继续改密」'
+                    : '打开远程桌面完成人机验证，然后点击「我已完成验证，继续改密」'}>
                     <Button
                       size="small"
                       type="primary"
@@ -306,7 +313,7 @@ export function PasswordBatchProgressDrawer({
                         onOpenRemoteDesktop(record)
                       }}
                     >
-                      人工验证
+                      {isReady ? '继续改密' : '人工验证'}
                     </Button>
                   </Tooltip>
                 ) : record.browser_running ? (
@@ -445,10 +452,14 @@ export function PasswordBatchProgressDrawer({
             <Alert
               type="warning"
               showIcon
-              title={`${manualItems.length} 个账号触发了人机验证，需要人工处理`}
+              title={pendingManualCount > 0
+                ? `${pendingManualCount} 个账号仍需人工验证${readyManualCount > 0 ? `，${readyManualCount} 个账号已就绪可继续` : ''}`
+                : `${readyManualCount} 个账号已登录就绪，可以继续执行`}
               description={
                 <span>
-                  点击对应行的「人工验证」打开远程桌面，在浏览器中完成验证后，再点击远程桌面右上角的「我已完成验证，继续改密」即可从当前页面继续。
+                  {pendingManualCount > 0
+                    ? '点击对应行的「人工验证」打开远程桌面，完成验证后点击「我已完成验证，继续改密」；已显示「已就绪」的账号可直接继续。'
+                    : '点击对应行的「继续改密」打开远程桌面，再点击右上角的「我已完成验证，继续改密」即可从当前页面继续。'}
                   {batch.status === 'running' ? ' 验证期间其他账号会继续并行执行，不会被打断。' : ''}
                 </span>
               }

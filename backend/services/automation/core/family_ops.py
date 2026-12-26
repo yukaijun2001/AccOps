@@ -4,6 +4,10 @@ from __future__ import annotations
 import logging
 
 from core.parsing import normalize_email
+from services.account_abandoned import (
+    ABANDONED_STOP_MESSAGE,
+    GoogleAccountAbandonedError,
+)
 from services.automation.core._shared import get_profile_id_from_page
 from services.automation.types import (
     AutomationResult,
@@ -71,6 +75,14 @@ def create_family_group_sync(page, on_step=None, cancel_token=None) -> Automatio
                 return tracker.result(False, "家庭组创建失败", step="create", error_code=ErrorCode.RPC_ERROR)
     except CancelledError:
         raise
+    except GoogleAccountAbandonedError:
+        return tracker.result(
+            False,
+            ABANDONED_STOP_MESSAGE,
+            step="abandoned",
+            extra={"needs_manual": False},
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+        )
     except TokenError as e:
         return tracker.result(False, str(e), step="auth_expired", error_code=ErrorCode.COOKIES_EXPIRED)
     except RPCError as e:
@@ -141,6 +153,14 @@ def send_family_invite_sync(page, invite_email: str, on_step=None, cancel_token=
                 )
     except CancelledError:
         raise
+    except GoogleAccountAbandonedError:
+        return tracker.result(
+            False,
+            ABANDONED_STOP_MESSAGE,
+            step="abandoned",
+            extra={"needs_manual": False},
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+        )
     except TokenError as e:
         return tracker.result(
             False,
@@ -280,6 +300,14 @@ def remove_family_member_sync(page, member_email: str, password: str = "",
                 return tracker.result(False, f"移除成员失败: {member_email}", step="remove")
     except CancelledError:
         raise
+    except GoogleAccountAbandonedError:
+        return tracker.result(
+            False,
+            ABANDONED_STOP_MESSAGE,
+            step="abandoned",
+            extra={"needs_manual": False},
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+        )
     except TokenError as e:
         return tracker.result(False, str(e), step="auth_expired", error_code=ErrorCode.COOKIES_EXPIRED)
     except RPCError as e:
@@ -336,6 +364,14 @@ def leave_family_group_sync(page, password: str = "", totp_secret: str = "",
                 return tracker.result(False, f"{action}失败", step="leave_delete")
     except CancelledError:
         raise
+    except GoogleAccountAbandonedError:
+        return tracker.result(
+            False,
+            ABANDONED_STOP_MESSAGE,
+            step="abandoned",
+            extra={"needs_manual": False},
+            error_code=ErrorCode.ACCOUNT_ABANDONED,
+        )
     except TokenError as e:
         return tracker.result(False, str(e), step="auth_expired", error_code=ErrorCode.COOKIES_EXPIRED)
     except RPCError as e:

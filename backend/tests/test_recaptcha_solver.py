@@ -1,6 +1,8 @@
 """noCaptcha reCAPTCHA 自动打码与系统设置测试。"""
 from __future__ import annotations
 
+import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -64,11 +66,32 @@ def test_parse_token_response_requires_status_and_token():
     assert token.request_id == "req-1"
     assert token.cost == "1230ms"
     assert token.user_agent == "UA"
+    assert token.sec_ch_ua == '"Chromium";v="131"'
 
     with pytest.raises(ValueError, match="余额不足"):
         solver._parse_token_response({"status": -2, "msg": "余额不足"})
     with pytest.raises(ValueError, match="缺少 token"):
         solver._parse_token_response({"status": 1, "data": {}})
+
+
+def test_failed_response_logs_only_sanitized_diagnostic_fields(caplog):
+    secret_like_token = "must-not-appear-in-log"
+    data = {
+        "status": 0,
+        "msg": "请求出错\n请稍后重试",
+        "id": "req-failed-42",
+        "data": {"token": secret_like_token},
+    }
+    with caplog.at_level(logging.WARNING, logger=solver.__name__), pytest.raises(
+        solver._NoCaptchaTransientError
+    ):
+        solver._parse_token_response(data)
+
+    message = caplog.text
+    assert "status=0" in message
+    assert "请求出错 请稍后重试" in message
+    assert "id=req-failed-42" in message
+    assert secret_like_token not in message
 
 
 def test_detect_challenge_from_recaptcha_iframe_probe(monkeypatch):
@@ -199,7 +222,7 @@ def test_transient_request_timeout_retries_once_then_succeeds(monkeypatch):
     ) is True
     assert len(attempts) == 2
     assert sleeps == [0.25]
-    assert any("请求超时" in message and "重试（2/2）" in message for _, _, message in steps)
+    assert any("请求超时" in message and "重试（2/3）" in message for _, _, message in steps)
 
 
 def test_transient_request_failure_stops_after_configured_attempts(monkeypatch):
@@ -231,10 +254,118 @@ def test_transient_request_failure_stops_after_configured_attempts(monkeypatch):
 def test_parse_token_response_marks_only_transient_business_errors_retryable():
     with pytest.raises(solver._NoCaptchaTransientError, match="系统繁忙"):
         solver._parse_token_response({"status": -1, "msg": "系统繁忙，请稍后重试"})
+    with pytest.raises(solver._NoCaptchaTransientError, match="请求出错"):
+        solver._parse_token_response({"status": 0, "msg": "请求出错"})
 
     with pytest.raises(ValueError, match="余额不足") as exc_info:
         solver._parse_token_response({"status": -2, "msg": "余额不足"})
     assert not isinstance(exc_info.value, solver._NoCaptchaTransientError)
+
+
+def test_request_error_retries_three_times_with_exponential_backoff(monkeypatch):
+    challenge = solver.RecaptchaChallenge(
+        sitekey="6LctestSiteKey00000000000000000000047",
+        size="normal",
+        enterprise=True,
+        action="signin",
+        title="Sign in - Google Accounts",
+        referer="https://accounts.google.com/v3/signin/challenge/recaptcha?TL=abc",
+    )
+    attempts = 0
+    sleeps: list[float] = []
+    monkeypatch.setattr(solver.runtime_config, "get_bool", lambda _key: True)
+    monkeypatch.setattr(solver.runtime_config, "get_str", lambda _key: "user-token")
+    monkeypatch.setattr(solver, "_detect_challenge", lambda _page: challenge)
+    monkeypatch.setattr(solver, "NOCAPTCHA_RETRY_DELAY_SECONDS", 0.5)
+    monkeypatch.setattr(
+        solver,
+        "sleep_active_cancel",
+        lambda seconds, _token=None: sleeps.append(seconds),
+    )
+
+    def fake_request(_challenge, _api_key, *, cancel_token=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            solver._parse_token_response(
+                {"status": 0, "msg": "请求出错", "id": f"failed-{attempts}"}
+            )
+        return solver.NoCaptchaToken(token="retry-token", request_id="retry-ok")
+
+    monkeypatch.setattr(solver, "_request_token", fake_request)
+    monkeypatch.setattr(
+        solver,
+        "_inject_token",
+        lambda *_args, **_kwargs: {"textareas": 1, "callbacks": 1},
+    )
+    monkeypatch.setattr(solver, "_wait_for_challenge_transition", lambda *_a, **_kw: True)
+
+    assert solver.solve_recaptcha_if_enabled("fake-page") is True
+    assert attempts == 3
+    assert sleeps == [0.5, 1.0]
+
+
+def test_no_captcha_request_slot_limits_concurrency(monkeypatch):
+    monkeypatch.setattr(
+        solver, "_nocaptcha_request_semaphore", threading.BoundedSemaphore(1)
+    )
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_entered = threading.Event()
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def worker(entered: threading.Event, wait_for_release: bool):
+        nonlocal active, max_active
+        try:
+            with solver._no_captcha_request_slot():
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                entered.set()
+                if wait_for_release:
+                    release_first.wait(timeout=2)
+                with lock:
+                    active -= 1
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=worker, args=(first_entered, True))
+    first.start()
+    assert first_entered.wait(timeout=1)
+    second = threading.Thread(target=worker, args=(second_entered, False))
+    second.start()
+    try:
+        assert not second_entered.wait(timeout=0.15)
+    finally:
+        release_first.set()
+    first.join(timeout=2)
+    second.join(timeout=2)
+
+    assert not errors
+    assert second_entered.is_set()
+    assert max_active == 1
+
+
+def test_no_captcha_request_slot_wait_can_be_cancelled(monkeypatch):
+    class FullSemaphore:
+        def acquire(self, timeout=None):
+            return False
+
+        def release(self):
+            raise AssertionError("未获取闸门时不应释放")
+
+    class CancelledToken:
+        def check(self):
+            raise solver.CancelledError("操作已被用户取消")
+
+    monkeypatch.setattr(solver, "_nocaptcha_request_semaphore", FullSemaphore())
+    with pytest.raises(solver.CancelledError, match="取消"), solver._no_captcha_request_slot(
+        CancelledToken()
+    ):
+        raise AssertionError("已取消的等待不应进入请求")
 
 
 def test_sitekey_html_fallback_and_google_html_unescape(monkeypatch):
@@ -310,6 +441,243 @@ def test_solver_success_requests_token_injects_and_emits_progress(monkeypatch):
     assert calls["inject"] == (challenge, "one-time-token")
     assert any(status == "ok" and "通过人机验证" in msg for _, status, msg in steps)
     assert all("one-time-token" not in msg for _, _, msg in steps)
+
+
+def test_solver_does_not_mutate_loaded_page_fingerprint(monkeypatch):
+    challenge = solver.RecaptchaChallenge(
+        sitekey="6LctestSiteKey00000000000000000000007",
+        size="normal",
+        enterprise=True,
+        action="signin",
+        title="Sign in - Google Accounts",
+        referer="https://accounts.google.com/v3/signin/challenge/recaptcha?TL=abc",
+    )
+    events: list[str] = []
+
+    class FakePage:
+        def run_cdp(self, command, **params):
+            raise AssertionError(f"不应在 challenge 加载后修改浏览器指纹: {command}")
+
+        def run_js(self, script):
+            events.append("run_js")
+            return {"textareas": 1, "callbacks": 1}
+
+    monkeypatch.setattr(solver.runtime_config, "get_bool", lambda _key: True)
+    monkeypatch.setattr(solver.runtime_config, "get_str", lambda _key: "user-token")
+    monkeypatch.setattr(solver, "_detect_challenge", lambda _page: challenge)
+    monkeypatch.setattr(
+        solver,
+        "_request_token",
+        lambda *_args, **_kwargs: solver.NoCaptchaToken(
+            token="one-time-token",
+            user_agent="Returned UA Chrome/156",
+            sec_ch_ua='"Chromium";v="156", "Not_A Brand";v="99"',
+        ),
+    )
+    monkeypatch.setattr(solver, "_wait_for_challenge_transition", lambda *_a, **_kw: True)
+
+    assert solver.solve_recaptcha_if_enabled(FakePage()) is True
+    assert events == ["run_js"]
+
+
+def test_rejected_widget_is_blocked_until_challenge_session_changes(monkeypatch):
+    current = {
+        "challenge": solver.RecaptchaChallenge(
+            sitekey="6LctestSiteKey00000000000000000000008",
+            size="normal",
+            enterprise=True,
+            action="signin",
+            title="Sign in - Google Accounts",
+            referer="https://accounts.google.com/v3/signin/challenge/recaptcha?TL=abc",
+            s="session-one",
+        )
+    }
+    page = SimpleNamespace(
+        tab_id="rejected-widget-test",
+        address="127.0.0.1:9999",
+    )
+    attempts = 0
+    wait_results = [False, True]
+    steps: list[tuple[str, str, str]] = []
+
+    def fake_request(_challenge, _api_key, *, cancel_token=None):
+        nonlocal attempts
+        attempts += 1
+        return solver.NoCaptchaToken(token=f"token-{attempts}")
+
+    monkeypatch.setattr(solver.runtime_config, "get_bool", lambda _key: True)
+    monkeypatch.setattr(solver.runtime_config, "get_str", lambda _key: "user-token")
+    monkeypatch.setattr(solver, "_detect_challenge", lambda _page: current["challenge"])
+    monkeypatch.setattr(solver, "_request_token", fake_request)
+    monkeypatch.setattr(
+        solver,
+        "_inject_token",
+        lambda *_args, **_kwargs: {"textareas": 1, "callbacks": 1},
+    )
+    monkeypatch.setattr(
+        solver,
+        "_wait_for_challenge_transition",
+        lambda *_args, **_kwargs: wait_results.pop(0),
+    )
+
+    assert solver.solve_recaptcha_if_enabled(
+        page, on_step=lambda *args: steps.append(args)
+    ) is False
+    assert attempts == 1
+
+    assert solver.solve_recaptcha_if_enabled(
+        page, on_step=lambda *args: steps.append(args)
+    ) is False
+    assert attempts == 1
+    assert any("不再重复消耗打码额度" in message for _, _, message in steps)
+
+    current["challenge"] = solver.RecaptchaChallenge(
+        sitekey=current["challenge"].sitekey,
+        size="normal",
+        enterprise=True,
+        action="signin",
+        title="Sign in - Google Accounts",
+        referer=current["challenge"].referer,
+        s="session-two",
+    )
+    assert solver.solve_recaptcha_if_enabled(page) is True
+    assert attempts == 2
+
+
+def test_same_page_solve_is_single_flight(monkeypatch):
+    challenge = solver.RecaptchaChallenge(
+        sitekey="6LctestSiteKey00000000000000000000009",
+        size="normal",
+        enterprise=True,
+        action="signin",
+        title="Sign in - Google Accounts",
+        referer="https://accounts.google.com/v3/signin/challenge/recaptcha?TL=flight",
+        s="flight-session",
+    )
+    page = SimpleNamespace(
+        tab_id="single-flight-test",
+        address="127.0.0.1:9998",
+    )
+    request_started = threading.Event()
+    release_request = threading.Event()
+    attempts = 0
+    results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def fake_request(_challenge, _api_key, *, cancel_token=None):
+        nonlocal attempts
+        attempts += 1
+        request_started.set()
+        assert release_request.wait(timeout=2)
+        return solver.NoCaptchaToken(token="one-time-token")
+
+    monkeypatch.setattr(solver.runtime_config, "get_bool", lambda _key: True)
+    monkeypatch.setattr(solver.runtime_config, "get_str", lambda _key: "user-token")
+    monkeypatch.setattr(solver, "_detect_challenge", lambda _page: challenge)
+    monkeypatch.setattr(solver, "_request_token", fake_request)
+    monkeypatch.setattr(
+        solver,
+        "_inject_token",
+        lambda *_args, **_kwargs: {"textareas": 1, "callbacks": 1},
+    )
+    monkeypatch.setattr(solver, "_wait_for_challenge_transition", lambda *_a, **_kw: True)
+
+    def worker():
+        try:
+            results.append(solver.solve_recaptcha_if_enabled(page))
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=worker)
+    second = threading.Thread(target=worker)
+    first.start()
+    assert request_started.wait(timeout=1)
+    second.start()
+    try:
+        assert attempts == 1
+    finally:
+        release_request.set()
+    first.join(timeout=3)
+    second.join(timeout=3)
+
+    assert not errors
+    assert not first.is_alive() and not second.is_alive()
+    assert attempts == 1
+    assert results == [True, True]
+
+
+def test_challenge_path_query_change_is_still_challenge_and_empty_probe_is_unknown(
+    monkeypatch,
+):
+    original = "https://accounts.google.com/v3/signin/challenge/recaptcha?TL=first"
+    monkeypatch.setattr(
+        solver,
+        "_page_url",
+        lambda _page: "https://accounts.google.com/v3/signin/challenge/recaptcha?TL=second",
+    )
+    monkeypatch.setattr(solver, "_probe_page", lambda _page: {})
+    assert solver._is_still_on_challenge(object(), original, "sitekey") is True
+
+    monkeypatch.setattr(
+        solver,
+        "_page_url",
+        lambda _page: "https://accounts.google.com/v3/signin/challenge/pwd?TL=next",
+    )
+    assert solver._is_still_on_challenge(object(), original, "sitekey") is None
+
+    monkeypatch.setattr(solver, "_probe_page", lambda _page: {"present": False})
+    assert solver._is_still_on_challenge(object(), original, "sitekey") is False
+
+
+def test_inline_recaptcha_on_unchanged_page_uses_probe_to_confirm_leave(monkeypatch):
+    original = "https://payments.google.com/payments/home"
+    monkeypatch.setattr(solver, "_page_url", lambda _page: original)
+    monkeypatch.setattr(solver, "_probe_page", lambda _page: {})
+    assert solver._is_still_on_challenge(object(), original, "sitekey") is None
+
+    monkeypatch.setattr(solver, "_probe_page", lambda _page: {"present": True})
+    assert solver._is_still_on_challenge(object(), original, "sitekey") is True
+
+    monkeypatch.setattr(solver, "_probe_page", lambda _page: {"present": False})
+    assert solver._is_still_on_challenge(object(), original, "sitekey") is False
+
+
+def test_wait_for_challenge_requires_continuous_stable_leave(monkeypatch):
+    clock = {"now": 0.0}
+    checks = 0
+    monkeypatch.setattr(solver, "NOCAPTCHA_STABLE_LEAVE_SECONDS", 2.0)
+    monkeypatch.setattr(solver.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(
+        solver,
+        "sleep_active_cancel",
+        lambda seconds, _token=None: clock.__setitem__("now", clock["now"] + seconds),
+    )
+
+    def fake_challenge_state(*_args, **_kwargs):
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            return None  # 一次探测失败/未知，必须重置连续计时
+        return False
+
+    monkeypatch.setattr(solver, "_is_still_on_challenge", fake_challenge_state)
+    monkeypatch.setattr(solver, "_click_challenge_continue", lambda _page: "")
+    challenge = solver.RecaptchaChallenge(
+        sitekey="sitekey",
+        size="normal",
+        enterprise=True,
+        action="signin",
+        title="Sign in - Google Accounts",
+        referer="https://accounts.google.com/v3/signin/challenge/recaptcha?TL=abc",
+    )
+
+    assert solver._wait_for_challenge_transition(
+        object(),
+        original_url=challenge.referer,
+        challenge=challenge,
+        callbacks_invoked=1,
+    )
+    assert clock["now"] >= 3.1
 
 
 def test_api_failure_keeps_manual_fallback(monkeypatch):
