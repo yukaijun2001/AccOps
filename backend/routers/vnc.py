@@ -14,10 +14,11 @@ import logging
 import mimetypes
 import os
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse
@@ -25,15 +26,26 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 import config
-from deps import create_vnc_token, decode_vnc_token, verify_token
+from deps import (
+    create_browser_cdp_token,
+    create_vnc_token,
+    decode_browser_cdp_token,
+    decode_vnc_token,
+    verify_token,
+)
 from models.database import get_db
 from models.orm import BrowserProfile
 from services.browser import browser_manager
+from services.desktop_cdp import serve_browser_view, viewer_hub
 
 logger = logging.getLogger(__name__)
 
 VNC_HOST = "127.0.0.1"
 VNC_SESSION_TTL_MINUTES = 15
+BROWSER_CDP_TOKEN_TTL_MINUTES = 5
+BROWSER_CDP_PROTOCOL_VERSION = 1
+BROWSER_CDP_SUBPROTOCOL = "accops.cdp.v1"
+BROWSER_CDP_AUTH_PREFIX = "accops.auth."
 # 人工验证时并发浏览器仍可能在启动。半秒一次复核可在不打断已聚焦目标窗口的
 # 前提下，把被其他浏览器抢走的焦点尽快切回当前人工会话绑定的窗口。
 VNC_FOCUS_REFRESH_SECONDS = 0.5
@@ -138,6 +150,71 @@ def _resolve_target_profile_id(db: Session, payload: VncSessionRequest | None) -
     return None
 
 
+def _resolve_desktop_profile_id(payload: VncSessionRequest | None) -> int:
+    """桌面端只允许绑定正在运行的浏览器，避免对空窗口或无关进程发输入。"""
+    running = [
+        instance
+        for profile_id in browser_manager.get_running_ids()
+        if (instance := browser_manager.get_instance(profile_id)) is not None
+    ]
+
+    if payload and payload.profile_id is not None:
+        candidates = [
+            instance for instance in running if instance.profile_id == payload.profile_id
+        ]
+    elif payload and payload.account_id is not None:
+        candidates = [
+            instance for instance in running if instance.account_id == payload.account_id
+        ]
+    else:
+        candidates = list(running)
+
+    candidates = [
+        instance for instance in candidates if getattr(instance, "state", "idle") != "busy"
+    ]
+    if not candidates:
+        if payload and (payload.profile_id is not None or payload.account_id is not None):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="目标浏览器当前未运行，或正在自动执行任务；请等待浏览器就绪后重试。",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="当前没有可显示的人工验证浏览器。",
+        )
+
+    waiting = [
+        instance for instance in candidates if getattr(instance, "state", "") == "waiting_manual"
+    ]
+    if waiting:
+        candidates = waiting
+    if len(candidates) > 1 and not (payload and (payload.profile_id or payload.account_id)):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="当前有多个运行中的浏览器，请从目标账号或批量任务中打开人工验证。",
+        )
+
+    return max(
+        candidates,
+        key=lambda instance: (
+            getattr(instance, "manual_since", None) or 0.0,
+            getattr(instance, "last_active_at", 0.0) or 0.0,
+        ),
+    ).profile_id
+
+
+def _is_allowed_ws_origin(origin: str) -> bool:
+    if not origin:
+        return True
+    if origin in set(config.CORS_ORIGINS):
+        return True
+    try:
+        parsed = urlsplit(origin)
+        return parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost")
+    except ValueError:
+        return False
+
+
 def _activate_focus_lease(profile_id: int, lease_id: str) -> bool:
     """登记当前人工会话并立即聚焦目标；登记与聚焦保持原子顺序。"""
     global _active_focus_lease
@@ -185,7 +262,7 @@ async def _keep_target_window_focused(profile_id: int, lease_id: str) -> None:
 async def get_vnc_status():
     """查询远程桌面 (noVNC) 是否可用。"""
     if config.DESKTOP:
-        return {"available": True, "mode": "native", "reason": ""}
+        return {"available": True, "mode": "cdp", "reason": ""}
     available, reason = await check_vnc_available()
     return {"available": available, "mode": "docker", "reason": reason}
 
@@ -195,7 +272,34 @@ async def create_vnc_session(
     payload: VncSessionRequest | None = None,
     db: Session = Depends(get_db),
 ):
-    """签发短期 noVNC 访问链接，并在指定账号/配置时将其浏览器窗口置顶。"""
+    """桌面端签发一次性 CDP 画面令牌；Docker 端继续签发 noVNC 链接。"""
+    if config.DESKTOP:
+        target_profile_id = _resolve_desktop_profile_id(payload)
+        viewer_id = uuid.uuid4().hex
+        expires_at = time.time() + BROWSER_CDP_TOKEN_TTL_MINUTES * 60
+        viewer_hub.create_grant(
+            session_id=viewer_id,
+            profile_id=target_profile_id,
+            expires_at=expires_at,
+        )
+        stream_token = create_browser_cdp_token(
+            BROWSER_CDP_TOKEN_TTL_MINUTES,
+            profile_id=target_profile_id,
+            viewer_id=viewer_id,
+        )
+        return {
+            "available": True,
+            "mode": "cdp",
+            "viewer_url": "",
+            "stream_url": "/api/v1/ws/browser-cdp",
+            "stream_token": stream_token,
+            "session_id": viewer_id,
+            "protocol_version": BROWSER_CDP_PROTOCOL_VERSION,
+            "expires_in": BROWSER_CDP_TOKEN_TTL_MINUTES * 60,
+            "focused": False,
+            "profile_id": target_profile_id,
+        }
+
     if not config.DESKTOP:
         available, reason = await check_vnc_available()
         if not available:
@@ -218,16 +322,6 @@ async def create_vnc_session(
         # 明确打开未绑定账号的通用桌面时，停止旧目标会话继续保护焦点。
         await asyncio.to_thread(_clear_focus_lease)
 
-    if config.DESKTOP:
-        return {
-            "available": True,
-            "mode": "native",
-            "viewer_url": "",
-            "expires_in": VNC_SESSION_TTL_MINUTES * 60,
-            "focused": focused,
-            "profile_id": target_profile_id,
-        }
-
     vnc_token = create_vnc_token(
         VNC_SESSION_TTL_MINUTES,
         profile_id=target_profile_id,
@@ -247,6 +341,65 @@ async def create_vnc_session(
         "focused": focused,
         "profile_id": target_profile_id,
     }
+
+
+def _browser_cdp_subprotocol_and_token(ws: WebSocket) -> tuple[bool, str]:
+    protocols = [
+        item.strip()
+        for item in ws.headers.get("sec-websocket-protocol", "").split(",")
+        if item.strip()
+    ]
+    if BROWSER_CDP_SUBPROTOCOL not in protocols:
+        return False, ""
+    for protocol in protocols:
+        if protocol.startswith(BROWSER_CDP_AUTH_PREFIX):
+            return True, protocol[len(BROWSER_CDP_AUTH_PREFIX) :]
+    return False, ""
+
+
+@ws_router.websocket("/ws/browser-cdp")
+async def browser_cdp_websocket(ws: WebSocket):
+    """桌面端专用画面与输入通道；Docker 模式永远拒绝。"""
+    protocol_ok, token = _browser_cdp_subprotocol_and_token(ws)
+    if not config.DESKTOP:
+        await ws.close(code=4003, reason="Desktop viewer only")
+        return
+    if not protocol_ok:
+        await ws.close(code=4001, reason="Missing viewer protocol")
+        return
+    if not _is_allowed_ws_origin(ws.headers.get("origin", "")):
+        await ws.close(code=4003, reason="Origin not allowed")
+        return
+
+    payload = decode_browser_cdp_token(token) if token else None
+    if payload is None:
+        await ws.close(code=4001, reason="Invalid viewer token")
+        return
+
+    profile_id = payload["profile_id"]
+    viewer_id = payload["viewer_id"]
+    if not viewer_hub.claim(viewer_id, profile_id):
+        await ws.close(code=4001, reason="Viewer token expired or already used")
+        return
+    if not browser_manager.is_running(profile_id):
+        viewer_hub.release(viewer_id)
+        await ws.close(code=4004, reason="Browser stopped")
+        return
+
+    browser_manager.open_manual_view(profile_id)
+    await ws.accept(subprotocol=BROWSER_CDP_SUBPROTOCOL)
+    try:
+        await serve_browser_view(
+            ws,
+            session_id=viewer_id,
+            profile_id=profile_id,
+            viewer_id=viewer_id,
+        )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        browser_manager.close_manual_view(profile_id)
+        viewer_hub.release(viewer_id)
 
 
 @assets_router.get("/novnc")

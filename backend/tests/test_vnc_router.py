@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import threading
+import time
 
 import pytest
 from fastapi import FastAPI
@@ -13,7 +14,9 @@ from starlette.websockets import WebSocketDisconnect
 import config
 from deps import (
     create_access_token,
+    create_browser_cdp_token,
     create_vnc_token,
+    decode_browser_cdp_token,
     decode_vnc_token,
     verify_vnc_token,
     verify_ws_token,
@@ -89,6 +92,23 @@ def test_vnc_token_scope_is_isolated():
 
     assert verify_vnc_token(vnc_tok) is True
     assert verify_ws_token(vnc_tok) is False
+
+
+def test_browser_cdp_token_scope_is_isolated():
+    access = create_access_token({"sub": "admin"})
+    cdp_tok = create_browser_cdp_token(2, profile_id=9, viewer_id="viewer-1")
+
+    payload = decode_browser_cdp_token(cdp_tok)
+    assert payload is not None
+    assert payload["sub"] == "browser_cdp"
+    assert payload["scope"] == "browser_cdp"
+    assert payload["profile_id"] == 9
+    assert payload["viewer_id"] == "viewer-1"
+    assert "exp" in payload
+    assert decode_browser_cdp_token(access) is None
+    assert decode_vnc_token(cdp_tok) is None
+    assert verify_vnc_token(cdp_tok) is False
+    assert verify_ws_token(cdp_tok) is False
 
 
 def test_vnc_token_carries_target_focus_lease():
@@ -169,7 +189,7 @@ def test_vnc_session_binds_focus_lease_to_running_target(vnc_app, monkeypatch):
     assert payload["focus_lease_id"]
 
 
-def test_desktop_vnc_session_uses_native_window_without_novnc(vnc_app, monkeypatch):
+def test_desktop_vnc_session_uses_cdp_stream_without_focusing_window(vnc_app, monkeypatch):
     calls: list[int] = []
 
     def _focus(profile_id: int, **kwargs):
@@ -180,6 +200,14 @@ def test_desktop_vnc_session_uses_native_window_without_novnc(vnc_app, monkeypat
     monkeypatch.setenv("ACCOPS_NOVNC_DIR", "/path/that/does/not/exist")
     monkeypatch.setattr(vnc.browser_manager, "focus_window", _focus)
     monkeypatch.setattr(vnc, "_active_focus_lease", None)
+    monkeypatch.setattr(vnc, "_resolve_desktop_profile_id", lambda payload: 7)
+    grants: list[tuple[str, int, float]] = []
+
+    def _create_grant(*, session_id: str, profile_id: int, expires_at: float):
+        grants.append((session_id, profile_id, expires_at))
+        return True
+
+    monkeypatch.setattr(vnc.viewer_hub, "create_grant", _create_grant)
 
     access = create_access_token({"sub": "admin"})
     headers = {"Authorization": f"Bearer {access}"}
@@ -191,17 +219,93 @@ def test_desktop_vnc_session_uses_native_window_without_novnc(vnc_app, monkeypat
             json={"profile_id": 7},
         )
 
-    assert status_response.json() == {"available": True, "mode": "native", "reason": ""}
+    assert status_response.json() == {"available": True, "mode": "cdp", "reason": ""}
     assert session_response.status_code == 200
-    assert session_response.json() == {
-        "available": True,
-        "mode": "native",
-        "viewer_url": "",
-        "expires_in": vnc.VNC_SESSION_TTL_MINUTES * 60,
-        "focused": True,
-        "profile_id": 7,
-    }
-    assert calls == [7]
+    body = session_response.json()
+    assert body["available"] is True
+    assert body["mode"] == "cdp"
+    assert body["viewer_url"] == ""
+    assert body["stream_url"] == "/api/v1/ws/browser-cdp"
+    assert body["expires_in"] == vnc.BROWSER_CDP_TOKEN_TTL_MINUTES * 60
+    assert body["focused"] is False
+    assert body["profile_id"] == 7
+    assert body["protocol_version"] == 1
+    assert grants == [(body["session_id"], 7, grants[0][2])]
+
+    payload = decode_browser_cdp_token(body["stream_token"])
+    assert payload is not None
+    assert payload["profile_id"] == 7
+    assert payload["viewer_id"] == body["session_id"]
+    assert calls == []
+
+
+def test_desktop_browser_cdp_websocket_claims_token_once(vnc_app, monkeypatch):
+    served: list[tuple[str, int, str]] = []
+    manual_views: list[tuple[str, int, str]] = []
+
+    async def _serve(ws, *, session_id: str, profile_id: int, viewer_id: str):
+        served.append((session_id, profile_id, viewer_id))
+
+    monkeypatch.setattr(config, "DESKTOP", True)
+    monkeypatch.setattr(vnc, "serve_browser_view", _serve)
+    monkeypatch.setattr(vnc.browser_manager, "is_running", lambda profile_id: profile_id == 7)
+    monkeypatch.setattr(
+        vnc.browser_manager,
+        "open_manual_view",
+        lambda profile_id: manual_views.append(("open", profile_id, "")),
+    )
+    monkeypatch.setattr(
+        vnc.browser_manager,
+        "close_manual_view",
+        lambda profile_id: manual_views.append(("close", profile_id, "")),
+    )
+    token = create_browser_cdp_token(2, profile_id=7, viewer_id="viewer-ws")
+    vnc.viewer_hub.create_grant(
+        session_id="viewer-ws",
+        profile_id=7,
+        expires_at=time.time() + 30,
+    )
+
+    with TestClient(vnc_app) as client:
+        with client.websocket_connect(
+            "/api/v1/ws/browser-cdp",
+            subprotocols=["accops.cdp.v1", f"accops.auth.{token}"],
+        ) as ws:
+            assert ws.accepted_subprotocol == "accops.cdp.v1"
+
+        with pytest.raises(WebSocketDisconnect) as replay, client.websocket_connect(
+            "/api/v1/ws/browser-cdp",
+            subprotocols=["accops.cdp.v1", f"accops.auth.{token}"],
+        ):
+            pass
+        assert replay.value.code == 4001
+
+    assert served == [("viewer-ws", 7, "viewer-ws")]
+    assert manual_views == [("open", 7, ""), ("close", 7, "")]
+
+
+def test_desktop_browser_cdp_websocket_rejects_docker_and_bad_subprotocol(vnc_app, monkeypatch):
+    token = create_browser_cdp_token(2, profile_id=7, viewer_id="viewer-ws")
+
+    with TestClient(vnc_app) as client:
+        monkeypatch.setattr(config, "DESKTOP", False)
+        with (
+            pytest.raises(WebSocketDisconnect) as docker,
+            client.websocket_connect(
+                "/api/v1/ws/browser-cdp",
+                subprotocols=["accops.cdp.v1", f"accops.auth.{token}"],
+            ),
+        ):
+            pass
+        assert docker.value.code == 4003
+
+        monkeypatch.setattr(config, "DESKTOP", True)
+        with (
+            pytest.raises(WebSocketDisconnect) as missing_protocol,
+            client.websocket_connect("/api/v1/ws/browser-cdp"),
+        ):
+            pass
+        assert missing_protocol.value.code == 4001
 
 
 def test_focus_keeper_keeps_refocusing_until_lease_lost(monkeypatch):

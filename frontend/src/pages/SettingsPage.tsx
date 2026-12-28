@@ -82,6 +82,7 @@ function SettingsPage() {
   };
 
   const handleToggleHeadless = (checked: boolean) => {
+    if (settings?.desktop) return;
     void updateSetting('headless_mode', checked, checked ? '无头模式已开启' : '无头模式已关闭');
   };
 
@@ -169,7 +170,9 @@ function SettingsPage() {
           <Space>
             <EyeInvisibleOutlined />
             <span>无头模式</span>
-            {settings?.headless_mode && (
+            {settings?.desktop ? (
+              <Tag color="geekblue">桌面端固定有头模式</Tag>
+            ) : settings?.headless_mode && (
               <Tag color="blue">已开启</Tag>
             )}
           </Space>
@@ -190,18 +193,29 @@ function SettingsPage() {
               type="secondary"
               style={{ marginBottom: 0, marginTop: 4 }}
             >
-              开启后浏览器在后台运行，不显示窗口，适合服务器环境或批量操作
+              {settings?.desktop
+                ? '桌面端使用真实有头 Chrome，并通过应用内隔离画面完成人工验证；此开关仅在 Docker/服务器版生效'
+                : '开启后浏览器在后台运行，不显示窗口，适合服务器环境或批量操作'}
             </Paragraph>
           </div>
           <Switch
-            checked={settings?.headless_mode}
+            checked={settings?.desktop ? false : Boolean(settings?.headless_mode)}
             onChange={handleToggleHeadless}
             loading={saving}
+            disabled={Boolean(settings?.desktop)}
             aria-label="启用无头模式"
           />
         </div>
 
-        {settings?.headless_mode && (
+        {settings?.desktop ? (
+          <Alert
+            style={{ marginTop: 16 }}
+            type="info"
+            showIcon
+            message="桌面端保持有头 Chrome"
+            description="浏览器窗口不会出现在桌面上，画面和键鼠输入由 AccOps 客户端内部转发。这样可保留真实 macOS 图形、字体和窗口特征，降低切换无头模式带来的风控差异。"
+          />
+        ) : settings?.headless_mode && (
           <Alert
             style={{ marginTop: 16 }}
             type="info"

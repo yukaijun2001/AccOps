@@ -8,7 +8,7 @@ import {
   RadarChartOutlined,
   ReloadOutlined,
 } from '@ant-design/icons'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import {
   focusBrowser,
@@ -19,6 +19,7 @@ import {
 import {
   createVncSession,
   normalizeVncSessionMode,
+  resolveVncStreamUrl,
   resolveVncViewerUrl,
   type VncSessionMode,
 } from '@/api/vnc'
@@ -34,6 +35,10 @@ import {
   canFocusNativeProfile,
   resolveNativeFocusProfile,
 } from '../remoteDesktopSession'
+import {
+  CdpBrowserViewer,
+  type CdpBrowserViewerHandle,
+} from './CdpBrowserViewer'
 
 export type { RemoteDesktopTarget }
 
@@ -51,20 +56,28 @@ interface VncSessionState {
   requestKey: string | null
   mode: VncSessionMode
   viewerUrl: string
+  streamUrl: string
+  streamToken: string
+  sessionId: string
   error: string
   focused: boolean
   profileId: number | null
   iframeNonce: number
+  cdpGeneration: number
 }
 
 const INITIAL_SESSION: VncSessionState = {
   requestKey: null,
   mode: 'docker',
   viewerUrl: '',
+  streamUrl: '',
+  streamToken: '',
+  sessionId: '',
   error: '',
   focused: false,
   profileId: null,
   iframeNonce: 0,
+  cdpGeneration: 0,
 }
 
 const PAGE_STATE_POLL_INTERVAL_MS = 2000
@@ -74,6 +87,8 @@ interface PageStateSnapshot {
   state: BrowserPageState
 }
 
+type CdpViewerState = 'connecting' | 'streaming' | 'disconnected' | 'error'
+
 export function RemoteDesktopModal({
   open,
   target,
@@ -82,6 +97,7 @@ export function RemoteDesktopModal({
   resumeDisabled = false,
 }: RemoteDesktopModalProps) {
   const { token } = antTheme.useToken()
+  const cdpViewerRef = useRef<CdpBrowserViewerHandle>(null)
   const [reloadTick, setReloadTick] = useState(0)
   const [session, setSession] = useState<VncSessionState>(INITIAL_SESSION)
   const [pageStateSnapshot, setPageStateSnapshot] = useState<PageStateSnapshot | null>(null)
@@ -92,15 +108,21 @@ export function RemoteDesktopModal({
     text: string
     tone: 'success' | 'info' | 'warning'
   } | null>(null)
+  const [cdpViewerState, setCdpViewerState] = useState<CdpViewerState>('connecting')
 
   const targetAccountId = target?.accountId ?? null
   const targetProfileId = target?.profileId ?? null
   const pageStateKey = `${targetAccountId ?? 'none'}:${targetProfileId ?? 'none'}`
   const requestKey = `${targetAccountId ?? 'all'}:${targetProfileId ?? 'auto'}:${reloadTick}`
   const loading = open && session.requestKey !== requestKey
-  const viewerUrl = session.requestKey === requestKey ? session.viewerUrl : ''
-  const nativeMode = session.mode === 'native'
-  const error = session.requestKey === requestKey ? session.error : ''
+  const activeSession = session.requestKey === requestKey ? session : null
+  const viewerUrl = activeSession?.viewerUrl ?? ''
+  const streamUrl = activeSession?.streamUrl ?? ''
+  const streamToken = activeSession?.streamToken ?? ''
+  const sessionId = activeSession?.sessionId ?? ''
+  const nativeMode = activeSession?.mode === 'native'
+  const cdpMode = activeSession?.mode === 'cdp'
+  const error = activeSession?.error ?? ''
   const activeFocusFeedback =
     focusFeedback?.requestKey === requestKey ? focusFeedback : null
   const resolvedProfileId = resolveNativeFocusProfile(
@@ -113,6 +135,10 @@ export function RemoteDesktopModal({
 
   useEffect(() => {
     if (!open) {
+      setSession(INITIAL_SESSION)
+      setPageStateSnapshot(null)
+      setFocusFeedback(null)
+      setCdpViewerState('connecting')
       return
     }
 
@@ -124,15 +150,25 @@ export function RemoteDesktopModal({
       .then(({ data }) => {
         if (!active) return
         const mode = normalizeVncSessionMode(data.mode, data.viewer_url)
+        const streamUrl = resolveVncStreamUrl(data.stream_url ?? '')
+        const streamToken = data.stream_token?.trim() ?? ''
+        const sessionId = data.session_id?.trim() ?? ''
+        const missingCdpFields = mode === 'cdp' && (!streamUrl || !streamToken || !sessionId)
         setSession((previous) => ({
           requestKey,
           mode,
           viewerUrl: resolveVncViewerUrl(data.viewer_url),
-          error: '',
+          streamUrl,
+          streamToken,
+          sessionId,
+          error: missingCdpFields ? '桌面画面会话缺少连接参数，请刷新后重试。' : '',
           focused: Boolean(data.focused),
           profileId: resolveNativeFocusProfile(data.profile_id, targetProfileId),
           iframeNonce: previous.iframeNonce + 1,
+          cdpGeneration:
+            mode === 'cdp' ? previous.cdpGeneration + 1 : previous.cdpGeneration,
         }))
+        setCdpViewerState('connecting')
       })
       .catch((err: unknown) => {
         if (!active) return
@@ -140,10 +176,17 @@ export function RemoteDesktopModal({
           requestKey,
           mode: previous.mode,
           viewerUrl: '',
+          streamUrl: '',
+          streamToken: '',
+          sessionId: '',
           error: getErrorMessage(err, '无法打开人工验证浏览器'),
           focused: false,
           profileId: null,
           iframeNonce: previous.iframeNonce,
+          cdpGeneration:
+            previous.mode === 'cdp'
+              ? previous.cdpGeneration + 1
+              : previous.cdpGeneration,
         }))
       })
 
@@ -249,6 +292,9 @@ export function RemoteDesktopModal({
     const effectiveLabel = resolveRemoteDesktopResumeLabel(target, pageState)
     setResuming(true)
     try {
+      // 先收到服务端 released 回执并关闭人工画面，再交出自动化控制权；
+      // 避免 React 尚未提交 active=false 时两条输入链路并发执行。
+      await cdpViewerRef.current?.disconnect()
       await onResumeLogin(targetAccountId, {
         ...target,
         resumeAction: effectiveAction,
@@ -297,15 +343,43 @@ export function RemoteDesktopModal({
       width="92vw"
       style={{ top: 20, maxWidth: 1360 }}
       destroyOnHidden
+      keyboard={!cdpMode}
+      focusable={cdpMode ? { trap: false } : undefined}
       title={
         <Flex align="center" gap={8} wrap>
           <DesktopOutlined style={{ color: '#1677ff' }} />
-          <span>{nativeMode ? '人工验证浏览器' : '远程桌面 (noVNC)'}</span>
+          <span>
+            {cdpMode
+              ? '人工验证浏览器 · 客户端画面'
+              : nativeMode
+                ? '人工验证浏览器'
+                : '远程桌面 (noVNC)'}
+          </span>
           {target?.email ? (
             <Tag color="blue" style={{ margin: 0 }}>{target.email}</Tag>
           ) : null}
-          {session.requestKey === requestKey && session.focused ? (
+          {nativeMode && session.requestKey === requestKey && session.focused ? (
             <Tag color="green" style={{ margin: 0 }}>已置顶目标窗口</Tag>
+          ) : null}
+          {cdpMode && !loading && !error ? (
+            <Tag
+              color={
+                cdpViewerState === 'streaming'
+                  ? 'green'
+                  : cdpViewerState === 'connecting'
+                    ? 'blue'
+                    : 'orange'
+              }
+              style={{ margin: 0 }}
+            >
+              {cdpViewerState === 'streaming'
+                ? '画面已连接'
+                : cdpViewerState === 'connecting'
+                  ? '正在连接画面'
+                  : cdpViewerState === 'disconnected'
+                    ? '画面已断开'
+                    : '画面异常'}
+            </Tag>
           ) : null}
           {pageState?.running ? (
             <>
@@ -368,26 +442,34 @@ export function RemoteDesktopModal({
               {target?.hint
                 ? target.hint
                 : canResume
-                  ? nativeMode
-                    ? `请切换到本机自动化 Chrome 窗口完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
-                    : `请在下方桌面中手动完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
-                  : nativeMode
-                    ? '人工验证使用本机自动化 Chrome 窗口；需要时点击“聚焦验证浏览器”将其切回前台。'
-                    : '正在实时查看容器虚拟桌面，可直接点击浏览器窗口进行操作。'}
+                  ? cdpMode
+                    ? `请直接在下方客户端画面中完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
+                    : nativeMode
+                      ? `请切换到本机自动化 Chrome 窗口完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
+                      : `请在下方桌面中手动完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
+                  : cdpMode
+                    ? '正在实时显示独立的 AccOps 验证浏览器画面，可直接在下方点击、输入和滚动。'
+                    : nativeMode
+                      ? '人工验证使用本机自动化 Chrome 窗口；需要时点击“聚焦验证浏览器”将其切回前台。'
+                      : '正在实时查看容器虚拟桌面，可直接点击浏览器窗口进行操作。'}
             </Text>
           )}
         </div>
         <Space size={8} wrap>
           <Tooltip
-            title={nativeMode
-              ? '重新识别验证浏览器状态，并再次将其切到前台'
-              : '重新签发短期会话并刷新画面'}
+            title={
+              cdpMode
+                ? '断开当前画面并重新签发一次性会话令牌'
+                : nativeMode
+                  ? '重新识别验证浏览器状态，并再次将其切到前台'
+                  : '重新签发短期会话并刷新画面'
+            }
           >
             <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={handleRefresh}>
-              {nativeMode ? '重新检测' : '刷新重连'}
+              {cdpMode ? '刷新连接' : nativeMode ? '重新检测' : '刷新重连'}
             </Button>
           </Tooltip>
-          {nativeMode ? (
+          {cdpMode ? null : nativeMode ? (
             <Tooltip
               title={canFocusNative
                 ? '将本机自动化 Chrome 验证窗口切换至前台'
@@ -466,6 +548,21 @@ export function RemoteDesktopModal({
               }
             />
           </div>
+        ) : cdpMode ? (
+          <CdpBrowserViewer
+            ref={cdpViewerRef}
+            key={`${requestKey}:${sessionId}:${session.cdpGeneration}`}
+            streamUrl={streamUrl}
+            streamToken={streamToken}
+            sessionId={sessionId}
+            active={open && !loading && !error && !resuming}
+            onStateChange={(state) => {
+              if (activeSession?.sessionId === sessionId) {
+                setCdpViewerState(state)
+              }
+            }}
+            onRetry={handleRefresh}
+          />
         ) : nativeMode ? (
           <Flex
             vertical

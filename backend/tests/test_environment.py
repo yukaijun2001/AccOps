@@ -212,6 +212,9 @@ def test_desktop_settings_report_mode_lock_runtime_and_allow_user_preferences(
     current = client.get(SETTINGS)
     assert current.status_code == 200
     assert current.json()["desktop"] is True
+    headless = client.put("/api/v1/settings", json={"headless_mode": True})
+    assert headless.status_code == 409
+    assert "有头 Chrome" in headless.json()["detail"]
 
     file = tmp_path / "environment.json"
     before = file.read_bytes()

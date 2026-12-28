@@ -10,7 +10,7 @@
   - `~/Library/Application Support/AccOps/browser-profiles`
   - `~/Library/Application Support/AccOps/logs`
 - FastAPI 与 PostgreSQL 都由桌面主进程托管，只监听 `127.0.0.1`，端口每次启动动态分配。
-- 自动化使用应用内置的 Chrome for Testing；人工验证时直接显示本机浏览器窗口，AccOps 界面提供“聚焦验证浏览器”入口，不依赖 Linux noVNC/Xvfb。
+- 自动化使用应用内置的真实有头 Chrome for Testing；人工验证时 Chrome 应用处于隐藏状态，画面、鼠标、滚轮、键盘和输入法由 AccOps 客户端通过受限 CDP 通道在内部 Canvas 转发，不依赖 Linux noVNC/Xvfb。
 - FastAPI 或 PostgreSQL 意外退出、或本机健康检查连续失败时，主进程会自动重启整套 sidecar，并把窗口重新绑定到新端口。
 - 应用内支持检查并下载 GitHub Release 更新；下载完成后可在界面中“重启并安装”，失败时提供手动下载入口。
 - 关闭主窗口后应用继续驻留；使用 `⌘Q`、菜单“退出 AccOps”会先停止浏览器、后端与 PostgreSQL。

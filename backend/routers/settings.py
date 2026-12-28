@@ -1,8 +1,9 @@
 """系统设置路由 — 通过 services.runtime_config 单一数据源读写。"""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+import config
 from deps import verify_token
 from routers.environment import settings_router
 from services import runtime_config
@@ -16,6 +17,7 @@ router.include_router(settings_router)
 
 
 class SettingsResponse(BaseModel):
+    desktop: bool
     debug_mode: bool
     headless_mode: bool
     default_sms_provider_id: str
@@ -83,6 +85,7 @@ _INT_KEYS = (
 
 def _build_response() -> SettingsResponse:
     return SettingsResponse(
+        desktop=config.DESKTOP,
         debug_mode=runtime_config.get_bool("debug_mode"),
         headless_mode=runtime_config.get_bool("headless_mode"),
         default_sms_provider_id=runtime_config.get_str("default_sms_provider_id"),
@@ -121,6 +124,11 @@ def get_settings():
 def update_settings(req: SettingsUpdateRequest):
     """更新系统设置"""
     payload = req.model_dump(exclude_unset=True)
+    if config.DESKTOP and payload.get("headless_mode") is True:
+        raise HTTPException(
+            status_code=409,
+            detail="桌面客户端固定使用有头 Chrome 以保持真实浏览器环境，不能启用无头模式。",
+        )
     for key in _BOOL_KEYS:
         if key in payload and payload[key] is not None:
             runtime_config.set_value(key, "true" if payload[key] else "false")

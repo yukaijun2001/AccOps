@@ -321,6 +321,13 @@ def build_chromium_options(
         for arg in _DOCKER_WEBGL_ARGS:
             co.set_argument(arg)
 
+    # 桌面端人工验证通过客户端内 CDP 画面完成：Chrome 应用会被隐藏，但页面
+    # 仍必须保持为真实的有头浏览器并持续渲染，避免后台窗口节流造成画面停顿。
+    if not is_docker and platform_paths.desktop_enabled() and not headless:
+        co.set_argument("--disable-background-timer-throttling")
+        co.set_argument("--disable-backgrounding-occluded-windows")
+        co.set_argument("--disable-renderer-backgrounding")
+
     if headless:
         co.headless()
 
@@ -1421,6 +1428,7 @@ class BrowserInstance:
     last_active_at: float = field(default_factory=time.time)
     manual_since: float | None = None
     manual_reason: str = ""
+    manual_view_sessions: int = 0
     task_count: int = 0
     last_action: str = ""
 
@@ -1684,6 +1692,22 @@ class BrowserManager:
         logger.info(f"[browser] is_running 探测到僵尸 instance, 已清理: profile_id={profile_id}")
         return False
 
+    def open_manual_view(self, profile_id: int) -> bool:
+        """登记一个客户端内人工验证画面租约，保护目标浏览器不被回收或裁剪标签页。"""
+        with self._state_lock:
+            instance = self._instances.get(profile_id)
+            if instance is None:
+                return False
+            instance.manual_view_sessions = max(0, instance.manual_view_sessions) + 1
+            instance.last_active_at = time.time()
+            return True
+
+    def close_manual_view(self, profile_id: int) -> None:
+        with self._state_lock:
+            instance = self._instances.get(profile_id)
+            if instance is not None:
+                instance.manual_view_sessions = max(0, instance.manual_view_sessions - 1)
+
     @staticmethod
     def _macos_frontmost_pid() -> int | None:
         """读取 macOS 真正的前台应用 PID；不依赖 Linux 的 xdotool。"""
@@ -1901,7 +1925,11 @@ class BrowserManager:
         expired_manual: list[tuple[float, int]] = []
         with self._state_lock:
             for pid, inst in self._instances.items():
-                if inst.active_ops > 0 or inst.state == "busy":
+                if (
+                    inst.active_ops > 0
+                    or inst.state == "busy"
+                    or getattr(inst, "manual_view_sessions", 0) > 0
+                ):
                     continue
                 if inst.state == "idle":
                     idle_candidates.append((inst.last_active_at, pid))
@@ -1924,7 +1952,12 @@ class BrowserManager:
             return None
         with self._state_lock:
             inst = self._instances.get(candidate_id)
-        if inst is None or inst.active_ops > 0 or inst.state == "busy":
+        if (
+            inst is None
+            or inst.active_ops > 0
+            or inst.state == "busy"
+            or getattr(inst, "manual_view_sessions", 0) > 0
+        ):
             return None
         logger.info("[browser] 并发/内存压力触发 LRU 自动回收空闲浏览器: profile_id=%s", candidate_id)
         await asyncio.to_thread(self._save_instance_cookies_best_effort, inst)
@@ -1936,7 +1969,12 @@ class BrowserManager:
 
     def _trim_extra_tabs_sync(self, instance: BrowserInstance) -> int:
         """关闭空闲浏览器的多余后台标签页（仅保留 1 个主标签页）以降低渲染内存。"""
-        if not instance.page or instance.active_ops > 0 or instance.state != "idle":
+        if (
+            not instance.page
+            or instance.active_ops > 0
+            or instance.state != "idle"
+            or getattr(instance, "manual_view_sessions", 0) > 0
+        ):
             return 0
         try:
             tab_ids = list(getattr(instance.page, "tab_ids", []) or [])
@@ -1979,7 +2017,11 @@ class BrowserManager:
         to_reclaim: list[tuple[BrowserInstance, str]] = []
         to_trim: list[BrowserInstance] = []
         for inst in snapshot:
-            if inst.active_ops > 0 or inst.state == "busy":
+            if (
+                inst.active_ops > 0
+                or inst.state == "busy"
+                or getattr(inst, "manual_view_sessions", 0) > 0
+            ):
                 continue
             if inst.state == "waiting_manual":
                 since = inst.manual_since if inst.manual_since is not None else inst.last_active_at
@@ -2016,7 +2058,12 @@ class BrowserManager:
         for inst, reason in to_reclaim:
             with self._state_lock:
                 current = self._instances.get(inst.profile_id)
-                if current is None or current.active_ops > 0 or current.state == "busy":
+                if (
+                    current is None
+                    or current.active_ops > 0
+                    or current.state == "busy"
+                    or getattr(current, "manual_view_sessions", 0) > 0
+                ):
                     continue
             logger.info(
                 "[browser] 自动回收空闲浏览器: profile_id=%s, reason=%s",
@@ -2216,7 +2263,13 @@ class BrowserManager:
             if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
                 raise CancelledError("操作已取消")
             data_dir = self._get_data_dir(profile_id, account_email)
-            use_headless = headless if headless is not None else self._is_headless_mode()
+            # 桌面人工验证依赖有头 Chrome 的真实窗口与图形栈。桌面模式忽略
+            # “无头模式”运行时开关，避免同一账号在登录/验证期间切换浏览器指纹。
+            use_headless = (
+                False
+                if platform_paths.desktop_enabled()
+                else (headless if headless is not None else self._is_headless_mode())
+            )
             co = build_chromium_options(
                 reserved_port,
                 data_dir,
@@ -2224,6 +2277,37 @@ class BrowserManager:
                 headless=use_headless,
             )
             timezone = (getattr(profile, "timezone", "") or "").strip()
+            hidden_headed_launched = False
+            if (
+                platform_paths.desktop_enabled()
+                and sys.platform == "darwin"
+                and not use_headless
+            ):
+                try:
+                    from services.desktop_browser_launcher import (
+                        launch_hidden_headed_browser,
+                        terminate_browser_processes,
+                    )
+
+                    hidden_headed_launched = launch_hidden_headed_browser(
+                        co,
+                        reserved_port,
+                    )
+                    if not hidden_headed_launched:
+                        raise RuntimeError(
+                            "当前 macOS 浏览器不是可隐藏的 .app 结构，或隐藏启动条件未满足"
+                        )
+                except Exception as exc:
+                    terminate_browser_processes(data_dir)
+                    logger.error(
+                        "[browser] 隐藏有头 Chrome 启动失败，已拒绝弹出独立窗口 (profile_id=%s): %s",
+                        profile_id,
+                        exc,
+                    )
+                    raise RuntimeError(
+                        "macOS 桌面端无法在后台隐藏启动有头 Chrome；请确认已安装 Chrome for Testing "
+                        "并检查自动化权限，然后重试"
+                    ) from exc
 
             def _launch_sync():
                 created_page = WebPage(chromium_options=co)
@@ -2241,7 +2325,16 @@ class BrowserManager:
                     set_process_tree_oom_score_adj(launched_pid, CHROMIUM_OOM_SCORE_ADJ)
                 return created_page, launched_pid
 
-            page, launched_pid = await asyncio.to_thread(_launch_sync)
+            try:
+                page, launched_pid = await asyncio.to_thread(_launch_sync)
+            except Exception:
+                if hidden_headed_launched:
+                    from services.desktop_browser_launcher import (
+                        terminate_browser_processes,
+                    )
+
+                    terminate_browser_processes(data_dir)
+                raise
             if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
                 try:
                     await asyncio.to_thread(page.quit)

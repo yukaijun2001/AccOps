@@ -336,6 +336,13 @@ function registerUpdaterIpc(): void {
     }
     await shell.openExternal(url)
   })
+  ipcMain.handle('desktop-input:set-remote-capture', (event, active: unknown) => {
+    assertTrustedIpcSender(event)
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.setIgnoreMenuShortcuts(Boolean(active))
+    }
+    return { active: Boolean(active) }
+  })
 }
 
 function initializeUpdater(): void {

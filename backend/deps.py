@@ -15,6 +15,13 @@ from services.tag import TagService
 
 security = HTTPBearer()
 
+_INTERNAL_TOKEN_SCOPES = {"vnc", "browser_cdp"}
+
+
+def _is_access_token_payload(payload: dict) -> bool:
+    """普通登录令牌不能携带内部受作用域令牌的 scope。"""
+    return payload.get("scope") not in _INTERNAL_TOKEN_SCOPES
+
 
 class AppState:
     """应用运行时状态"""
@@ -64,7 +71,7 @@ def verify_token(
         raise HTTPException(status_code=401, detail="Token 已过期")
     except jwt.JWTError:
         raise HTTPException(status_code=401, detail="无效的 Token")
-    if payload.get("scope") == "vnc":
+    if not _is_access_token_payload(payload):
         raise HTTPException(status_code=401, detail="无效的 Token")
     return payload
 
@@ -82,7 +89,7 @@ def verify_ws_token(token: str) -> bool:
     """校验 WebSocket 连接的 Token (query param)"""
     try:
         payload = jwt.decode(token, config.SECRET_KEY, algorithms=[config.ALGORITHM])
-        return payload.get("scope") != "vnc"
+        return _is_access_token_payload(payload)
     except Exception:
         return False
 
@@ -124,3 +131,42 @@ def decode_vnc_token(token: str) -> dict | None:
 def verify_vnc_token(token: str) -> bool:
     """校验 noVNC WebSocket 专用 Token。"""
     return decode_vnc_token(token) is not None
+
+
+def create_browser_cdp_token(
+    expires_minutes: int = 5,
+    *,
+    profile_id: int,
+    viewer_id: str,
+) -> str:
+    """签发桌面端浏览器画面 WebSocket 的一次性短期令牌。"""
+    expire = datetime.now(UTC) + timedelta(minutes=max(1, expires_minutes))
+    payload = {
+        "sub": "browser_cdp",
+        "scope": "browser_cdp",
+        "profile_id": int(profile_id),
+        "viewer_id": str(viewer_id),
+        "exp": expire,
+    }
+    return jwt.encode(payload, config.SECRET_KEY, algorithm=config.ALGORITHM)
+
+
+def decode_browser_cdp_token(token: str) -> dict | None:
+    """校验并返回桌面浏览器画面专用 Token；其他令牌一律返回 None。"""
+    try:
+        payload = jwt.decode(token, config.SECRET_KEY, algorithms=[config.ALGORITHM])
+        if payload.get("scope") != "browser_cdp":
+            return None
+        profile_id = payload.get("profile_id")
+        viewer_id = payload.get("viewer_id")
+        if (
+            not isinstance(profile_id, int)
+            or isinstance(profile_id, bool)
+            or profile_id <= 0
+            or not isinstance(viewer_id, str)
+            or not viewer_id
+        ):
+            return None
+        return payload
+    except Exception:
+        return None

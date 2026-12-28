@@ -2,7 +2,7 @@
 import client, { API_PREFIX } from './client'
 import { config } from '@/config'
 
-export type VncSessionMode = 'docker' | 'native'
+export type VncSessionMode = 'docker' | 'native' | 'cdp'
 
 export interface VncStatus {
   available: boolean
@@ -22,13 +22,17 @@ export interface VncSessionResponse {
   expires_in: number
   focused: boolean
   profile_id: number | null
+  stream_url?: string
+  stream_token?: string
+  session_id?: string
+  protocol_version?: number
 }
 
 export function normalizeVncSessionMode(
   mode: VncSessionResponse['mode'],
   viewerUrl: string,
 ): VncSessionMode {
-  if (mode === 'native' || mode === 'docker') {
+  if (mode === 'native' || mode === 'docker' || mode === 'cdp') {
     return mode
   }
   // 兼容未返回 mode 的旧后端：旧协议始终返回 noVNC viewer_url。
@@ -48,6 +52,28 @@ export function resolveVncViewerUrl(
     return trimmed
   }
   const base = apiBaseUrl.trim().replace(/\/+$/, '')
+  if (!base) {
+    return trimmed
+  }
+  return trimmed.startsWith('/') ? `${base}${trimmed}` : `${base}/${trimmed}`
+}
+
+/** 只允许站内 WebSocket 相对路径或显式 ws/wss 地址，避免误把令牌发往其他协议。 */
+export function resolveVncStreamUrl(
+  streamUrl: string,
+  wsBaseUrl: string = config.wsBaseUrl,
+): string {
+  const trimmed = streamUrl.trim()
+  if (!trimmed) {
+    return ''
+  }
+  if (/^wss?:\/\//i.test(trimmed)) {
+    return trimmed
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    return ''
+  }
+  const base = wsBaseUrl.trim().replace(/\/+$/, '')
   if (!base) {
     return trimmed
   }

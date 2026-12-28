@@ -13,4 +13,9 @@ const updater = {
   },
 }
 
-contextBridge.exposeInMainWorld('accopsDesktop', { updater })
+const desktopInput = {
+  setRemoteInputCapture: (active) =>
+    ipcRenderer.invoke('desktop-input:set-remote-capture', Boolean(active)),
+}
+
+contextBridge.exposeInMainWorld('accopsDesktop', { updater, desktopInput })

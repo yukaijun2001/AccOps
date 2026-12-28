@@ -24,7 +24,7 @@ mac:
   entitlements: entitlements.mac.plist
   entitlementsInherit: entitlements.mac.plist
   extendInfo:
-    NSAppleEventsUsageDescription: AccOps 需要将自动化 Chrome 窗口带到前台，便于完成人工验证。
+    NSAppleEventsUsageDescription: AccOps 需要隐藏或切换到自动化 Chrome 验证窗口，便于在客户端内完成人工验证。
   icon: ../frontend/public/logo-512.png
   artifactName: AccOps-${version}-${arch}.${ext}
   target:

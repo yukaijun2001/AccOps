@@ -2,6 +2,7 @@
 import client, { API_PREFIX } from './client';
 
 export interface Settings {
+  desktop: boolean;
   debug_mode: boolean;
   headless_mode: boolean;
   default_sms_provider_id: string;

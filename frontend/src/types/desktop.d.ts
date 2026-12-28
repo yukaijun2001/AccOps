@@ -13,6 +13,9 @@ declare global {
           callback: (state: import('@/features/update/desktopUpdaterTypes').DesktopUpdateState) => void,
         ) => () => void;
       };
+      desktopInput?: {
+        setRemoteInputCapture: (active: boolean) => Promise<{ active: boolean }>;
+      };
     };
   }
 }
