@@ -14,6 +14,7 @@ import {
 } from '@/api/update';
 import {
   formatUpdateCheckTime,
+  getUpdateLockPhase,
   isUpdateOperationActive,
   isUpdateOperationFailed,
   shouldShowUpdate,
@@ -22,6 +23,7 @@ import {
   UPDATE_POLL_INTERVAL_MS,
 } from './updateNotice';
 import { getErrorMessage } from '@/utils/http';
+import UpdateLockOverlay from './UpdateLockOverlay';
 import './UpdateBanner.css';
 
 function readDismissedRevision(): string {
@@ -41,6 +43,7 @@ const UpdateBanner: React.FC = () => {
   const [dismissedSha, setDismissedSha] = useState(readDismissedRevision);
   const aliveRef = useRef(true);
   const lastRefreshAtRef = useRef(0);
+  const startingUpdateRef = useRef(false);
 
   const refresh = useCallback(async (force: boolean) => {
     const now = Date.now();
@@ -154,8 +157,10 @@ const UpdateBanner: React.FC = () => {
 
   const operationActive = isUpdateOperationActive(operation);
   const operationFailed = isUpdateOperationFailed(operation);
+  const lockPhase = getUpdateLockPhase(operation);
+  const pageLocked = lockPhase !== null;
   if (
-    !operationActive
+    !pageLocked
     && !operationFailed
     && !shouldShowUpdate(status, dismissedSha)
   ) {
@@ -163,9 +168,10 @@ const UpdateBanner: React.FC = () => {
   }
 
   const handleStartUpdate = async () => {
-    if (startingUpdate || operationActive) {
+    if (startingUpdateRef.current || pageLocked) {
       return;
     }
+    startingUpdateRef.current = true;
     setStartingUpdate(true);
     try {
       const response = await startUpdate();
@@ -174,15 +180,26 @@ const UpdateBanner: React.FC = () => {
         message.info('已提交强制更新，正在停止当前任务');
       }
     } catch (error: unknown) {
+      try {
+        const current = await getUpdateOperation();
+        if (isUpdateOperationActive(current.data)) {
+          setOperation(current.data);
+          message.info('更新请求已提交，页面已锁定');
+          return;
+        }
+      } catch {
+        // 无法读取状态时按启动失败处理，避免误锁页面。
+      }
       message.error(getErrorMessage(error, '启动更新失败'));
       void refresh(true);
     } finally {
+      startingUpdateRef.current = false;
       setStartingUpdate(false);
     }
   };
 
   const handleDismiss = () => {
-    if (operationActive) {
+    if (pageLocked) {
       return;
     }
     const latestSha = status?.latest_sha || operation?.target_sha || '';
@@ -211,87 +228,97 @@ const UpdateBanner: React.FC = () => {
       : '强制更新会立即停止当前任务、同步 GitHub 最新源码并重建容器，保留数据库、账号和浏览器数据。';
 
   return (
-    <section
-      className={`update-banner${operationFailed ? ' update-banner--failed' : ''}`}
-      role="status"
-      aria-live="polite"
-      style={{
-        background: operationFailed ? token.colorErrorBg : token.colorInfoBg,
-        borderColor: operationFailed ? token.colorErrorBorder : token.colorInfoBorder,
-      }}
-    >
-      {operationActive ? (
-        <LoadingOutlined
-          spin
-          className="update-banner__icon update-banner__icon--spinning"
-          style={{ color: token.colorInfo }}
-          aria-hidden="true"
-        />
-      ) : (
-        <CloudDownloadOutlined
-          className="update-banner__icon"
-          style={{ color: operationFailed ? token.colorError : token.colorInfo }}
-          aria-hidden="true"
+    <>
+      <section
+        className={`update-banner${operationFailed ? ' update-banner--failed' : ''}`}
+        role="status"
+        aria-live="polite"
+        style={{
+          background: operationFailed ? token.colorErrorBg : token.colorInfoBg,
+          borderColor: operationFailed ? token.colorErrorBorder : token.colorInfoBorder,
+        }}
+      >
+        {operationActive ? (
+          <LoadingOutlined
+            spin
+            className="update-banner__icon update-banner__icon--spinning"
+            style={{ color: token.colorInfo }}
+            aria-hidden="true"
+          />
+        ) : (
+          <CloudDownloadOutlined
+            className="update-banner__icon"
+            style={{ color: operationFailed ? token.colorError : token.colorInfo }}
+            aria-hidden="true"
+          />
+        )}
+        <div className="update-banner__body">
+          <div className="update-banner__title">
+            <strong>{operationActive ? '正在更新 AccOps' : operationFailed ? 'AccOps 更新失败' : '发现 AccOps 新版本'}</strong>
+            <span className="update-banner__revisions">
+              当前部署 <code>{shortRevision(deployedSha)}</code>
+              <span aria-hidden="true"> → </span>
+              GitHub {branch} <code>{shortRevision(latestSha)}</code>
+            </span>
+          </div>
+          <div
+            className="update-banner__description"
+            style={{ color: operationFailed ? token.colorErrorText : token.colorTextSecondary }}
+          >
+            {description}
+          </div>
+          {checkedAt && !operationActive && !operationFailed && (
+            <div className="update-banner__command" style={{ color: token.colorTextTertiary }}>
+              最近检查 {checkedAt}
+            </div>
+          )}
+        </div>
+        <div className="update-banner__actions">
+          <Button
+            className="update-banner__start"
+            aria-busy={startingUpdate || operationActive}
+            type="primary"
+            size="small"
+            danger={operationFailed}
+            loading={startingUpdate || operationActive}
+            disabled={startingUpdate || pageLocked}
+            icon={!operationActive ? <CloudDownloadOutlined /> : undefined}
+            onClick={() => void handleStartUpdate()}
+          >
+            {startingUpdate
+              ? '正在提交…'
+              : operationActive
+                ? '正在更新…'
+                : operationFailed
+                  ? '重试强制更新'
+                  : '强制更新'}
+          </Button>
+          <Tooltip
+            title={operationActive
+              ? '更新进行中，完成后页面会自动刷新'
+              : '同一版本不再提示；GitHub 出现新提交后会再次显示'}
+          >
+            <Button
+              type="text"
+              size="small"
+              icon={<CloseOutlined />}
+              onClick={handleDismiss}
+              disabled={startingUpdate || pageLocked}
+            >
+              本次忽略
+            </Button>
+          </Tooltip>
+        </div>
+      </section>
+      {lockPhase && operation && (
+        <UpdateLockOverlay
+          status={lockPhase}
+          branch={branch}
+          deployedSha={deployedSha}
+          targetSha={latestSha}
         />
       )}
-      <div className="update-banner__body">
-        <div className="update-banner__title">
-          <strong>{operationActive ? '正在更新 AccOps' : operationFailed ? 'AccOps 更新失败' : '发现 AccOps 新版本'}</strong>
-          <span className="update-banner__revisions">
-            当前部署 <code>{shortRevision(deployedSha)}</code>
-            <span aria-hidden="true"> → </span>
-            GitHub {branch} <code>{shortRevision(latestSha)}</code>
-          </span>
-        </div>
-        <div
-          className="update-banner__description"
-          style={{ color: operationFailed ? token.colorErrorText : token.colorTextSecondary }}
-        >
-          {description}
-        </div>
-        {checkedAt && !operationActive && !operationFailed && (
-          <div className="update-banner__command" style={{ color: token.colorTextTertiary }}>
-            最近检查 {checkedAt}
-          </div>
-        )}
-      </div>
-      <div className="update-banner__actions">
-        <Button
-          className="update-banner__start"
-          aria-busy={startingUpdate || operationActive}
-          type="primary"
-          size="small"
-          danger={operationFailed}
-          loading={startingUpdate || operationActive}
-          disabled={operationActive}
-          icon={!operationActive ? <CloudDownloadOutlined /> : undefined}
-          onClick={() => void handleStartUpdate()}
-        >
-          {startingUpdate
-            ? '正在提交…'
-            : operationActive
-              ? '正在更新…'
-              : operationFailed
-                ? '重试强制更新'
-                : '强制更新'}
-        </Button>
-        <Tooltip
-          title={operationActive
-            ? '更新进行中，完成后页面会自动刷新'
-            : '同一版本不再提示；GitHub 出现新提交后会再次显示'}
-        >
-          <Button
-            type="text"
-            size="small"
-            icon={<CloseOutlined />}
-            onClick={handleDismiss}
-            disabled={startingUpdate || operationActive}
-          >
-            本次忽略
-          </Button>
-        </Tooltip>
-      </div>
-    </section>
+    </>
   );
 };
 

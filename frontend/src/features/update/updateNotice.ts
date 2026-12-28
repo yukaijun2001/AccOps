@@ -32,6 +32,18 @@ export function isUpdateOperationFailed(
   return operation?.status === 'failed';
 }
 
+export type UpdateLockPhase = 'queued' | 'running' | 'completed';
+
+export function getUpdateLockPhase(
+  operation: UpdateOperation | null | undefined,
+): UpdateLockPhase | null {
+  const status = operation?.status;
+  if (status === 'queued' || status === 'running' || status === 'completed') {
+    return status;
+  }
+  return null;
+}
+
 export function formatUpdateCheckTime(value: string): string {
   if (!value) {
     return '';

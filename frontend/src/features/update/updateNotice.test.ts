@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { UpdateOperation, UpdateStatus } from '@/api/update'
 import {
   formatUpdateCheckTime,
+  getUpdateLockPhase,
   isUpdateOperationActive,
   isUpdateOperationFailed,
   shouldShowUpdate,
@@ -60,5 +61,25 @@ describe('update notice', () => {
     expect(isUpdateOperationActive({ ...operation, status: 'completed' })).toBe(false)
     expect(isUpdateOperationFailed({ ...operation, status: 'failed' })).toBe(true)
     expect(isUpdateOperationActive(null)).toBe(false)
+  })
+
+  it('locks the page for active and completed operations, and unlocks failures', () => {
+    const base: UpdateOperation = {
+      active: true,
+      status: 'queued',
+      phase: 'waiting',
+      request_id: 'b'.repeat(32),
+      target_sha: updateStatus.latest_sha,
+      deployed_sha: updateStatus.deployed_sha,
+      message: '等待执行',
+      updated_at: '2026-12-25T08:00:00Z',
+    }
+
+    expect(getUpdateLockPhase(base)).toBe('queued')
+    expect(getUpdateLockPhase({ ...base, status: 'running', phase: 'applying' })).toBe('running')
+    expect(getUpdateLockPhase({ ...base, active: false, status: 'completed', phase: 'completed' })).toBe('completed')
+    expect(getUpdateLockPhase({ ...base, active: false, status: 'failed', phase: 'failed' })).toBeNull()
+    expect(getUpdateLockPhase({ ...base, active: false, status: 'idle', phase: 'idle' })).toBeNull()
+    expect(getUpdateLockPhase(null)).toBeNull()
   })
 })
