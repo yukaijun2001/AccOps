@@ -14,6 +14,7 @@ import { useOnboarding } from '@/features/onboarding/onboardingContext';
 import { OnboardingDrawer } from '@/features/onboarding/OnboardingDrawer';
 import { OnboardingTour } from '@/features/onboarding/OnboardingTour';
 import UpdateBanner from '@/features/update/UpdateBanner';
+import DesktopUpdateBanner from '@/features/update/DesktopUpdateBanner';
 import { pages } from './pages';
 import './MainLayout.css';
 
@@ -202,7 +203,7 @@ function MainLayoutShell({ onLogout, collapsed, onToggle, onOpenRemoteDesktop }:
           </div>
         </Header>
         <Content ref={content} className="content-wrapper" aria-label={current.title}>
-          <UpdateBanner />
+          {window.accopsDesktop?.updater ? <DesktopUpdateBanner /> : <UpdateBanner />}
           <div className="site-layout-content" key={current.key}>
             <ErrorBoundary><Outlet /></ErrorBoundary>
           </div>

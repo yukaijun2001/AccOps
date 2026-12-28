@@ -10,6 +10,7 @@ BACKEND = ROOT / "backend"
 datas = [
     (str(BACKEND / "alembic.ini"), "."),
     (str(BACKEND / "alembic"), "alembic"),
+    (str(ROOT / "VERSION"), "."),
 ]
 binaries = []
 hiddenimports = [

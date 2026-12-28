@@ -14,6 +14,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -1683,6 +1684,59 @@ class BrowserManager:
         logger.info(f"[browser] is_running 探测到僵尸 instance, 已清理: profile_id={profile_id}")
         return False
 
+    @staticmethod
+    def _macos_frontmost_pid() -> int | None:
+        """读取 macOS 真正的前台应用 PID；不依赖 Linux 的 xdotool。"""
+        script = (
+            'ObjC.import("AppKit");'
+            'var app=$.NSWorkspace.sharedWorkspace.frontmostApplication;'
+            'JSON.stringify({pid:Number(app.processIdentifier)});'
+        )
+        try:
+            result = subprocess.run(
+                ["osascript", "-l", "JavaScript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if result.returncode != 0:
+                return None
+            payload = json.loads(result.stdout.strip() or "{}")
+            value = payload.get("pid")
+            return int(value) if isinstance(value, (int, float)) and value > 0 else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    @staticmethod
+    def _macos_activate_pid(pid: int) -> bool:
+        """按 PID 激活 macOS 应用，并用 NSWorkspace 校验前台应用确实是目标。"""
+        if pid <= 0:
+            return False
+        script = (
+            'ObjC.import("AppKit");'
+            f'var pid={int(pid)};'
+            'var target=$.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);'
+            'if (!target) { JSON.stringify({ok:false,frontmost:-1}); } '
+            'else { var ok=target.activateWithOptions(3); delay(0.15);'
+            'var front=$.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;'
+            'JSON.stringify({ok:Boolean(ok),frontmost:Number(front)}); }'
+        )
+        try:
+            result = subprocess.run(
+                ["osascript", "-l", "JavaScript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if result.returncode != 0:
+                return False
+            payload = json.loads(result.stdout.strip() or "{}")
+            return bool(payload.get("ok")) and int(payload.get("frontmost", -1)) == int(pid)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+
     def get_running_ids(self) -> list[int]:
         self.prune_dead_instances()
         with self._state_lock:
@@ -2265,17 +2319,26 @@ class BrowserManager:
                 logger.debug("扫描认证弹窗 tab 失败 (profile_id=%s): %s", profile_id, exc)
 
         focused = False
+        pid = self._instance_pid(instance)
+        macos = sys.platform == "darwin"
+        already_frontmost = False
+        if macos and pid and only_if_needed:
+            already_frontmost = self._macos_frontmost_pid() == pid
+            if already_frontmost:
+                focused = True
         # keeper 模式下认证弹窗已存在时只置顶弹窗，避免每个复核周期先切回主窗口
         # 再切回弹窗造成画面闪烁；首次打开仍按“主窗口 -> 认证弹窗”完整置顶。
-        if auth_popup_tab is None or not only_if_needed:
+        if (
+            (auth_popup_tab is None or not only_if_needed)
+            and not (macos and pid and already_frontmost)
+        ):
             try:
                 page.run_cdp("Page.bringToFront")
                 focused = True
             except Exception as exc:
                 logger.debug("CDP Page.bringToFront 失败 (profile_id=%s): %s", profile_id, exc)
 
-        pid = self._instance_pid(instance)
-        if pid and shutil.which("xdotool"):
+        if pid and not macos and shutil.which("xdotool"):
             try:
                 res = subprocess.run(
                     ["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
@@ -2335,6 +2398,14 @@ class BrowserManager:
                 focused = True
             except Exception as exc:
                 logger.debug("置顶认证弹窗失败 (profile_id=%s): %s", profile_id, exc)
+
+        if pid and macos:
+            if already_frontmost and only_if_needed:
+                focused = True
+            else:
+                # CDP 只能切换 Chrome 内部 tab；macOS 真正的前台应用必须用
+                # NSRunningApplication 激活并按 PID 复核，失败时不能谎报成功。
+                focused = self._macos_activate_pid(pid)
 
         return focused
 

@@ -11,6 +11,8 @@
   - `~/Library/Application Support/AccOps/logs`
 - FastAPI 与 PostgreSQL 都由桌面主进程托管，只监听 `127.0.0.1`，端口每次启动动态分配。
 - 自动化使用应用内置的 Chrome for Testing；人工验证时直接显示本机浏览器窗口，AccOps 界面提供“聚焦验证浏览器”入口，不依赖 Linux noVNC/Xvfb。
+- FastAPI 或 PostgreSQL 意外退出、或本机健康检查连续失败时，主进程会自动重启整套 sidecar，并把窗口重新绑定到新端口。
+- 应用内支持检查并下载 GitHub Release 更新；下载完成后可在界面中“重启并安装”，失败时提供手动下载入口。
 - 关闭主窗口后应用继续驻留；使用 `⌘Q`、菜单“退出 AccOps”会先停止浏览器、后端与 PostgreSQL。
 - 现有 Docker/网页部署继续保留，与桌面客户端相互独立。
 
@@ -45,7 +47,7 @@ pnpm run dist
 2. PyInstaller FastAPI sidecar；
 3. PostgreSQL 17 sidecar；
 4. Chrome for Testing（锁定的版本见 `chromium.lock.json`）；
-5. `release/AccOps-<version>-arm64.dmg`。
+5. `release/AccOps-<version>-arm64.dmg`、自动更新所需的 `.zip`、`.blockmap` 与 `latest-mac.yml`。
 
 首次构建会下载 PostgreSQL 与 Chrome 运行组件，耗时与产物体积都较大。
 
@@ -65,7 +67,9 @@ ACCOPS_DESKTOP_DATA_DIR="$TMP_DATA" \
 
 没有 Apple Developer ID 证书时，`electron-builder` 会生成未签名的本地 `.app/.dmg`。这类产物可在本机构建后运行，但通过浏览器下载或传给其他设备时会触发 Gatekeeper；正式分发前必须配置 Developer ID Application 签名、Hardened Runtime 与 Apple 公证。
 
-桌面版不会调用根目录的 `update.sh`、Git、Docker 或 LaunchAgent。现有网页部署的“强制更新”接口在桌面模式下会拒绝请求；桌面版的签名更新源属于后续发布阶段。
+桌面版不会调用根目录的 `update.sh`、Git、Docker 或 LaunchAgent。现有网页部署的“强制更新”接口在桌面模式下会拒绝请求；桌面版通过 `electron-updater` 读取 GitHub Release 的 `latest-mac.yml` 检查更新。正式发布使用 `pnpm run dist:publish`（需要 `GH_TOKEN`），应用包只保存仓库名，不会写入发布令牌。
+
+未签名构建仍可检查、下载更新和使用 Release 回退入口，但 Squirrel.Mac 的原位安装能力受签名限制；配置 Developer ID 签名与公证后，需要再做一次跨版本升级验证。
 
 ## 数据边界
 

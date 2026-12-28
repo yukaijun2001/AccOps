@@ -124,6 +124,8 @@ pnpm run dist
 
 产物位于 `desktop/release/AccOps-<version>-arm64.dmg`（当前第一版支持 Apple Silicon）。账号、数据库、浏览器资料和日志保存在 `~/Library/Application Support/AccOps`。构建、冒烟测试、签名限制与数据边界详见 [desktop/README.md](desktop/README.md)，实现计划见 [PLANS.md](PLANS.md)。
 
+桌面版安装后可在应用内检查、下载并安装 GitHub Release 更新；正式发布执行 `pnpm run dist:publish`，未签名构建会自动回退到 Release 手动下载入口。
+
 ### Docker Compose 手动运维（可选）
 
 宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。启动脚本会先在本地代码干净且联网时**自动 `git pull --ff-only` 同步仓库最新版本**（本地有未提交修改或离线时自动跳过，也可通过 `ACCOPS_AUTO_UPDATE=0` 禁用），随后检测当前设备的 **curl、Git、Docker、Docker Compose v2 (≥ 2.20)、Docker Buildx 与 Docker 服务运行状态**，缺少什么就自动下载并补齐，最后构建镜像并无损启动服务：

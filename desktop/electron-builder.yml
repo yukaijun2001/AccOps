@@ -16,18 +16,29 @@ extraResources:
 files:
   - dist/**/*
   - package.json
+  - preload.cjs
 mac:
   category: public.app-category.productivity
-  target:
-    - target: dmg
-      arch:
-        - arm64
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: entitlements.mac.plist
   entitlementsInherit: entitlements.mac.plist
+  extendInfo:
+    NSAppleEventsUsageDescription: AccOps 需要将自动化 Chrome 窗口带到前台，便于完成人工验证。
   icon: ../frontend/public/logo-512.png
   artifactName: AccOps-${version}-${arch}.${ext}
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+publish:
+  provider: github
+  owner: ${env.ACCOPS_GITHUB_OWNER}
+  repo: AccOps
+  releaseType: release
 dmg:
   title: AccOps ${version}
   sign: false

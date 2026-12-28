@@ -1,6 +1,7 @@
 """应用工厂 - FastAPI 应用 (RPC 版)"""
 
 import os
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -32,6 +33,25 @@ from routers import (
 )
 
 
+def _app_version() -> str:
+    """优先使用桌面主进程注入的版本，Web/源码运行则读取仓库 VERSION。"""
+    configured = os.environ.get("ACCOPS_APP_VERSION", "").strip()
+    if configured:
+        return configured[:64]
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(getattr(sys, "_MEIPASS", "")) / "VERSION")
+    candidates.append(Path(__file__).resolve().parents[1] / "VERSION")
+    for candidate in candidates:
+        try:
+            value = candidate.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if value:
+            return value[:64]
+    return "0.0.0"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from services.automation.device_signout_batch import device_signout_batch_manager
@@ -55,7 +75,7 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="谷歌账号管理器 (RPC)", version="0.5.0", lifespan=lifespan)
+    app = FastAPI(title="谷歌账号管理器 (RPC)", version=_app_version(), lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,

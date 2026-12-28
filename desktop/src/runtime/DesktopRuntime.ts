@@ -28,6 +28,12 @@ export interface RuntimeLogger {
   error: (message: string, error?: unknown) => void
 }
 
+export type RuntimeComponent = 'backend' | 'postgres'
+
+export interface RuntimeHooks {
+  onUnexpectedExit?: (component: RuntimeComponent, detail: string) => void
+}
+
 const defaultLogger: RuntimeLogger = {
   info: (message) => console.log(`[desktop] ${message}`),
   error: (message, error) => console.error(`[desktop] ${message}`, error ?? ''),
@@ -122,6 +128,7 @@ async function waitForGroupExit(pid: number, timeoutMs: number): Promise<boolean
 export class DesktopRuntime {
   private readonly config: DesktopRuntimeConfig
   private readonly logger: RuntimeLogger
+  private readonly hooks: RuntimeHooks
   private readonly recentLogs: string[] = []
   private backend: ChildProcess | null = null
   private backendLogStream: Writable | null = null
@@ -131,11 +138,17 @@ export class DesktopRuntime {
   private running = false
   private stopping = false
   private stopPromise: Promise<void> | null = null
+  private restartPromise: Promise<string> | null = null
   private postgresSocketDir: string | null = null
 
-  constructor(config: DesktopRuntimeConfig, logger: RuntimeLogger = defaultLogger) {
+  constructor(
+    config: DesktopRuntimeConfig,
+    logger: RuntimeLogger = defaultLogger,
+    hooks: RuntimeHooks = {},
+  ) {
     this.config = config
     this.logger = logger
+    this.hooks = hooks
   }
 
   get url(): string {
@@ -191,6 +204,15 @@ export class DesktopRuntime {
       onError: (error) => {
         this.rememberLog(`[postgres:error] ${String(error)}`)
         this.logger.error('PostgreSQL 输出错误', error)
+      },
+      onUnexpectedExit: (info) => {
+        if (this.stopping) {
+          return
+        }
+        const detail = `PostgreSQL 意外退出（code=${String(info.code)}, signal=${String(info.signal)}）`
+        this.rememberLog(`[postgres:exit] ${detail}`)
+        this.logger.error(detail)
+        this.hooks.onUnexpectedExit?.('postgres', detail)
       },
     })
     this.postgres = postgres
@@ -260,16 +282,20 @@ export class DesktopRuntime {
     }
     if (child.stdout) consume(child.stdout, '')
     if (child.stderr) consume(child.stderr, '[stderr] ')
-    child.once('error', (error) => {
+    child.on('error', (error) => {
       this.backendExitCode = -1
       this.rememberLog(`[backend:error] ${error.message}`)
-      this.logger.error('后端进程启动失败', error)
+      this.logger.error('后端进程发生错误', error)
     })
     child.once('exit', (code, signal) => {
       this.backendExitCode = code ?? (signal ? -1 : 0)
       this.rememberLog(`[backend:exit] code=${String(code)} signal=${String(signal)}`)
       if (!this.stopping && this.running) {
         this.logger.error(`后端进程意外退出：code=${String(code)} signal=${String(signal)}`)
+        this.hooks.onUnexpectedExit?.(
+          'backend',
+          `FastAPI 意外退出（code=${String(code)}, signal=${String(signal)}）`,
+        )
       }
     })
   }
@@ -328,6 +354,19 @@ export class DesktopRuntime {
       await this.stop().catch(() => undefined)
       throw error
     }
+  }
+
+  async restart(): Promise<string> {
+    if (this.restartPromise) {
+      return this.restartPromise
+    }
+    this.restartPromise = (async () => {
+      await this.stop()
+      return this.start()
+    })().finally(() => {
+      this.restartPromise = null
+    })
+    return this.restartPromise
   }
 
   async stop(): Promise<void> {

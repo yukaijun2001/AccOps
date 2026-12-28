@@ -11,24 +11,27 @@
     "build": "tsc -p tsconfig.json",
     "dev": "pnpm run build && electron .",
     "test": "pnpm run build && node --test dist/runtime/*.test.js",
+    "version:check": "node scripts/check-versions.mjs",
     "build:backend": "bash scripts/build-backend.sh",
     "build:frontend": "pnpm --dir ../frontend run build",
     "build:chromium": "node scripts/build-chromium.mjs",
     "build:postgres": "node scripts/build-postgres.mjs",
-    "prepare:runtime": "pnpm run build:frontend && pnpm run build:backend && pnpm run build:chromium && pnpm run build:postgres",
-    "dist": "pnpm run prepare:runtime && pnpm run build && electron-builder --mac dmg --arm64",
-    "dist:dir": "pnpm run prepare:runtime && pnpm run build && electron-builder --mac dir --arm64"
+    "prepare:runtime": "pnpm run version:check && pnpm run build:frontend && pnpm run build:backend && pnpm run build:chromium && pnpm run build:postgres",
+    "dist": "pnpm run prepare:runtime && pnpm run build && node scripts/package.mjs --mac dmg zip --arm64 --publish never",
+    "dist:publish": "pnpm run prepare:runtime && pnpm run build && node scripts/package.mjs --mac dmg zip --arm64 --publish always",
+    "dist:dir": "pnpm run prepare:runtime && pnpm run build && node scripts/package.mjs --mac dir --arm64 --publish never"
   },
   "dependencies": {
+    "electron-updater": "6.8.11",
     "pg": "8.23.1"
   },
   "devDependencies": {
     "@puppeteer/browsers": "3.3.3",
     "@types/node": "^24.10.1",
     "@types/pg": "8.23.1",
-    "embedded-postgres": "17.9.0-beta.17",
     "electron": "45.8.2",
     "electron-builder": "26.18.0",
+    "embedded-postgres": "17.9.0-beta.17",
     "typescript": "~5.9.3"
   }
 }

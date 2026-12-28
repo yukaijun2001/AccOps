@@ -5,9 +5,11 @@ import {
   app,
   BrowserWindow,
   dialog,
+  ipcMain,
   Menu,
   session,
   shell,
+  type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron'
 
@@ -17,6 +19,7 @@ import {
 } from './runtime/config.js'
 import { DesktopRuntime } from './runtime/DesktopRuntime.js'
 import { ensurePrivateDirectory } from './runtime/files.js'
+import { DesktopUpdater, type DesktopUpdateState } from './updater.js'
 
 const APP_NAME = 'AccOps'
 const SMOKE_TEST = process.argv.includes('--smoke-test')
@@ -27,6 +30,12 @@ let runtime: DesktopRuntime | null = null
 let quitting = false
 let shutdownStarted = false
 let shutdownComplete = false
+let installInProgress = false
+let updater: DesktopUpdater | null = null
+let trustedOrigin = ''
+let recoveryPromise: Promise<void> | null = null
+let healthTimer: NodeJS.Timeout | null = null
+let healthFailureCount = 0
 
 function resolveDataDir(): string {
   const override = process.env.ACCOPS_DESKTOP_DATA_DIR?.trim()
@@ -42,7 +51,7 @@ function prepareApplicationPaths(): void {
   app.setPath('userData', ELECTRON_DATA_DIR)
 }
 
-function splashHtml(): string {
+function splashHtml(message = '正在启动本机服务与私有数据库…'): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -69,7 +78,7 @@ function splashHtml(): string {
   <main>
     <div class="mark">A</div>
     <h1>${APP_NAME}</h1>
-    <p>正在启动本机服务与私有数据库…</p>
+    <p>${message}</p>
     <div class="bar"></div>
   </main>
 </body>
@@ -82,6 +91,14 @@ function setupApplicationMenu(): void {
       label: APP_NAME,
       submenu: [
         { role: 'about', label: `关于 ${APP_NAME}` },
+        {
+          label: '检查更新…',
+          click: () => {
+            if (updater) {
+              void updater.check()
+            }
+          },
+        },
         { type: 'separator' },
         { role: 'services', label: '服务' },
         { type: 'separator' },
@@ -117,7 +134,10 @@ function setupApplicationMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
-function createSplashWindow(): void {
+function createSplashWindow(message?: string): void {
+  if (splashWindow && !splashWindow.isDestroyed()) {
+    splashWindow.close()
+  }
   splashWindow = new BrowserWindow({
     width: 460,
     height: 320,
@@ -137,7 +157,7 @@ function createSplashWindow(): void {
   splashWindow.on('closed', () => {
     splashWindow = null
   })
-  void splashWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(splashHtml())}`)
+  void splashWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(splashHtml(message))}`)
 }
 
 function configureSessionSecurity(allowedOrigin: string): void {
@@ -157,6 +177,7 @@ function configureSessionSecurity(allowedOrigin: string): void {
 
 async function createMainWindow(appUrl: string, visible = true): Promise<BrowserWindow> {
   const allowedOrigin = new URL(appUrl).origin
+  trustedOrigin = allowedOrigin
   configureSessionSecurity(allowedOrigin)
 
   const window = new BrowserWindow({
@@ -168,6 +189,7 @@ async function createMainWindow(appUrl: string, visible = true): Promise<Browser
     title: APP_NAME,
     backgroundColor: '#111214',
     webPreferences: {
+      preload: path.join(app.getAppPath(), 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -265,6 +287,213 @@ async function showStartupError(error: unknown): Promise<void> {
   })
 }
 
+function currentUpdaterState(): DesktopUpdateState {
+  return updater?.getState() ?? {
+    status: 'disabled',
+    currentVersion: app.getVersion(),
+    availableVersion: '',
+    percent: 0,
+    message: '桌面更新组件尚未初始化。',
+    canInstall: false,
+    isPackaged: app.isPackaged,
+    releaseUrl: '',
+  }
+}
+
+function assertTrustedIpcSender(event: IpcMainInvokeEvent): void {
+  const senderUrl = event.senderFrame?.url || event.sender.getURL()
+  try {
+    if (!trustedOrigin || new URL(senderUrl).origin !== trustedOrigin) {
+      throw new Error('拒绝来自非应用页面的桌面更新请求')
+    }
+  } catch {
+    throw new Error('拒绝来自非应用页面的桌面更新请求')
+  }
+}
+
+function registerUpdaterIpc(): void {
+  ipcMain.handle('desktop-updater:get-state', (event) => {
+    assertTrustedIpcSender(event)
+    return currentUpdaterState()
+  })
+  ipcMain.handle('desktop-updater:check', async (event) => {
+    assertTrustedIpcSender(event)
+    return updater ? updater.check() : currentUpdaterState()
+  })
+  ipcMain.handle('desktop-updater:download', async (event) => {
+    assertTrustedIpcSender(event)
+    return updater ? updater.download() : currentUpdaterState()
+  })
+  ipcMain.handle('desktop-updater:install', async (event) => {
+    assertTrustedIpcSender(event)
+    return updater ? updater.install() : currentUpdaterState()
+  })
+  ipcMain.handle('desktop-updater:open-release', async (event) => {
+    assertTrustedIpcSender(event)
+    const url = currentUpdaterState().releaseUrl
+    if (!url.startsWith('https://github.com/')) {
+      throw new Error('当前没有可打开的 GitHub Release 地址')
+    }
+    await shell.openExternal(url)
+  })
+}
+
+function initializeUpdater(): void {
+  if (SMOKE_TEST || updater) {
+    return
+  }
+  updater = new DesktopUpdater({
+    currentVersion: app.getVersion(),
+    isPackaged: app.isPackaged,
+    resourcesPath: app.isPackaged
+      ? process.resourcesPath
+      : path.join(app.getAppPath(), 'build'),
+    enabled: app.isPackaged && !SMOKE_TEST,
+    onBeforeInstall: prepareForUpdateInstall,
+    onStateChange: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('desktop-updater:state', state)
+      }
+      if (state.status === 'error' && installInProgress) {
+        installInProgress = false
+        quitting = false
+        shutdownStarted = false
+        shutdownComplete = false
+        scheduleRecovery('桌面更新安装失败，已回退到当前版本')
+      }
+    },
+  })
+}
+
+async function prepareForUpdateInstall(): Promise<void> {
+  if (installInProgress) {
+    return
+  }
+  installInProgress = true
+  quitting = true
+  shutdownStarted = true
+  await runtime?.stop()
+  shutdownComplete = true
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * sidecar 异常退出或连续健康检查失败时，串行重启整套本机服务。
+ * 新实例会拿到新的 loopback 端口，因此窗口需要重新绑定到新 URL。
+ */
+function scheduleRecovery(reason: string): void {
+  if (quitting || SMOKE_TEST || installInProgress || recoveryPromise) {
+    return
+  }
+  recoveryPromise = recoverRuntime(reason).finally(() => {
+    recoveryPromise = null
+  })
+}
+
+async function recoverRuntime(reason: string): Promise<void> {
+  const hadWindow = Boolean(mainWindow && !mainWindow.isDestroyed())
+  console.error(`[desktop] 本机服务异常，开始自动恢复：${reason}`)
+  healthFailureCount = 0
+  if (hadWindow) {
+    mainWindow?.destroy()
+    mainWindow = null
+    createSplashWindow('本机服务异常，正在自动恢复…')
+  }
+
+  while (!quitting && runtime) {
+    let lastError: unknown = null
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (quitting || !runtime) {
+        return
+      }
+      try {
+        const url = await runtime.restart()
+        if (quitting) {
+          await runtime.stop().catch(() => undefined)
+          return
+        }
+        trustedOrigin = new URL(url).origin
+        if (hadWindow) {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.destroy()
+          }
+          await createMainWindow(url)
+        } else {
+          splashWindow?.close()
+        }
+        healthFailureCount = 0
+        console.log(`[desktop] 本机服务已恢复：${url}`)
+        return
+      } catch (error) {
+        lastError = error
+        console.error(`[desktop] 自动恢复第 ${attempt} 次失败`, error)
+        if (attempt < 3) {
+          await delay(1000 * attempt)
+        }
+      }
+    }
+
+    if (quitting) {
+      return
+    }
+    splashWindow?.close()
+    const choice = await dialog.showMessageBox({
+      type: 'error',
+      title: `${APP_NAME} 服务异常`,
+      message: '本机服务连续恢复失败',
+      detail: [
+        `原因：${reason}`,
+        lastError instanceof Error ? lastError.message : String(lastError ?? '未知错误'),
+        `日志目录：${path.join(resolveDataDir(), 'logs')}`,
+      ].join('\n'),
+      buttons: ['重试', '退出'],
+      defaultId: 0,
+      cancelId: 1,
+    })
+    if (choice.response === 0) {
+      continue
+    }
+    quitting = true
+    await runtime?.stop().catch(() => undefined)
+    app.exit(1)
+    return
+  }
+}
+
+function startHealthWatchdog(): void {
+  if (SMOKE_TEST || healthTimer) {
+    return
+  }
+  healthTimer = setInterval(() => {
+    if (quitting || installInProgress || recoveryPromise || !runtime?.isRunning || !runtime.url) {
+      return
+    }
+    void (async () => {
+      try {
+        const response = await fetch(`${runtime?.url}/api/v1/environment/status`, {
+          signal: AbortSignal.timeout(2500),
+        })
+        const payload = await response.json() as { ready?: boolean }
+        if (!response.ok || payload.ready !== true) {
+          throw new Error(`健康检查返回 HTTP ${response.status}`)
+        }
+        healthFailureCount = 0
+      } catch (error) {
+        healthFailureCount += 1
+        console.warn(`[desktop] 本机服务健康检查失败（${healthFailureCount}/3）`, error)
+        if (healthFailureCount >= 3) {
+          healthFailureCount = 0
+          scheduleRecovery('本机服务健康检查连续失败')
+        }
+      }
+    })()
+  }, 3000)
+  healthTimer.unref?.()
+}
+
 function installLifecycle(): void {
   app.on('activate', () => {
     if (mainWindow) {
@@ -286,6 +515,11 @@ function installLifecycle(): void {
     }
     shutdownStarted = true
     quitting = true
+    if (healthTimer) {
+      clearInterval(healthTimer)
+      healthTimer = null
+    }
+    updater?.stop()
     void runtime.stop().finally(() => {
       shutdownComplete = true
       quitting = false
@@ -296,6 +530,7 @@ function installLifecycle(): void {
 
 async function boot(): Promise<void> {
   const dataDir = DESKTOP_DATA_DIR
+  process.env.ACCOPS_APP_VERSION = app.getVersion()
 
   const config = resolveDesktopRuntimeConfig({
     packaged: app.isPackaged,
@@ -306,7 +541,11 @@ async function boot(): Promise<void> {
     dataDir,
     env: process.env,
   })
-  runtime = new DesktopRuntime(config)
+  runtime = new DesktopRuntime(config, undefined, {
+    onUnexpectedExit: (_component, detail) => {
+      scheduleRecovery(detail)
+    },
+  })
 
   if (!SMOKE_TEST) {
     createSplashWindow()
@@ -326,6 +565,16 @@ async function boot(): Promise<void> {
       }
       const smokeWindow = await createMainWindow(appUrl, false)
       await waitForRenderer(smokeWindow)
+      const bridgeState = await smokeWindow.webContents.executeJavaScript(
+        `window.accopsDesktop?.updater?.getState?.() ?? null`,
+      ) as Pick<DesktopUpdateState, 'currentVersion' | 'isPackaged'> | null
+      if (
+        !bridgeState
+        || bridgeState.currentVersion !== app.getVersion()
+        || bridgeState.isPackaged !== app.isPackaged
+      ) {
+        throw new Error(`桌面 preload/update IPC 校验失败：${JSON.stringify(bridgeState)}`)
+      }
       smokeWindow.destroy()
       console.log(`ACCOPS_DESKTOP_READY ${appUrl}`)
       await runtime.stop()
@@ -334,6 +583,9 @@ async function boot(): Promise<void> {
       return
     }
     await createMainWindow(appUrl)
+    initializeUpdater()
+    updater?.startAutoChecks()
+    startHealthWatchdog()
   } catch (error) {
     await runtime?.stop().catch(() => undefined)
     if (SMOKE_TEST) {
@@ -363,6 +615,7 @@ if (!lockAcquired) {
   })
   installLifecycle()
   void app.whenReady().then(async () => {
+    registerUpdaterIpc()
     setupApplicationMenu()
     await boot()
   })
@@ -374,4 +627,8 @@ process.on('uncaughtException', (error) => {
     quitting = true
     void runtime?.stop().catch(() => undefined).finally(() => app.exit(1))
   }
+})
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[desktop] 未处理的 Promise 异常', reason)
 })

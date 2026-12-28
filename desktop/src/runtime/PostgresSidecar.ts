@@ -27,6 +27,7 @@ export interface PostgresSidecarOptions {
   databaseName: string
   onLog: (line: string) => void
   onError: (message: string, error?: unknown) => void
+  onUnexpectedExit?: (info: { code: number | null; signal: NodeJS.Signals | null }) => void
 }
 
 interface ExitedProcess {
@@ -55,6 +56,7 @@ export class PostgresSidecar {
   private readonly options: PostgresSidecarOptions
   private process: ChildProcess | null = null
   private logStream: Writable | null = null
+  private stopping = false
 
   constructor(options: PostgresSidecarOptions) {
     this.options = options
@@ -184,6 +186,7 @@ export class PostgresSidecar {
     if (this.process) {
       return
     }
+    this.stopping = false
     ensurePrivateDirectory(this.options.dataDir)
     ensurePrivateDirectory(this.options.socketDir)
     const stream = this.logStream ?? this.openLog()
@@ -207,6 +210,12 @@ export class PostgresSidecar {
     this.process = child
     this.attachOutput(child.stdout, stream, '')
     this.attachOutput(child.stderr, stream, '')
+    let ready = false
+    child.once('exit', (code, signal) => {
+      if (ready && this.process === child && !this.stopping) {
+        this.options.onUnexpectedExit?.({ code, signal })
+      }
+    })
 
     await new Promise<void>((resolve, reject) => {
       let stderr = ''
@@ -247,6 +256,12 @@ export class PostgresSidecar {
       child.once('exit', onExit)
       child.once('error', onError)
     })
+    ready = true
+    child.on('error', (error) => {
+      if (this.process === child && !this.stopping) {
+        this.options.onError('PostgreSQL 运行期间发生进程错误', error)
+      }
+    })
   }
 
   async ensureDatabase(): Promise<void> {
@@ -274,6 +289,7 @@ export class PostgresSidecar {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true
     const child = this.process
     this.process = null
     if (child) {

@@ -153,3 +153,87 @@ def test_configured_chromium_binary_is_preferred(tmp_path, monkeypatch):
         in_docker=False,
     )
     assert options.browser_path == str(bundled)
+
+
+def test_macos_window_helpers_validate_real_foreground(monkeypatch):
+    import subprocess
+
+    def fake_run(command, **kwargs):
+        script = command[-1]
+        if "activateWithOptions" in script:
+            return subprocess.CompletedProcess(command, 0, '{"ok":true,"frontmost":321}', "")
+        return subprocess.CompletedProcess(command, 0, '{"pid":321}', "")
+
+    monkeypatch.setattr(browser.subprocess, "run", fake_run)
+    assert browser.BrowserManager._macos_frontmost_pid() == 321
+    assert browser.BrowserManager._macos_activate_pid(321) is True
+
+    def denied(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, '{"ok":false,"frontmost":999}', "")
+
+    monkeypatch.setattr(browser.subprocess, "run", denied)
+    assert browser.BrowserManager._macos_activate_pid(321) is False
+
+
+def test_macos_focus_does_not_report_cdp_success_when_native_activation_fails(monkeypatch):
+    events: list[str] = []
+
+    class _Page:
+        tab_id = "main"
+        url = "https://payments.google.com"
+
+        def run_cdp(self, command: str):
+            events.append(command)
+
+    page = _Page()
+    manager = browser.BrowserManager()
+    manager._instances[19] = SimpleNamespace(
+        profile_id=19,
+        page=page,
+        pid=321,
+        state="idle",
+        last_active_at=0.0,
+    )
+    monkeypatch.setattr(manager, "is_running", lambda profile_id: profile_id == 19)
+    monkeypatch.setattr(manager, "_instance_pid", lambda instance: 321)
+    monkeypatch.setattr(browser.sys, "platform", "darwin")
+    monkeypatch.setattr(manager, "_macos_activate_pid", lambda pid: False)
+
+    assert manager.focus_window(19) is False
+    assert events == ["Page.bringToFront"]
+
+
+def test_macos_focus_skips_reactivation_when_target_is_already_frontmost(monkeypatch):
+    events: list[str] = []
+
+    class _Page:
+        tab_id = "main"
+        url = "https://payments.google.com"
+
+        def run_cdp(self, command: str):
+            events.append(command)
+
+    page = _Page()
+    manager = browser.BrowserManager()
+    manager._instances[20] = SimpleNamespace(
+        profile_id=20,
+        page=page,
+        pid=654,
+        state="idle",
+        last_active_at=0.0,
+    )
+    monkeypatch.setattr(manager, "is_running", lambda profile_id: profile_id == 20)
+    monkeypatch.setattr(manager, "_instance_pid", lambda instance: 654)
+    monkeypatch.setattr(browser.sys, "platform", "darwin")
+    monkeypatch.setattr(manager, "_macos_frontmost_pid", lambda: 654)
+    monkeypatch.setattr(manager, "_macos_activate_pid", lambda pid: (_ for _ in ()).throw(AssertionError("不应再次激活")))
+
+    assert manager.focus_window(20, only_if_needed=True) is True
+    assert events == []
+
+
+def test_app_version_can_be_injected_by_desktop_host(monkeypatch):
+    import app as backend_app
+
+    monkeypatch.setenv("ACCOPS_APP_VERSION", "0.6.0-desktop-test")
+    assert backend_app.create_app().version == "0.6.0-desktop-test"
