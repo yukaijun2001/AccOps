@@ -10,6 +10,12 @@
 
 ## 1. Docker 部署与验证
 
+- **macOS 首次部署（一行命令）**：全新设备直接执行下式即可自动克隆、补齐依赖、构建并启动，默认安装到 `$HOME/AccOps`；可用 `ACCOPS_INSTALL_DIR` 指定其他目录。部署完成后的日常更新在网页顶部点击“强制更新”，无需再次登录终端操作：
+
+  ```bash
+  bash -c 'set -o pipefail; curl -fsSL https://raw.githubusercontent.com/yukaijun2001/AccOps/main/install.sh | bash'
+  ```
+
 - **macOS**：在仓库根目录执行 `./start.sh`（仅适用于 macOS）。脚本会先在本地工作区干净时自动快进拉取远程最新代码（离线或有本地改动时自动跳过，`ACCOPS_AUTO_UPDATE=0` 可关闭），再执行 `scripts/ensure-env.sh` 自检依赖，全部采用纯命令行方案（不安装桌面端 Docker）：无 `brew` 时先自动安装 `brew`，再通过 `brew` 补齐 `curl`/`git`/`docker`/`docker-compose`/`docker-buildx`/`colima` 并启动 Colima（同时自动修复 Colima 虚拟机 DNS）。
 - **Windows**：在仓库根目录运行 `start.bat`（支持双击，内部调用 `scripts/start-windows.ps1` 与 `scripts/ensure-env.ps1`）。脚本同样会先自动安全拉取远程最新代码，再采用纯命令行方案（不安装桌面端 Docker）：无 `scoop` 时先自动安装 `scoop`，通过 `scoop` 补齐 `curl`/`git`/`docker`/`docker-compose`/`docker-buildx` CLI，并在无头 WSL2 中自动安装/启动原生 `dockerd`（仅监听 `127.0.0.1:2375` 且自动修复 DNS）通过 `docker context` 直连。
 

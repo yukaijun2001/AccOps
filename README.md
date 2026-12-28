@@ -92,13 +92,34 @@
 
 ## Quick Start
 
-### Docker Compose 一键启停
+### macOS 首次部署：终端一行命令
+
+全新 macOS 设备无需先手动克隆仓库，也无需安装 Python、Node.js、pnpm、浏览器或 PostgreSQL。在终端执行：
+
+```bash
+bash -c 'set -o pipefail; curl -fsSL https://raw.githubusercontent.com/yukaijun2001/AccOps/main/install.sh | bash'
+```
+
+脚本会自动完成：识别 macOS → 克隆仓库 → 补齐 Git / Docker / Colima / Compose 等宿主机依赖 → 构建镜像 → 启动服务。默认安装到 `$HOME/AccOps`，不依赖固定的用户名或绝对路径；首次访问地址会在终端输出，数据库恢复码（如生成）也会一并显示。
+
+- **自定义安装目录**（路径可包含空格）：
+
+  ```bash
+  bash -c 'set -o pipefail; curl -fsSL https://raw.githubusercontent.com/yukaijun2001/AccOps/main/install.sh | ACCOPS_INSTALL_DIR="$HOME/Applications/AccOps" bash'
+  ```
+
+- 首次部署被中断后，重新执行同一条命令即可继续；已识别为 AccOps 仓库的目录不会重复克隆。
+- 非空且不是 AccOps 仓库的目标目录会被拒绝覆盖；如确需安装到该位置，请换一个目录或先自行备份。
+- 部署完成后，后续发现新版本直接在网页顶部点击 **强制更新**，不需要再登录终端操作。
+
+### Docker Compose 手动运维（可选）
 
 宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。启动脚本会先在本地代码干净且联网时**自动 `git pull --ff-only` 同步仓库最新版本**（本地有未提交修改或离线时自动跳过，也可通过 `ACCOPS_AUTO_UPDATE=0` 禁用），随后检测当前设备的 **curl、Git、Docker、Docker Compose v2 (≥ 2.20)、Docker Buildx 与 Docker 服务运行状态**，缺少什么就自动下载并补齐，最后构建镜像并无损启动服务：
 
 **macOS**（仅适用于 macOS，纯命令行 Docker，不安装桌面端：优先使用 Homebrew，无则自动安装 `brew`，自动补齐 `docker` + `docker-compose` + `colima`）：
 
 ```bash
+./install.sh              # 首次部署入口（通常通过上方一行 curl 命令调用）
 ./start.sh                # 自动检测并补齐 macOS 依赖 → 构建镜像 → 启动或无损重启服务
 ./start.sh --check-only   # 仅检测当前设备依赖是否齐全（不自动下载、不启动容器）
 ./stop.sh                 # 停止并彻底删除本机的本项目容器、镜像、网络、数据库及本地运行数据
@@ -287,7 +308,9 @@ docker compose logs -f --tail=100 backend frontend postgres
 ## Project Structure
 
 ```
+install.sh                      # macOS 首次部署入口（动态安装路径 + 自动补齐依赖 + 启动）
 start.sh / stop.sh              # macOS 专属 Docker Compose 启动与彻底清理脚本
+update.sh                       # 全新清理并重新克隆最新源码的部署脚本
 start.bat / stop.bat            # Windows 专属 Docker Compose 启动与彻底清理脚本（支持双击）
 scripts/ensure-env.sh           # macOS 环境自检与纯命令行依赖补齐（brew + docker + colima）
 scripts/ensure-env.ps1          # Windows 环境自检与纯命令行依赖补齐（scoop + docker CLI + WSL2 无头 dockerd）

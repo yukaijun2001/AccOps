@@ -413,8 +413,17 @@ cookies 过期时的自动恢复机制 (4 级回退):
 
 ### 启动项目
 
+macOS 首次部署可直接在终端执行一行命令，无需预先克隆仓库：
+
+```bash
+bash -c 'set -o pipefail; curl -fsSL https://raw.githubusercontent.com/yukaijun2001/AccOps/main/install.sh | bash'
+```
+
+默认安装到 `$HOME/AccOps`，也可通过 `ACCOPS_INSTALL_DIR` 指定任意路径。部署完成后，后续更新在网页顶部点击“强制更新”即可。
+
 ```bash
 # macOS（仅用于 macOS，纯命令行 Docker：自动拉取最新代码 + 优先 brew 补齐依赖，不装桌面端）
+./install.sh               # 首次部署入口（动态识别安装路径并自动补齐依赖）
 ./start.sh                 # 自动拉取最新代码 + 自检补齐 macOS 依赖 + 构建并无损启动/重启服务
 ./start.sh --check-only    # 仅检测 macOS 宿主机依赖是否就绪
 ./stop.sh                  # 彻底删除本机本项目容器、镜像、网络、数据库卷及本地运行数据

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+INSTALL_SH = REPO_ROOT / "install.sh"
 START_SH = REPO_ROOT / "start.sh"
 STOP_SH = REPO_ROOT / "stop.sh"
 ENSURE_ENV_SCRIPT = REPO_ROOT / "scripts" / "ensure-env.sh"
@@ -241,7 +242,7 @@ def _check_ps1_delimiters_balanced(text: str) -> None:
     assert " || " not in code_only, "不应在 PowerShell 代码区使用 PS7 专有 || 运算符"
 
 
-@pytest.mark.parametrize("script_path", [START_SH, STOP_SH, ENSURE_ENV_SCRIPT])
+@pytest.mark.parametrize("script_path", [INSTALL_SH, START_SH, STOP_SH, ENSURE_ENV_SCRIPT])
 def test_macos_bash_scripts_syntax_and_lf(script_path: Path) -> None:
     raw = script_path.read_bytes()
     assert not raw.startswith(b"\xef\xbb\xbf"), f"{script_path.name} 不应带 UTF-8 BOM"
