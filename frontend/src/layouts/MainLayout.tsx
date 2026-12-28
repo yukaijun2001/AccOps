@@ -15,6 +15,7 @@ import { OnboardingDrawer } from '@/features/onboarding/OnboardingDrawer';
 import { OnboardingTour } from '@/features/onboarding/OnboardingTour';
 import UpdateBanner from '@/features/update/UpdateBanner';
 import DesktopUpdateBanner from '@/features/update/DesktopUpdateBanner';
+import DesktopVersionControl from '@/features/update/DesktopVersionControl';
 import { pages } from './pages';
 import './MainLayout.css';
 
@@ -186,6 +187,7 @@ function MainLayoutShell({ onLogout, collapsed, onToggle, onOpenRemoteDesktop }:
           </div>
           <div className="header-right">
             <PageSwitcher />
+            <DesktopVersionControl />
             <Tooltip title="打开人工验证浏览器或远程桌面">
               <Button type="text" aria-label="人工验证" data-tour="header-vnc"
                 icon={<DesktopOutlined />} onClick={onOpenRemoteDesktop}>
