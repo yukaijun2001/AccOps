@@ -39,13 +39,13 @@ export const NOVICE_FAQ_ITEMS: readonly NoviceFaqItem[] = [
     showCopySample: true,
   },
   {
-    key: 'novnc-captcha',
+    key: 'manual-verification',
     question: '自动登录卡在 Google 验证码或安全确认怎么办？',
-    summary: '不用慌，AccOps 内置了网页版「远程桌面 (noVNC)」，可以直接接管浏览器画面。',
+    summary: '不用慌，AccOps 提供统一的人工验证入口，会按当前运行方式打开可见的验证浏览器或远程画面。',
     bullets: [
-      '点击顶部右上角的「远程桌面」，或直接点账号行内亮起的显示器图标。',
-      '在弹出的远程画面里像操作自己电脑一样完成滑块、点选图片或点「确认」。',
-      '通过验证后点击窗口上方的「我已通过验证，继续执行」，程序就会接着自动保存 Cookies！',
+      '点击顶部右上角的「人工验证」，或直接点账号行内亮起的显示器图标。',
+      'Docker 版可直接在远程画面中操作；独立 Mac 客户端会打开或聚焦本机自动化 Chrome。像操作自己电脑一样完成滑块、点选图片或点「确认」。',
+      '通过验证后按窗口提示点击继续操作，程序就会接着自动执行当前任务！',
     ],
     showRemoteDesktopAction: true,
   },
@@ -72,10 +72,10 @@ export const NOVICE_FAQ_ITEMS: readonly NoviceFaqItem[] = [
   {
     key: 'docker-network',
     question: '新设备自检提示「无法连接 Google」怎么排查？',
-    summary: '容器内的浏览器与纯 HTTP 探测需要能访问 accounts.google.com 与 payments.google.com。',
+    summary: '自动化浏览器与 HTTP 探测需要能访问 accounts.google.com 与 payments.google.com。',
     bullets: [
       '确认当前电脑或服务器本身能正常打开 Google；如果开了本地代理软件，请勾选「允许局域网连接 (Allow LAN)」。',
-      '在 Docker 模式下，容器内访问宿主机代理请填写 host.docker.internal:端口，不要填 127.0.0.1。',
+      '使用 Docker 部署时，容器访问宿主机代理请填写 host.docker.internal:端口；独立 Mac 客户端沿用本机网络和代理设置。',
       '配置好网络后，回到「上手清单」再点一次「一键检测环境」，全部变绿即可开始使用。',
     ],
   },

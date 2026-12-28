@@ -11,11 +11,17 @@ import {
 import { useEffect, useState } from 'react'
 
 import {
+  focusBrowser,
   getAccountBrowserPageState,
   getBrowserPageState,
   type BrowserPageState,
 } from '@/api/browser'
-import { createVncSession, resolveVncViewerUrl } from '@/api/vnc'
+import {
+  createVncSession,
+  normalizeVncSessionMode,
+  resolveVncViewerUrl,
+  type VncSessionMode,
+} from '@/api/vnc'
 import { getErrorMessage } from '@/utils/http'
 
 import {
@@ -24,6 +30,10 @@ import {
   resolveRemoteDesktopResumeLabel,
   type RemoteDesktopTarget,
 } from '../remoteDesktop'
+import {
+  canFocusNativeProfile,
+  resolveNativeFocusProfile,
+} from '../remoteDesktopSession'
 
 export type { RemoteDesktopTarget }
 
@@ -39,17 +49,21 @@ interface RemoteDesktopModalProps {
 
 interface VncSessionState {
   requestKey: string | null
+  mode: VncSessionMode
   viewerUrl: string
   error: string
   focused: boolean
+  profileId: number | null
   iframeNonce: number
 }
 
 const INITIAL_SESSION: VncSessionState = {
   requestKey: null,
+  mode: 'docker',
   viewerUrl: '',
   error: '',
   focused: false,
+  profileId: null,
   iframeNonce: 0,
 }
 
@@ -72,6 +86,12 @@ export function RemoteDesktopModal({
   const [session, setSession] = useState<VncSessionState>(INITIAL_SESSION)
   const [pageStateSnapshot, setPageStateSnapshot] = useState<PageStateSnapshot | null>(null)
   const [resuming, setResuming] = useState(false)
+  const [focusing, setFocusing] = useState(false)
+  const [focusFeedback, setFocusFeedback] = useState<{
+    requestKey: string
+    text: string
+    tone: 'success' | 'info' | 'warning'
+  } | null>(null)
 
   const targetAccountId = target?.accountId ?? null
   const targetProfileId = target?.profileId ?? null
@@ -79,7 +99,15 @@ export function RemoteDesktopModal({
   const requestKey = `${targetAccountId ?? 'all'}:${targetProfileId ?? 'auto'}:${reloadTick}`
   const loading = open && session.requestKey !== requestKey
   const viewerUrl = session.requestKey === requestKey ? session.viewerUrl : ''
+  const nativeMode = session.mode === 'native'
   const error = session.requestKey === requestKey ? session.error : ''
+  const activeFocusFeedback =
+    focusFeedback?.requestKey === requestKey ? focusFeedback : null
+  const resolvedProfileId = resolveNativeFocusProfile(
+    session.requestKey === requestKey ? session.profileId : null,
+    targetProfileId,
+  )
+  const canFocusNative = nativeMode && canFocusNativeProfile(resolvedProfileId)
   const pageState =
     open && pageStateSnapshot?.key === pageStateKey ? pageStateSnapshot.state : null
 
@@ -95,11 +123,14 @@ export function RemoteDesktopModal({
     })
       .then(({ data }) => {
         if (!active) return
+        const mode = normalizeVncSessionMode(data.mode, data.viewer_url)
         setSession((previous) => ({
           requestKey,
+          mode,
           viewerUrl: resolveVncViewerUrl(data.viewer_url),
           error: '',
           focused: Boolean(data.focused),
+          profileId: resolveNativeFocusProfile(data.profile_id, targetProfileId),
           iframeNonce: previous.iframeNonce + 1,
         }))
       })
@@ -107,9 +138,11 @@ export function RemoteDesktopModal({
         if (!active) return
         setSession((previous) => ({
           requestKey,
+          mode: previous.mode,
           viewerUrl: '',
-          error: getErrorMessage(err, '无法连接容器远程桌面 (noVNC)'),
+          error: getErrorMessage(err, '无法打开人工验证浏览器'),
           focused: false,
+          profileId: null,
           iframeNonce: previous.iframeNonce,
         }))
       })
@@ -166,6 +199,43 @@ export function RemoteDesktopModal({
 
   const handleRefresh = () => {
     setReloadTick((previous) => previous + 1)
+  }
+
+  const handleFocusNative = async () => {
+    if (!nativeMode || focusing || loading) return
+    if (!canFocusNativeProfile(resolvedProfileId)) {
+      setFocusFeedback({
+        requestKey,
+        text: '当前没有可聚焦的本机验证浏览器，请重新打开目标账号的浏览器或重试当前操作。',
+        tone: 'warning',
+      })
+      return
+    }
+    setFocusing(true)
+    setFocusFeedback(null)
+    try {
+      const { data } = await focusBrowser(resolvedProfileId)
+      setSession((previous) => (
+        previous.requestKey === requestKey
+          ? { ...previous, focused: Boolean(data.focused) }
+          : previous
+      ))
+      setFocusFeedback({
+        requestKey,
+        text: data.focused
+          ? '已将本机验证浏览器切换到前台。'
+          : '聚焦请求已发送，但系统未确认窗口位于前台，请从 Dock 中切换到自动化 Chrome。',
+        tone: data.focused ? 'success' : 'info',
+      })
+    } catch (err: unknown) {
+      setFocusFeedback({
+        requestKey,
+        text: getErrorMessage(err, '无法聚焦本机验证浏览器，请从 Dock 中切换到自动化 Chrome。'),
+        tone: 'warning',
+      })
+    } finally {
+      setFocusing(false)
+    }
   }
 
   const handleOpenExternal = () => {
@@ -230,7 +300,7 @@ export function RemoteDesktopModal({
       title={
         <Flex align="center" gap={8} wrap>
           <DesktopOutlined style={{ color: '#1677ff' }} />
-          <span>远程桌面 (noVNC)</span>
+          <span>{nativeMode ? '人工验证浏览器' : '远程桌面 (noVNC)'}</span>
           {target?.email ? (
             <Tag color="blue" style={{ margin: 0 }}>{target.email}</Tag>
           ) : null}
@@ -298,27 +368,55 @@ export function RemoteDesktopModal({
               {target?.hint
                 ? target.hint
                 : canResume
-                  ? `请在下方桌面中手动完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
-                  : '正在实时查看容器虚拟桌面，可直接点击浏览器窗口进行操作。'}
+                  ? nativeMode
+                    ? `请切换到本机自动化 Chrome 窗口完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
+                    : `请在下方桌面中手动完成人机验证或确认提示，完成后点击右侧「${resumeLabel}」即可从当前步骤续跑。`
+                  : nativeMode
+                    ? '人工验证使用本机自动化 Chrome 窗口；需要时点击“聚焦验证浏览器”将其切回前台。'
+                    : '正在实时查看容器虚拟桌面，可直接点击浏览器窗口进行操作。'}
             </Text>
           )}
         </div>
         <Space size={8} wrap>
-          <Tooltip title="重新签发短期会话并刷新画面">
+          <Tooltip
+            title={nativeMode
+              ? '重新识别验证浏览器状态，并再次将其切到前台'
+              : '重新签发短期会话并刷新画面'}
+          >
             <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={handleRefresh}>
-              刷新重连
+              {nativeMode ? '重新检测' : '刷新重连'}
             </Button>
           </Tooltip>
-          <Tooltip title="在新标签页中全屏打开远程桌面">
-            <Button
-              size="small"
-              icon={<ExportOutlined />}
-              disabled={!viewerUrl || loading}
-              onClick={handleOpenExternal}
+          {nativeMode ? (
+            <Tooltip
+              title={canFocusNative
+                ? '将本机自动化 Chrome 验证窗口切换至前台'
+                : '当前没有可聚焦的验证浏览器'}
             >
-              新窗口打开
-            </Button>
-          </Tooltip>
+              <Button
+                size="small"
+                icon={<DesktopOutlined />}
+                loading={focusing}
+                disabled={loading || !canFocusNative}
+                onClick={() => {
+                  void handleFocusNative()
+                }}
+              >
+                聚焦验证浏览器
+              </Button>
+            </Tooltip>
+          ) : (
+            <Tooltip title="在新标签页中全屏打开远程桌面">
+              <Button
+                size="small"
+                icon={<ExportOutlined />}
+                disabled={!viewerUrl || loading}
+                onClick={handleOpenExternal}
+              >
+                新窗口打开
+              </Button>
+            </Tooltip>
+          )}
           {canResume ? (
             <Button
               size="small"
@@ -352,14 +450,14 @@ export function RemoteDesktopModal({
         {loading ? (
           <Flex vertical align="center" gap={12}>
             <Spin size="large" />
-            <Text style={{ color: '#d9d9d9', fontSize: 13 }}>正在连接容器远程桌面...</Text>
+            <Text style={{ color: '#d9d9d9', fontSize: 13 }}>正在准备人工验证窗口...</Text>
           </Flex>
         ) : error ? (
           <div style={{ maxWidth: 520, padding: 24 }}>
             <Alert
               type="warning"
               showIcon
-              title="远程桌面暂不可用"
+              title="人工验证窗口暂不可用"
               description={error}
               action={
                 <Button size="small" onClick={handleRefresh}>
@@ -368,6 +466,67 @@ export function RemoteDesktopModal({
               }
             />
           </div>
+        ) : nativeMode ? (
+          <Flex
+            vertical
+            align="center"
+            justify="center"
+            gap={16}
+            style={{ width: '100%', height: '100%', padding: 32, textAlign: 'center' }}
+          >
+            <div
+              style={{
+                width: 88,
+                height: 88,
+                borderRadius: 24,
+                display: 'grid',
+                placeItems: 'center',
+                color: token.colorPrimary,
+                background: token.colorPrimaryBg,
+                fontSize: 38,
+              }}
+            >
+              <DesktopOutlined />
+            </div>
+            <div>
+              <Typography.Title level={4} style={{ margin: 0 }}>
+                {session.focused ? '自动化 Chrome 已切换到前台' : '使用本机自动化 Chrome 完成验证'}
+              </Typography.Title>
+              <Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
+                macOS 桌面版直接显示可见的 Chrome 验证窗口，不再通过容器 noVNC 转发画面。
+                完成验证后回到 AccOps 点击继续按钮即可。
+              </Text>
+            </div>
+            {!canFocusNative ? (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ maxWidth: 560, textAlign: 'left' }}
+                title="当前没有可聚焦的验证浏览器"
+                description="请先打开目标账号对应的浏览器，或重新执行当前操作后再试。"
+              />
+            ) : (
+              <Button
+                type="primary"
+                icon={<DesktopOutlined />}
+                loading={focusing}
+                onClick={() => {
+                  void handleFocusNative()
+                }}
+              >
+                再次聚焦验证浏览器
+              </Button>
+            )}
+            {activeFocusFeedback ? (
+              <Alert
+                type={activeFocusFeedback.tone}
+                showIcon
+                style={{ maxWidth: 560, textAlign: 'left' }}
+                title="窗口焦点"
+                description={activeFocusFeedback.text}
+              />
+            ) : null}
+          </Flex>
         ) : viewerUrl ? (
           <iframe
             key={session.iframeNonce}

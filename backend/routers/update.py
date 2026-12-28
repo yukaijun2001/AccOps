@@ -5,6 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
+import config
 from deps import verify_token
 from services.update_apply import (
     UpdateNotAvailableError,
@@ -70,6 +71,11 @@ def apply_update(response: Response):
     """由前端点击触发宿主机强制更新，立即停止现有站点并异步执行重建。"""
 
     response.headers["Cache-Control"] = "no-store"
+    if config.DESKTOP:
+        raise HTTPException(
+            status_code=409,
+            detail="桌面客户端暂不支持通过网页触发源码重建更新。",
+        )
     current = get_update_operation()
     if current["active"]:
         return UpdateOperationResponse(**current)

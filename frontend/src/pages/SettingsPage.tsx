@@ -157,7 +157,7 @@ function SettingsPage() {
             type="warning"
             showIcon
             message="调试模式已开启"
-            description="调试模式会产生大量截图和日志文件，建议仅在排查问题时开启。日志保存在 backend/.automation_logs/ 目录下。"
+            description="调试模式会产生大量截图和日志文件，建议仅在排查问题时开启。日志保存在应用数据目录下的 automation-logs/ 目录中。"
           />
         )}
       </Card>

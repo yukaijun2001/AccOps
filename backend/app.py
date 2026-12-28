@@ -1,6 +1,8 @@
 """应用工厂 - FastAPI 应用 (RPC 版)"""
 
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -9,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 import config
+from core.spa import SPAStaticFiles
 from routers import (
     accounts,
     auth,
@@ -91,6 +94,18 @@ def create_app() -> FastAPI:
     business.include_router(vnc.assets_router)
     business.include_router(vnc.ws_router)
     app.include_router(business, prefix="/api/v1")
+
+    frontend_dist = os.environ.get("ACCOPS_FRONTEND_DIST", "").strip()
+    if frontend_dist:
+        dist_path = Path(frontend_dist).expanduser().resolve()
+        if not (dist_path / "index.html").is_file():
+            raise RuntimeError(f"ACCOPS_FRONTEND_DIST 缺少 index.html：{dist_path}")
+        # 该挂载位于所有 API/WebSocket 路由之后，只接管页面与静态资源。
+        app.mount(
+            "/",
+            SPAStaticFiles(directory=dist_path, html=True),
+            name="frontend",
+        )
     return app
 
 

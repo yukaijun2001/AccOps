@@ -10,9 +10,13 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
+import platform_paths
+
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME_DIR = ROOT / ".accops"
 DOCKER = os.environ.get("ACCOPS_DOCKER") == "1"
+DESKTOP = platform_paths.desktop_enabled()
+DATA_DIR = platform_paths.data_dir()
+RUNTIME_DIR = platform_paths.runtime_dir(ROOT / ".accops")
 ALGORITHM = "HS256"
 
 
@@ -71,7 +75,7 @@ class Environment(BaseModel):
 
     @model_validator(mode="after")
     def validate_ports(self):
-        if self.port == self.frontend_port:
+        if not DESKTOP and self.port == self.frontend_port:
             raise ValueError("前后端端口不能相同")
         # 空数组表示自动随前端端口变化，避免把旧的默认来源固化。
         if self.cors_origins == default_origins(self.frontend_port):
@@ -119,7 +123,7 @@ def load_environment(runtime: Path, dotenv: Path, env: Mapping[str, str]) -> Env
 
 def write_private(path: Path, content: str) -> None:
     """同目录原子替换，临时文件和最终文件均仅当前用户可读写。"""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    platform_paths.ensure_private_dir(path.parent)
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as temp:
         name = Path(temp.name)
         try:
@@ -142,7 +146,9 @@ HOST = Environment.validate_host(os.environ.get("BACKEND_HOST", ACTIVE.host))
 PROXY_HOST = "127.0.0.1" if HOST in ("0.0.0.0", "localhost") else HOST
 PORT = int(os.environ.get("BACKEND_PORT", ACTIVE.port))
 FRONTEND_PORT = int(os.environ.get("FRONTEND_PORT", ACTIVE.frontend_port))
-if not (1 <= PORT <= 65535 and 1 <= FRONTEND_PORT <= 65535 and PORT != FRONTEND_PORT):
+if not (1 <= PORT <= 65535 and 1 <= FRONTEND_PORT <= 65535):
+    raise ValueError("前后端端口必须为 1 至 65535 之间的整数")
+if not DESKTOP and PORT == FRONTEND_PORT:
     raise ValueError("前后端端口必须为 1 至 65535 之间的不同整数")
 CORS_ORIGINS = ACTIVE.cors_origins or default_origins(FRONTEND_PORT)
 DATABASE_URL = ACTIVE.database_url

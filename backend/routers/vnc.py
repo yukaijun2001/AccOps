@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+import config
 from deps import create_vnc_token, decode_vnc_token, verify_token
 from models.database import get_db
 from models.orm import BrowserProfile
@@ -183,8 +184,10 @@ async def _keep_target_window_focused(profile_id: int, lease_id: str) -> None:
 @router.get("/status")
 async def get_vnc_status():
     """查询远程桌面 (noVNC) 是否可用。"""
+    if config.DESKTOP:
+        return {"available": True, "mode": "native", "reason": ""}
     available, reason = await check_vnc_available()
-    return {"available": available, "reason": reason}
+    return {"available": available, "mode": "docker", "reason": reason}
 
 
 @router.post("/session")
@@ -193,12 +196,13 @@ async def create_vnc_session(
     db: Session = Depends(get_db),
 ):
     """签发短期 noVNC 访问链接，并在指定账号/配置时将其浏览器窗口置顶。"""
-    available, reason = await check_vnc_available()
-    if not available:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=reason,
-        )
+    if not config.DESKTOP:
+        available, reason = await check_vnc_available()
+        if not available:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=reason,
+            )
 
     target_profile_id = _resolve_target_profile_id(db, payload)
     focused = False
@@ -214,6 +218,16 @@ async def create_vnc_session(
         # 明确打开未绑定账号的通用桌面时，停止旧目标会话继续保护焦点。
         await asyncio.to_thread(_clear_focus_lease)
 
+    if config.DESKTOP:
+        return {
+            "available": True,
+            "mode": "native",
+            "viewer_url": "",
+            "expires_in": VNC_SESSION_TTL_MINUTES * 60,
+            "focused": focused,
+            "profile_id": target_profile_id,
+        }
+
     vnc_token = create_vnc_token(
         VNC_SESSION_TTL_MINUTES,
         profile_id=target_profile_id,
@@ -227,6 +241,7 @@ async def create_vnc_session(
     )
     return {
         "available": True,
+        "mode": "docker",
         "viewer_url": viewer_url,
         "expires_in": VNC_SESSION_TTL_MINUTES * 60,
         "focused": focused,

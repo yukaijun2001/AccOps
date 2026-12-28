@@ -60,6 +60,17 @@ def _read_status_file() -> dict[str, Any] | None:
 def get_update_status() -> dict[str, Any]:
     """返回页面所需的更新状态；文件缺失、损坏或字段异常时安全降级为 unknown。"""
 
+    if config.DESKTOP:
+        return {
+            "status": "unknown",
+            "branch": DEFAULT_BRANCH,
+            "deployed_sha": "",
+            "latest_sha": "",
+            "update_available": False,
+            "checked_at": "",
+            "last_attempt_at": "",
+        }
+
     data = _read_status_file()
     valid_document = (
         data is not None

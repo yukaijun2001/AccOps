@@ -17,6 +17,7 @@ import httpx
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
+import config
 from models.orm import Account, Group, SmsProvider
 from services import runtime_config
 
@@ -37,9 +38,10 @@ _CHROMIUM_CANDIDATES: tuple[str, ...] = (
 
 def find_chromium_binary() -> str | None:
     """查找当前运行环境中可用的 Chromium / Chrome 可执行文件路径。"""
-    env_path = (os.environ.get("CHROME_PATH") or os.environ.get("BROWSER_PATH") or "").strip()
-    if env_path and Path(env_path).is_file():
-        return env_path
+    for variable in ("ACCOPS_CHROMIUM_BINARY", "CHROME_PATH", "BROWSER_PATH"):
+        env_path = (os.environ.get(variable) or "").strip()
+        if env_path and Path(env_path).is_file():
+            return env_path
 
     for candidate in _CHROMIUM_CANDIDATES:
         if Path(candidate).is_file():
@@ -254,13 +256,18 @@ async def run_environment_self_check(db: Session) -> dict[str, Any]:
             "suggestion": "",
         })
     except Exception as exc:
+        database_suggestion = (
+            "请重启 AccOps 应用；如仍失败，请查看应用内环境状态或桌面应用日志。"
+            if config.DESKTOP
+            else "请前往「环境配置」检查数据库连接，或查看 docker compose logs postgres 后重新运行 ./start.sh。"
+        )
         checks.append({
             "key": "database",
             "label": "PostgreSQL 数据库",
             "status": "error",
             "latency_ms": None,
             "message": f"数据库连接异常：{exc}",
-            "suggestion": "请前往「环境配置」检查数据库连接，或查看 docker compose logs postgres 后重新运行 ./start.sh。",
+            "suggestion": database_suggestion,
         })
 
     # 2. 内置 Chromium 浏览器
@@ -275,13 +282,18 @@ async def run_environment_self_check(db: Session) -> dict[str, Any]:
             "suggestion": "",
         })
     else:
+        browser_suggestion = (
+            "请重启 AccOps 应用；如仍失败，请查看应用内环境状态或桌面应用日志，必要时重新安装客户端。"
+            if config.DESKTOP
+            else "请使用 Docker 方式启动（./start.sh 会自动包含浏览器），或在本机安装 Chrome。"
+        )
         checks.append({
             "key": "browser",
             "label": "内置 Chromium 浏览器",
             "status": "error",
             "latency_ms": None,
             "message": "未找到 Chromium / Chrome 可执行文件",
-            "suggestion": "请使用 Docker 方式启动（./start.sh 会自动包含浏览器），或在本机安装 Chrome。",
+            "suggestion": browser_suggestion,
         })
 
     # 3 & 4. 并发探测 Google 登录与付款中心连通性
@@ -310,7 +322,11 @@ async def run_environment_self_check(db: Session) -> dict[str, Any]:
             "label": "浏览器人工交互",
             "status": "ok",
             "latency_ms": None,
-            "message": "当前为本机运行模式，浏览器会直接在本机桌面弹出",
+            "message": (
+                "桌面客户端已启用本机浏览器人工验证，可从 AccOps 界面聚焦目标窗口"
+                if config.DESKTOP
+                else "当前为本机运行模式，浏览器会直接在本机桌面弹出"
+            ),
             "suggestion": "",
         })
 

@@ -4,6 +4,7 @@ import { config } from '@/config'
 
 export interface EnvironmentStatus {
   docker: boolean
+  desktop: boolean
   ready: boolean
   configured: boolean
   message: string
@@ -25,6 +26,7 @@ interface EnvironmentValues {
 
 export interface Environment extends EnvironmentValues {
   docker: boolean
+  desktop: boolean
   database_configured: boolean
   secret_key_configured: boolean
   oauth_client_secret_configured: boolean

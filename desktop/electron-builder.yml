@@ -1,0 +1,43 @@
+appId: com.accops.desktop
+productName: AccOps
+copyright: Copyright © 2026 AccOps
+directories:
+  output: release
+asar: true
+extraResources:
+  - from: ../frontend/dist
+    to: frontend
+  - from: build/backend
+    to: backend
+  - from: build/chromium
+    to: chromium
+  - from: build/postgres
+    to: postgres
+files:
+  - dist/**/*
+  - package.json
+mac:
+  category: public.app-category.productivity
+  target:
+    - target: dmg
+      arch:
+        - arm64
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: entitlements.mac.plist
+  entitlementsInherit: entitlements.mac.plist
+  icon: ../frontend/public/logo-512.png
+  artifactName: AccOps-${version}-${arch}.${ext}
+dmg:
+  title: AccOps ${version}
+  sign: false
+  contents:
+    - x: 130
+      y: 220
+      type: file
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
+npmRebuild: false
+buildDependenciesFromSource: false

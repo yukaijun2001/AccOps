@@ -112,6 +112,18 @@ bash -c 'set -o pipefail; curl -fsSL https://raw.githubusercontent.com/yukaijun2
 - 非空且不是 AccOps 仓库的目标目录会被拒绝覆盖；如确需安装到该位置，请换一个目录或先自行备份。
 - 部署完成后，后续发现新版本直接在网页顶部点击 **强制更新**，不需要再登录终端操作。
 
+### macOS 独立客户端（桌面版）
+
+桌面版把 React 前端、FastAPI 后端、PostgreSQL 17 和自动化 Chrome 一起打包到 `AccOps.app`，安装后直接打开即可使用，无需 Docker 或终端：
+
+```bash
+cd desktop
+pnpm install
+pnpm run dist
+```
+
+产物位于 `desktop/release/AccOps-<version>-arm64.dmg`（当前第一版支持 Apple Silicon）。账号、数据库、浏览器资料和日志保存在 `~/Library/Application Support/AccOps`。构建、冒烟测试、签名限制与数据边界详见 [desktop/README.md](desktop/README.md)，实现计划见 [PLANS.md](PLANS.md)。
+
 ### Docker Compose 手动运维（可选）
 
 宿主机不用安装 Python、Node.js、pnpm、浏览器或 PostgreSQL，也不用创建 `.env`。启动脚本会先在本地代码干净且联网时**自动 `git pull --ff-only` 同步仓库最新版本**（本地有未提交修改或离线时自动跳过，也可通过 `ACCOPS_AUTO_UPDATE=0` 禁用），随后检测当前设备的 **curl、Git、Docker、Docker Compose v2 (≥ 2.20)、Docker Buildx 与 Docker 服务运行状态**，缺少什么就自动下载并补齐，最后构建镜像并无损启动服务：

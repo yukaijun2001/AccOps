@@ -169,7 +169,7 @@ export const OnboardingDrawer: React.FC = () => {
                       openRemoteDesktop()
                     }}
                   >
-                    远程桌面
+                    人工验证
                   </Button>
                 ) : null}
                 <Button
@@ -250,7 +250,7 @@ export const OnboardingDrawer: React.FC = () => {
         description="把最容易卡壳的 5 个问题都整理在这里了，照着做基本零踩坑。"
       />
       <Collapse
-        defaultActiveKey={['import-format', 'novnc-captcha']}
+        defaultActiveKey={['import-format', 'manual-verification']}
         items={NOVICE_FAQ_ITEMS.map((item) => ({
           key: item.key,
           label: <Text strong style={{ fontSize: 13 }}>{item.question}</Text>,
@@ -304,7 +304,7 @@ export const OnboardingDrawer: React.FC = () => {
                     openRemoteDesktop()
                   }}
                 >
-                  现在打开远程桌面 (noVNC)
+                  打开人工验证入口
                 </Button>
               ) : null}
             </div>

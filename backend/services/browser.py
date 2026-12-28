@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 from DrissionPage import ChromiumOptions, WebPage
 
+import platform_paths
 from core.constants import (
     BROWSER_PORT_MAX,
     BROWSER_PORT_MIN,
@@ -86,9 +87,13 @@ from services.system_resources import (
 logger = logging.getLogger(__name__)
 
 # 浏览器用户数据根目录
-PROFILES_DIR = Path(__file__).resolve().parent.parent / ".browser_profiles"
+PROFILES_DIR = platform_paths.browser_profiles_dir(
+    Path(__file__).resolve().parent.parent / ".browser_profiles"
+)
 # 自动化调试日志与截图目录
-AUTOMATION_LOGS_DIR = Path(__file__).resolve().parent.parent / ".automation_logs"
+AUTOMATION_LOGS_DIR = platform_paths.automation_logs_dir(
+    Path(__file__).resolve().parent.parent / ".automation_logs"
+)
 
 # 孤儿目录冷静期（秒）：避免新建未落库或刚启动的 Profile 被误判
 ORPHAN_GRACE_SECONDS = 600.0
@@ -280,6 +285,9 @@ def build_chromium_options(
     co = ChromiumOptions()
     co.set_address(f"127.0.0.1:{port}")
     co.set_user_data_path(str(data_dir))
+    configured_browser = os.environ.get("ACCOPS_CHROMIUM_BINARY", "").strip()
+    if configured_browser and Path(configured_browser).is_file():
+        co.set_browser_path(configured_browser)
     co.set_argument("--lang", language)
     co.set_argument("--accept-lang", language)
     co.set_argument("--disable-blink-features=AutomationControlled")
@@ -1429,7 +1437,7 @@ class BrowserManager:
         self._launching_profiles: set[int] = set()
         self._storage_lock = threading.Lock()
         self._post_stop_tasks: set[asyncio.Task] = set()
-        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        platform_paths.ensure_private_dir(PROFILES_DIR)
 
     @staticmethod
     def _load_mapping() -> dict[str, str]:
@@ -1444,7 +1452,7 @@ class BrowserManager:
 
     @staticmethod
     def _save_mapping(mapping: dict[str, str]) -> None:
-        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        platform_paths.ensure_private_dir(PROFILES_DIR)
         mapping_file = PROFILES_DIR / ".mapping.json"
         tmp_file = PROFILES_DIR / ".mapping.json.tmp"
         tmp_file.write_text(json.dumps(mapping, indent=2))

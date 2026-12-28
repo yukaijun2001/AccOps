@@ -185,10 +185,10 @@ function MainLayoutShell({ onLogout, collapsed, onToggle, onOpenRemoteDesktop }:
           </div>
           <div className="header-right">
             <PageSwitcher />
-            <Tooltip title="打开容器远程桌面 (noVNC)">
-              <Button type="text" aria-label="远程桌面" data-tour="header-vnc"
+            <Tooltip title="打开人工验证浏览器或远程桌面">
+              <Button type="text" aria-label="人工验证" data-tour="header-vnc"
                 icon={<DesktopOutlined />} onClick={onOpenRemoteDesktop}>
-                <span className="header-action-text">远程桌面</span>
+                <span className="header-action-text">人工验证</span>
               </Button>
             </Tooltip>
             <Tooltip title="使用引导与环境检测">

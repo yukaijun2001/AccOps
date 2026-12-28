@@ -139,6 +139,7 @@ class EnvironmentState:
             "ready": self.ready,
             "configured": configured,
             "docker": config.DOCKER,
+            "desktop": config.DESKTOP,
             "message": "" if self.ready else (DB_ERROR if configured else "请先设置数据库连接。"),
         }
 
@@ -146,6 +147,7 @@ class EnvironmentState:
         saved = self.saved
         return {
             "docker": config.DOCKER,
+            "desktop": config.DESKTOP,
             "host": saved.host,
             "port": saved.port,
             "frontend_port": saved.frontend_port,
@@ -237,6 +239,22 @@ def read_environment(request: Request, response: Response):
 def update_environment(update: dict, request: Request):
     state: EnvironmentState = request.app.state.environment
     with state.lock:
+        if config.DESKTOP:
+            managed_fields = {
+                "host",
+                "port",
+                "frontend_port",
+                "cors_origins",
+                "database_url",
+                "secret_key",
+            }
+            rejected = sorted(managed_fields.intersection(update))
+            if rejected:
+                raise HTTPException(
+                    409,
+                    "桌面客户端的本地服务、数据库与安全密钥由应用托管，不能在网页中修改："
+                    + "、".join(rejected),
+                )
         if config.DOCKER and {"database_url", "host", "port"}.intersection(update):
             raise HTTPException(422, "后端监听地址和数据库连接由 Docker Compose 管理。")
         for key in ("database_url", "secret_key"):

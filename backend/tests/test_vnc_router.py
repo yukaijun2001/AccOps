@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+import config
 from deps import (
     create_access_token,
     create_vnc_token,
@@ -127,6 +128,7 @@ def test_vnc_status_and_session_require_normal_jwt(vnc_app):
         assert sess.status_code == 200
         body = sess.json()
         assert body["available"] is True
+        assert body["mode"] == "docker"
         assert body["viewer_url"].startswith("/api/v1/novnc/vnc.html#autoconnect=1")
         assert "api%2Fv1%2Fws%2Fvnc%3Ftoken%3D" in body["viewer_url"]
 
@@ -165,6 +167,41 @@ def test_vnc_session_binds_focus_lease_to_running_target(vnc_app, monkeypatch):
     assert payload is not None
     assert payload["profile_id"] == 7
     assert payload["focus_lease_id"]
+
+
+def test_desktop_vnc_session_uses_native_window_without_novnc(vnc_app, monkeypatch):
+    calls: list[int] = []
+
+    def _focus(profile_id: int, **kwargs):
+        calls.append(profile_id)
+        return True
+
+    monkeypatch.setattr(config, "DESKTOP", True)
+    monkeypatch.setenv("ACCOPS_NOVNC_DIR", "/path/that/does/not/exist")
+    monkeypatch.setattr(vnc.browser_manager, "focus_window", _focus)
+    monkeypatch.setattr(vnc, "_active_focus_lease", None)
+
+    access = create_access_token({"sub": "admin"})
+    headers = {"Authorization": f"Bearer {access}"}
+    with TestClient(vnc_app) as client:
+        status_response = client.get("/api/v1/vnc/status", headers=headers)
+        session_response = client.post(
+            "/api/v1/vnc/session",
+            headers=headers,
+            json={"profile_id": 7},
+        )
+
+    assert status_response.json() == {"available": True, "mode": "native", "reason": ""}
+    assert session_response.status_code == 200
+    assert session_response.json() == {
+        "available": True,
+        "mode": "native",
+        "viewer_url": "",
+        "expires_in": vnc.VNC_SESSION_TTL_MINUTES * 60,
+        "focused": True,
+        "profile_id": 7,
+    }
+    assert calls == [7]
 
 
 def test_focus_keeper_keeps_refocusing_until_lease_lost(monkeypatch):

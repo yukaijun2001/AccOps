@@ -59,14 +59,14 @@ export const OnboardingTour: React.FC = () => {
       {
         title: '6. 环境配置（一般保持默认）',
         description:
-          'Docker 一键启动时已自动配好数据库与密钥；仅当需要改访问端口或登录有效期时才需要来这里调整。',
+          '不论 Docker 网页部署还是独立 Mac 客户端，基础运行配置都会由运行环境托管；通常只需按需调整登录有效期、Google OAuth，或网页部署的访问端口。',
         placement: 'right',
         target: () => queryTourTarget('[data-tour="nav-environment"]')!,
       },
       {
-        title: '7. 远程桌面 noVNC（过验证码神器）',
+        title: '7. 人工验证入口（过验证码神器）',
         description:
-          '自动登录遇到 Google 图片验证码或安全确认时，点这里即可看到容器里的真实浏览器画面，手动点过去后继续自动执行！',
+          '自动登录遇到 Google 图片验证码或安全确认时，点这里打开人工验证入口：Docker 版显示远程画面，独立 Mac 客户端会聚焦本机自动化 Chrome 窗口，完成后继续自动执行。',
         placement: 'bottomRight',
         target: () => queryTourTarget('[data-tour="header-vnc"]')!,
       },

@@ -155,7 +155,7 @@ export const OnboardingBannerCard: React.FC = () => {
                       icon={<DesktopOutlined />}
                       onClick={openRemoteDesktop}
                     >
-                      远程桌面
+                      人工验证
                     </Button>
                   ) : null}
                   <Button

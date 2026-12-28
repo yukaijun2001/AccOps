@@ -4,6 +4,7 @@ import { environmentChanges, environmentFields } from './environmentForm'
 
 const saved: Environment = {
   docker: false,
+  desktop: false,
   database_configured: true,
   secret_key_configured: true,
   oauth_client_secret_configured: true,
@@ -43,5 +44,32 @@ describe('environmentChanges', () => {
     expect(environmentChanges(saved, { ...fields, cors_origins: 'https://a.test, \n https://b.test' }))
       .toEqual({ cors_origins: ['https://a.test', 'https://b.test'] })
     expect(environmentChanges(saved, { ...fields, cors_origins: '' })).toEqual({ cors_origins: [] })
+  })
+
+  it('desktop mode only submits editable login and OAuth settings', () => {
+    const desktop: Environment = {
+      ...saved,
+      desktop: true,
+      host: '127.0.0.1',
+      port: 43210,
+      frontend_port: 43210,
+      cors_origins: [],
+    }
+    expect(environmentChanges(desktop, {
+      ...environmentFields(desktop),
+      host: '0.0.0.0',
+      port: 12345,
+      frontend_port: 23456,
+      cors_origins: 'https://ignored.test',
+      database_url: 'postgresql://ignored',
+      secret_key: 'ignored-signing-value-that-is-long-enough',
+      token_expire_minutes: 720,
+      oauth_client_id: 'desktop-client',
+      oauth_client_secret: 'desktop-client-secret',
+    })).toEqual({
+      token_expire_minutes: 720,
+      oauth_client_id: 'desktop-client',
+      oauth_client_secret: 'desktop-client-secret',
+    })
   })
 })

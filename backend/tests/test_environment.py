@@ -22,6 +22,7 @@ SETTINGS = "/api/v1/settings/environment"
 def isolated(tmp_path, monkeypatch):
     defaults = config.Environment()
     monkeypatch.setattr(config, "DOCKER", False)
+    monkeypatch.setattr(config, "DESKTOP", False)
     monkeypatch.setattr(config, "RUNTIME_DIR", tmp_path)
     monkeypatch.setattr(config, "ACTIVE", defaults)
     monkeypatch.setattr(config, "PORT", defaults.port)
@@ -69,7 +70,13 @@ def test_fresh_start_blocks_business_until_one_time_setup(client, tmp_path):
     assert result.status_code == 400 and URL not in result.text and not (tmp_path / "environment.json").exists()
     database.run_migrations.side_effect = None
     setup = client.post(SETUP, json={"database_url": URL})
-    assert setup.json() == {"configured": True, "ready": True, "message": "", "docker": False}
+    assert setup.json() == {
+        "configured": True,
+        "ready": True,
+        "message": "",
+        "docker": False,
+        "desktop": False,
+    }
     database.configure_database.assert_called_once_with(URL)
     assert config.DATABASE_URL == URL
     assert config.load_environment(tmp_path, tmp_path / ".env", {}) == config.ACTIVE
@@ -191,6 +198,54 @@ def test_compose_owns_database_and_internal_addresses(tmp_path, monkeypatch):
         assert URL not in (tmp_path / "environment.json").read_text()
         environment._check_bind.assert_not_called()
         environment._test_connection.assert_not_called()
+
+
+def test_desktop_settings_report_mode_lock_runtime_and_allow_user_preferences(
+    client,
+    tmp_path,
+    monkeypatch,
+):
+    client.post(SETUP, json={"database_url": URL})
+    login(client)
+    monkeypatch.setattr(config, "DESKTOP", True)
+
+    current = client.get(SETTINGS)
+    assert current.status_code == 200
+    assert current.json()["desktop"] is True
+
+    file = tmp_path / "environment.json"
+    before = file.read_bytes()
+    locked_values = {
+        "host": "0.0.0.0",
+        "port": 19001,
+        "frontend_port": 19002,
+        "cors_origins": ["http://elsewhere.invalid"],
+        "database_url": "postgresql+psycopg2://localhost/other",
+        "secret_key": "z" * 48,
+    }
+    for field, value in locked_values.items():
+        response = client.put(SETTINGS, json={field: value})
+        assert response.status_code == 409
+        assert "桌面客户端" in response.json()["detail"]
+        assert field in response.json()["detail"]
+        assert URL not in response.text
+        assert file.read_bytes() == before
+
+    allowed = client.put(
+        SETTINGS,
+        json={
+            "token_expire_minutes": 45,
+            "oauth_client_id": "desktop-client",
+            "oauth_client_secret": "desktop-secret",
+        },
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["desktop"] is True
+    assert allowed.json()["oauth_client_id"] == "desktop-client"
+    assert allowed.json()["oauth_client_secret_configured"] is True
+    assert config.ACCESS_TOKEN_EXPIRE_MINUTES == 45
+    assert "desktop-secret" not in allowed.text
+    assert URL not in allowed.text
 
 
 def test_compose_bootstrap_only_through_frontend(monkeypatch):

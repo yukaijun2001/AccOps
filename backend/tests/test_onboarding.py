@@ -10,6 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import config
 from deps import create_access_token
 from models import database as db_mod
 from models.database import get_db
@@ -172,6 +173,60 @@ def test_self_check_failure_does_not_mark_env_done(onboarding_client, monkeypatc
     assert payload["ok"] is False
     steps = {s["key"]: s["done"] for s in payload["onboarding"]["steps"]}
     assert steps["env_check"] is False
+
+
+def test_desktop_self_check_uses_app_specific_recovery_guidance(onboarding_client, monkeypatch):
+    client, _ = onboarding_client
+    monkeypatch.setattr(config, "DESKTOP", True)
+
+    def fail_database_probe(_query):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(onboarding_svc, "text", fail_database_probe)
+    monkeypatch.setattr(onboarding_svc, "find_chromium_binary", lambda: "/bundle/Google Chrome for Testing")
+
+    async def fake_probe(key: str, label: str, url: str, *, timeout: float = 6.0):
+        return {
+            "key": key,
+            "label": label,
+            "status": "ok",
+            "latency_ms": 12,
+            "message": "连通正常",
+            "suggestion": "",
+        }
+
+    monkeypatch.setattr(onboarding_svc, "_probe_http_endpoint", fake_probe)
+    response = client.post("/api/v1/onboarding/self-check")
+    assert response.status_code == 200
+    checks = {item["key"]: item for item in response.json()["checks"]}
+    suggestion = checks["database"]["suggestion"]
+    assert "重启 AccOps" in suggestion
+    assert "应用内环境状态" in suggestion and "桌面应用日志" in suggestion
+    assert "docker" not in suggestion.lower() and "start.sh" not in suggestion
+
+
+def test_desktop_missing_browser_prompts_reinstall_or_logs(onboarding_client, monkeypatch):
+    client, _ = onboarding_client
+    monkeypatch.setattr(config, "DESKTOP", True)
+    monkeypatch.setattr(onboarding_svc, "find_chromium_binary", lambda: None)
+
+    async def fake_probe(key: str, label: str, url: str, *, timeout: float = 6.0):
+        return {
+            "key": key,
+            "label": label,
+            "status": "ok",
+            "latency_ms": 12,
+            "message": "连通正常",
+            "suggestion": "",
+        }
+
+    monkeypatch.setattr(onboarding_svc, "_probe_http_endpoint", fake_probe)
+    response = client.post("/api/v1/onboarding/self-check")
+    checks = {item["key"]: item for item in response.json()["checks"]}
+    suggestion = checks["browser"]["suggestion"]
+    assert "重启 AccOps" in suggestion
+    assert "桌面应用日志" in suggestion
+    assert "docker" not in suggestion.lower() and "start.sh" not in suggestion
 
 
 def test_dismiss_and_restore_onboarding_banner(onboarding_client):
