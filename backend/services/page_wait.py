@@ -35,9 +35,10 @@ try:
     from DrissionPage.errors import (
         ContextLostError,
         ElementLostError,
+        NoRectError,
         PageDisconnectedError,
     )
-    _DP_REFRESH_ERRORS = (ElementLostError, ContextLostError, PageDisconnectedError)
+    _DP_REFRESH_ERRORS = (ElementLostError, ContextLostError, NoRectError, PageDisconnectedError)
     _DP_DISCONNECTED_ERRORS = (PageDisconnectedError,)
 except ImportError:
     logger.warning(
@@ -50,9 +51,10 @@ except ImportError:
 # DrissionPage 页面刷新/元素不可用异常的关键词 (兜底字符串匹配)
 _REFRESH_KEYWORDS = (
     "page is refreshed",
-    "Please wait until the page",
+    "please wait until the page",
     "is loading",
-    "has no location or size",  # 元素存在但不可见/不可交互
+    "no location or size",  # 元素存在但不可见/不可交互
+    "没有位置及大小",  # DrissionPage 中文 locale 的 NORECTERROR
     "element object is invalid",  # 页面整体/局部 JS 刷新导致元素引用失效
 )
 
@@ -72,7 +74,7 @@ def is_refresh_error(exc: Exception) -> bool:
     if _DP_REFRESH_ERRORS and isinstance(exc, _DP_REFRESH_ERRORS):
         return True
     # 兜底字符串匹配
-    msg = str(exc)
+    msg = str(exc).casefold()
     return any(kw in msg for kw in _REFRESH_KEYWORDS)
 
 
