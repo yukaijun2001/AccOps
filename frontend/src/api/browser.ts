@@ -187,6 +187,34 @@ export interface BrowserTabState {
   needs_manual: boolean;
 }
 
+export interface BrowserGuideFormField {
+  key: string;
+  label: string;
+  type: string;
+  input_type?: string | null;
+  required: boolean;
+  placeholder?: string;
+  autocomplete?: string | null;
+  max_length?: number | null;
+  inputmode?: string | null;
+  sensitive?: boolean;
+  options?: {
+    value: string;
+    label: string;
+  }[];
+}
+
+export interface BrowserGuideForm {
+  required: boolean;
+  step_key: string;
+  step_label: string;
+  title: string;
+  description: string;
+  fields: BrowserGuideFormField[];
+  submit_label: string;
+  missing_fields?: string[];
+}
+
 export interface BrowserPageState {
   running: boolean;
   profile_id: number | null;
@@ -206,7 +234,22 @@ export interface BrowserPageState {
   last_action: string;
   browser_state?: BrowserInstanceState | 'stopped' | string;
   manual_reason?: string;
+  guide_form?: BrowserGuideForm | null;
   tabs: BrowserTabState[];
+}
+
+export interface GuideFormSubmitPayload {
+  step_key: string;
+  values: Record<string, string>;
+  submit: boolean;
+}
+
+export interface GuideFormSubmitResult {
+  ok: boolean;
+  filled?: boolean;
+  submitted: boolean;
+  step_key?: string;
+  message?: string;
 }
 
 export const getBrowserPageState = (id: number) =>
@@ -214,3 +257,12 @@ export const getBrowserPageState = (id: number) =>
 
 export const getAccountBrowserPageState = (accountId: number) =>
   client.get<BrowserPageState>(`${BASE}/by-account/${accountId}/page-state`);
+
+export const submitGuideForm = (
+  profileId: number,
+  payload: GuideFormSubmitPayload,
+) =>
+  client.post<GuideFormSubmitResult>(
+    `${BASE}/${profileId}/form-submit`,
+    payload,
+  );

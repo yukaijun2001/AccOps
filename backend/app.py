@@ -89,6 +89,8 @@ def create_app() -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
         # FastAPI 默认的 422 会回显输入，包括连接串、恢复码和密钥。
+        if request.url.path.endswith("/form-submit"):
+            return JSONResponse(status_code=422, content={"detail": "表单提交字段或格式不正确。"})
         if request.url.path.endswith(("/environment/setup", "/settings/environment")):
             return JSONResponse(status_code=422, content={"detail": "环境配置字段或格式不正确。"})
         return await request_validation_exception_handler(request, exc)

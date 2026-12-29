@@ -39,6 +39,11 @@ import {
   CdpBrowserViewer,
   type CdpBrowserViewerHandle,
 } from './CdpBrowserViewer'
+import {
+  GuideFormCard,
+} from './GuideFormCard'
+import { isGuideFormActionable } from './guideForm'
+import './RemoteDesktopModal.css'
 
 export type { RemoteDesktopTarget }
 
@@ -109,6 +114,7 @@ export function RemoteDesktopModal({
     tone: 'success' | 'info' | 'warning'
   } | null>(null)
   const [cdpViewerState, setCdpViewerState] = useState<CdpViewerState>('connecting')
+  const [pageStateRefreshTick, setPageStateRefreshTick] = useState(0)
 
   const targetAccountId = target?.accountId ?? null
   const targetProfileId = target?.profileId ?? null
@@ -129,9 +135,18 @@ export function RemoteDesktopModal({
     session.requestKey === requestKey ? session.profileId : null,
     targetProfileId,
   )
+  const guideProfileId = resolvedProfileId ?? pageStateSnapshot?.state.profile_id ?? null
   const canFocusNative = nativeMode && canFocusNativeProfile(resolvedProfileId)
   const pageState =
     open && pageStateSnapshot?.key === pageStateKey ? pageStateSnapshot.state : null
+  const guideForm = pageState?.guide_form
+  const showGuideForm =
+    open
+    && !loading
+    && !error
+    && !resuming
+    && guideProfileId !== null
+    && isGuideFormActionable(guideForm)
 
   useEffect(() => {
     if (!open) {
@@ -139,6 +154,7 @@ export function RemoteDesktopModal({
       setPageStateSnapshot(null)
       setFocusFeedback(null)
       setCdpViewerState('connecting')
+      setPageStateRefreshTick(0)
       return
     }
 
@@ -238,7 +254,7 @@ export function RemoteDesktopModal({
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', handleVisibility)
     }
-  }, [open, pageStateKey, targetAccountId, targetProfileId])
+  }, [open, pageStateKey, pageStateRefreshTick, targetAccountId, targetProfileId])
 
   const handleRefresh = () => {
     setReloadTick((previous) => previous + 1)
@@ -517,6 +533,8 @@ export function RemoteDesktopModal({
       </Flex>
 
       <div
+        className="remote-desktop-stage"
+        data-guide-form={showGuideForm ? 'true' : undefined}
         style={{
           height: '74vh',
           minHeight: 460,
@@ -524,114 +542,125 @@ export function RemoteDesktopModal({
           overflow: 'hidden',
           background: '#141414',
           border: `1px solid ${token.colorBorderSecondary}`,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
         }}
       >
-        {loading ? (
-          <Flex vertical align="center" gap={12}>
-            <Spin size="large" />
-            <Text style={{ color: '#d9d9d9', fontSize: 13 }}>正在准备人工验证窗口...</Text>
-          </Flex>
-        ) : error ? (
-          <div style={{ maxWidth: 520, padding: 24 }}>
-            <Alert
-              type="warning"
-              showIcon
-              title="人工验证窗口暂不可用"
-              description={error}
-              action={
-                <Button size="small" onClick={handleRefresh}>
-                  重试
-                </Button>
-              }
-            />
-          </div>
-        ) : cdpMode ? (
-          <CdpBrowserViewer
-            ref={cdpViewerRef}
-            key={`${requestKey}:${sessionId}:${session.cdpGeneration}`}
-            streamUrl={streamUrl}
-            streamToken={streamToken}
-            sessionId={sessionId}
-            active={open && !loading && !error && !resuming}
-            onStateChange={(state) => {
-              if (activeSession?.sessionId === sessionId) {
-                setCdpViewerState(state)
-              }
-            }}
-            onRetry={handleRefresh}
-          />
-        ) : nativeMode ? (
-          <Flex
-            vertical
-            align="center"
-            justify="center"
-            gap={16}
-            style={{ width: '100%', height: '100%', padding: 32, textAlign: 'center' }}
-          >
-            <div
-              style={{
-                width: 88,
-                height: 88,
-                borderRadius: 24,
-                display: 'grid',
-                placeItems: 'center',
-                color: token.colorPrimary,
-                background: token.colorPrimaryBg,
-                fontSize: 38,
-              }}
-            >
-              <DesktopOutlined />
-            </div>
-            <div>
-              <Typography.Title level={4} style={{ margin: 0 }}>
-                {session.focused ? '自动化 Chrome 已切换到前台' : '使用本机自动化 Chrome 完成验证'}
-              </Typography.Title>
-              <Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
-                macOS 桌面版直接显示可见的 Chrome 验证窗口，不再通过容器 noVNC 转发画面。
-                完成验证后回到 AccOps 点击继续按钮即可。
-              </Text>
-            </div>
-            {!canFocusNative ? (
+        <div className="remote-desktop-surface">
+          {loading ? (
+            <Flex vertical align="center" gap={12}>
+              <Spin size="large" />
+              <Text style={{ color: '#d9d9d9', fontSize: 13 }}>正在准备人工验证窗口...</Text>
+            </Flex>
+          ) : error ? (
+            <div style={{ maxWidth: 520, padding: 24 }}>
               <Alert
                 type="warning"
                 showIcon
-                style={{ maxWidth: 560, textAlign: 'left' }}
-                title="当前没有可聚焦的验证浏览器"
-                description="请先打开目标账号对应的浏览器，或重新执行当前操作后再试。"
+                title="人工验证窗口暂不可用"
+                description={error}
+                action={
+                  <Button size="small" onClick={handleRefresh}>
+                    重试
+                  </Button>
+                }
               />
-            ) : (
-              <Button
-                type="primary"
-                icon={<DesktopOutlined />}
-                loading={focusing}
-                onClick={() => {
-                  void handleFocusNative()
+            </div>
+          ) : cdpMode ? (
+            <CdpBrowserViewer
+              ref={cdpViewerRef}
+              key={`${requestKey}:${sessionId}:${session.cdpGeneration}`}
+              streamUrl={streamUrl}
+              streamToken={streamToken}
+              sessionId={sessionId}
+              active={open && !loading && !error && !resuming}
+              onStateChange={(state) => {
+                if (activeSession?.sessionId === sessionId) {
+                  setCdpViewerState(state)
+                }
+              }}
+              onRetry={handleRefresh}
+            />
+          ) : nativeMode ? (
+            <Flex
+              vertical
+              align="center"
+              justify="center"
+              gap={16}
+              style={{ width: '100%', height: '100%', padding: 32, textAlign: 'center' }}
+            >
+              <div
+                style={{
+                  width: 88,
+                  height: 88,
+                  borderRadius: 24,
+                  display: 'grid',
+                  placeItems: 'center',
+                  color: token.colorPrimary,
+                  background: token.colorPrimaryBg,
+                  fontSize: 38,
                 }}
               >
-                再次聚焦验证浏览器
-              </Button>
-            )}
-            {activeFocusFeedback ? (
-              <Alert
-                type={activeFocusFeedback.tone}
-                showIcon
-                style={{ maxWidth: 560, textAlign: 'left' }}
-                title="窗口焦点"
-                description={activeFocusFeedback.text}
-              />
-            ) : null}
-          </Flex>
-        ) : viewerUrl ? (
-          <iframe
-            key={session.iframeNonce}
-            title="noVNC 远程桌面"
-            src={viewerUrl}
-            style={{ width: '100%', height: '100%', border: 0, display: 'block' }}
-            allow="clipboard-read; clipboard-write"
-          />
+                <DesktopOutlined />
+              </div>
+              <div>
+                <Typography.Title level={4} style={{ margin: 0 }}>
+                  {session.focused ? '自动化 Chrome 已切换到前台' : '使用本机自动化 Chrome 完成验证'}
+                </Typography.Title>
+                <Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
+                  macOS 桌面版直接显示可见的 Chrome 验证窗口，不再通过容器 noVNC 转发画面。
+                  完成验证后回到 AccOps 点击继续按钮即可。
+                </Text>
+              </div>
+              {!canFocusNative ? (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ maxWidth: 560, textAlign: 'left' }}
+                  title="当前没有可聚焦的验证浏览器"
+                  description="请先打开目标账号对应的浏览器，或重新执行当前操作后再试。"
+                />
+              ) : (
+                <Button
+                  type="primary"
+                  icon={<DesktopOutlined />}
+                  loading={focusing}
+                  onClick={() => {
+                    void handleFocusNative()
+                  }}
+                >
+                  再次聚焦验证浏览器
+                </Button>
+              )}
+              {activeFocusFeedback ? (
+                <Alert
+                  type={activeFocusFeedback.tone}
+                  showIcon
+                  style={{ maxWidth: 560, textAlign: 'left' }}
+                  title="窗口焦点"
+                  description={activeFocusFeedback.text}
+                />
+              ) : null}
+            </Flex>
+          ) : viewerUrl ? (
+            <iframe
+              key={session.iframeNonce}
+              title="noVNC 远程桌面"
+              src={viewerUrl}
+              style={{ width: '100%', height: '100%', border: 0, display: 'block' }}
+              allow="clipboard-read; clipboard-write"
+            />
+          ) : null}
+        </div>
+        {showGuideForm && guideForm && guideProfileId !== null ? (
+          <aside className="remote-desktop-guide">
+            <GuideFormCard
+              key={guideForm.step_key}
+              profileId={guideProfileId}
+              form={guideForm}
+              onSubmitted={() => {
+                setPageStateRefreshTick((previous) => previous + 1)
+              }}
+            />
+          </aside>
         ) : null}
       </div>
     </Modal>

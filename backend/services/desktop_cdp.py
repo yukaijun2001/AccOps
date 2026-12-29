@@ -23,6 +23,7 @@ from websockets.exceptions import ConnectionClosed
 
 from services.browser import browser_manager
 from services.desktop_browser_launcher import ensure_hidden_browser
+from services.guide_form import guide_form_lock
 from services.page_inspector import (
     PageTabSnapshot,
     sanitize_url_for_display,
@@ -804,12 +805,17 @@ class DesktopCdpViewerSession:
             if not isinstance(payload, dict):
                 await self._send_control({"type": "error", "message": "输入消息必须是 JSON 对象"})
                 continue
+            profile_lock = guide_form_lock(self.profile_id)
+            while not profile_lock.acquire(blocking=False):
+                await asyncio.sleep(0.02)
             try:
                 await self._dispatch_input(payload)
             except ValueError as exc:
                 await self._send_control({"type": "error", "message": str(exc)})
             except Exception as exc:
                 logger.debug("[desktop-cdp] 输入转发失败: %s", exc)
+            finally:
+                profile_lock.release()
 
     async def run(self) -> None:
         tasks = [

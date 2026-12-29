@@ -7,9 +7,10 @@ from sqlalchemy.orm import Session, joinedload
 from deps import verify_token
 from models.database import get_db
 from models.orm import Account, BrowserProfile
-from models.schemas import BrowserProfileCreate, BrowserProfileUpdate
+from models.schemas import BrowserProfileCreate, BrowserProfileUpdate, GuideFormSubmitRequest
 from services import runtime_config
 from services.browser import BrowserPoolFullError, browser_manager
+from services.guide_form import GuideFormError
 from services.storage_maintenance import storage_maintenance
 
 router = APIRouter(
@@ -260,6 +261,27 @@ async def get_browser_status(profile_id: int):
 async def get_browser_page_state(profile_id: int):
     """实时识别指定浏览器配置当前页面与所处业务流程（零副作用只读）。"""
     return await asyncio.to_thread(browser_manager.inspect_page_state, profile_id)
+
+
+@router.get("/{profile_id}/form-state")
+async def get_browser_form_state(profile_id: int):
+    """读取当前页面是否需要人工补填字段；不返回页面中已有的值。"""
+    return await asyncio.to_thread(browser_manager.inspect_guide_form, profile_id)
+
+
+@router.post("/{profile_id}/form-submit")
+async def submit_browser_form(profile_id: int, data: GuideFormSubmitRequest):
+    """把表单值一次写入当前页面；请求值不持久化、不写入日志。"""
+    try:
+        return await asyncio.to_thread(
+            browser_manager.submit_guide_form,
+            profile_id,
+            step_key=data.step_key,
+            values=data.values,
+            submit=data.submit,
+        )
+    except GuideFormError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 @router.post("/{profile_id}/focus")

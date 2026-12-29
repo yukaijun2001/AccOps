@@ -142,6 +142,26 @@ class BrowserProfileUpdate(BrowserProfileBase):
     pass
 
 
+class GuideFormSubmitRequest(BaseModel):
+    """人工补填表单提交；值只在当前请求内使用，不落库、不回显。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step_key: str = Field(min_length=1, max_length=128)
+    values: dict[str, str] = Field(min_length=1, max_length=20)
+    submit: bool = True
+
+    @field_validator("values")
+    @classmethod
+    def validate_values(cls, values: dict[str, str]) -> dict[str, str]:
+        for key, value in values.items():
+            if not isinstance(key, str) or not key or len(key) > 32:
+                raise ValueError("字段标识格式不正确")
+            if not isinstance(value, str) or len(value) > 4096:
+                raise ValueError("字段内容格式不正确")
+        return values
+
+
 # ---- Google Payments 配置 ----
 
 def _passes_luhn(number: str) -> bool:

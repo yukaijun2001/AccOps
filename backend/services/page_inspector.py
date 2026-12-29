@@ -13,11 +13,12 @@ from __future__ import annotations
 import json
 import logging
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from services.account_abandoned import is_google_account_abandoned
+from services.guide_form import clear_guide_form_runtime, inspect_guide_form
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +213,8 @@ class BrowserPageState:
     summary: str
     last_action: str = ""
     tabs: list[dict[str, Any]] = field(default_factory=list)
+    active_tab_id: str = ""
+    guide_form: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -232,6 +235,8 @@ class BrowserPageState:
             "summary": self.summary,
             "last_action": self.last_action,
             "tabs": self.tabs,
+            "active_tab_id": self.active_tab_id,
+            "guide_form": self.guide_form,
         }
 
 
@@ -843,6 +848,7 @@ def classify_browser_tabs(
         summary=summary,
         last_action=last_action,
         tabs=[item.to_dict() for item in classified],
+        active_tab_id=primary.tab_id,
     )
 
 
@@ -926,9 +932,12 @@ def inspect_browser_instance(
     page: Any = None,
     last_action: str = "",
     running: bool = True,
+    browser_state: str = "",
 ) -> BrowserPageState:
     """对单个浏览器实例执行实时页面与流程识别。"""
     if not running:
+        if profile_id is not None:
+            clear_guide_form_runtime(profile_id)
         return classify_browser_tabs(
             [],
             profile_id=profile_id,
@@ -939,10 +948,31 @@ def inspect_browser_instance(
     tabs = fetch_cdp_tabs(port)
     if tabs is None:
         tabs = _fallback_tabs_from_page(page)
-    return classify_browser_tabs(
+    state = classify_browser_tabs(
         tabs,
         profile_id=profile_id,
         account_id=account_id,
         last_action=last_action,
         running=True,
     )
+    can_inspect_form = (
+        port
+        and browser_state in ("waiting_manual", "idle")
+        and state.stage not in ("abandoned", "recaptcha", "manual_verify")
+    )
+    if can_inspect_form:
+        state = replace(
+            state,
+            guide_form=inspect_guide_form(
+                port,
+                profile_id=profile_id,
+                target_id=state.active_tab_id,
+                last_action=last_action,
+                browser_state=browser_state,
+            ),
+        )
+    elif running and profile_id is not None:
+        # 离开表单页面、进入 busy 或人工验证关卡时立即丢弃停顿签名，
+        # 防止之后回到同一页面直接命中旧时间戳。
+        clear_guide_form_runtime(profile_id)
+    return state

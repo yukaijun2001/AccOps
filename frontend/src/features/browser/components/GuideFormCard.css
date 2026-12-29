@@ -1,0 +1,75 @@
+.guide-form-card {
+  height: 100%;
+  overflow: auto;
+  color: var(--guide-form-text);
+  background: var(--guide-form-bg);
+  border-left: 1px solid var(--guide-form-border);
+}
+
+.guide-form-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+}
+
+.guide-form-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+}
+
+.guide-form-icon {
+  display: grid;
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  font-size: 17px;
+  background: var(--guide-form-icon-bg);
+  border-radius: 9px;
+}
+
+.guide-form-meta,
+.guide-form-field__label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.guide-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.guide-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.guide-form-field__label {
+  align-items: baseline;
+  color: var(--guide-form-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.guide-form-field__error {
+  color: var(--guide-form-error);
+  font-size: 12px;
+}
+
+@media (max-width: 960px) {
+  .guide-form-card {
+    flex: 0 0 auto;
+    width: 100%;
+    max-height: 45%;
+    border-top: 1px solid var(--guide-form-border);
+    border-left: 0;
+  }
+}

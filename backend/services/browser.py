@@ -58,6 +58,13 @@ from services.cancellation import (
     check_active_cancel,
     sleep_active_cancel,
 )
+from services.guide_form import (
+    GuideFormError,
+    clear_guide_form_runtime,
+)
+from services.guide_form import (
+    submit_guide_form as submit_browser_guide_form,
+)
 from services.page_inspector import (
     fetch_cdp_tabs,
     inspect_browser_instance,
@@ -1623,6 +1630,7 @@ class BrowserManager:
         with self._state_lock:
             for profile_id in dead:
                 inst = self._instances.pop(profile_id, None)
+                clear_guide_form_runtime(profile_id)
                 if inst and inst.port is not None:
                     self._allocated_ports.discard(inst.port)
                 if inst and inst.account_id is not None:
@@ -1654,6 +1662,7 @@ class BrowserManager:
             self._launching_profiles.clear()
 
         for profile_id, instance in popped:
+            clear_guide_form_runtime(profile_id)
             pid = self._instance_pid(instance)
 
             if self._process_alive(pid):
@@ -1687,6 +1696,8 @@ class BrowserManager:
             popped = self._instances.pop(profile_id, None)
             if popped and popped.port is not None:
                 self._allocated_ports.discard(popped.port)
+            if popped is not None:
+                clear_guide_form_runtime(profile_id)
         if popped is not None:
             self._clear_account_job(popped.account_id)
         logger.info(f"[browser] is_running 探测到僵尸 instance, 已清理: profile_id={profile_id}")
@@ -2565,6 +2576,8 @@ class BrowserManager:
 
         with self._state_lock:
             instance = self._instances.pop(profile_id, None)
+            if instance is not None:
+                clear_guide_form_runtime(profile_id)
         if not instance:
             return
 
@@ -2782,6 +2795,7 @@ class BrowserManager:
             page=page,
             last_action=last_action,
             running=bool(running and inst is not None),
+            browser_state=browser_state if (running and inst is not None) else "",
         )
         payload = state.to_dict()
         payload["browser_state"] = browser_state if (running and inst is not None) else "stopped"
@@ -2810,11 +2824,94 @@ class BrowserManager:
             page=None,
             last_action="",
             running=False,
+            browser_state="",
         )
         payload = state.to_dict()
         payload["browser_state"] = "stopped"
         payload["manual_reason"] = ""
         return payload
+
+    def inspect_guide_form(self, profile_id: int) -> dict[str, Any]:
+        """返回当前 profile 可用的结构化补填表单，不包含用户或页面已有值。"""
+        if not self.is_running(profile_id):
+            return {
+                "running": False,
+                "profile_id": profile_id,
+                "browser_state": "stopped",
+                "manual_reason": "",
+                "guide_form": None,
+            }
+        state = self.inspect_page_state(profile_id)
+        return {
+            "running": bool(state.get("running")),
+            "profile_id": profile_id,
+            "browser_state": state.get("browser_state", ""),
+            "manual_reason": state.get("manual_reason", ""),
+            "guide_form": state.get("guide_form"),
+        }
+
+    def submit_guide_form(
+        self,
+        profile_id: int,
+        *,
+        step_key: str,
+        values: dict[str, str],
+        submit: bool = True,
+    ) -> dict[str, Any]:
+        """把人工补填值直接写入当前页面；值不持久化、不进入日志。"""
+        if not self.is_running(profile_id):
+            raise GuideFormError(
+                "浏览器当前未运行",
+                code="browser_not_running",
+                status_code=409,
+            )
+        with self._state_lock:
+            inst = self._instances.get(profile_id)
+            if inst is None:
+                raise GuideFormError(
+                    "浏览器当前未运行",
+                    code="browser_not_running",
+                    status_code=409,
+                )
+            port = inst.port
+            last_action = inst.last_action
+            browser_state = inst.state
+            account_id = inst.account_id
+            page = inst.page
+            target_id = str(getattr(page, "tab_id", "") or "")
+        state = inspect_browser_instance(
+            profile_id=profile_id,
+            account_id=account_id,
+            port=port,
+            page=page,
+            last_action=last_action,
+            running=True,
+            browser_state=browser_state,
+        )
+        if state.stage in ("abandoned", "recaptcha", "manual_verify"):
+            raise GuideFormError(
+                "当前是人机验证或账号状态关卡，请使用人工接管入口",
+                code="form_not_active",
+                status_code=409,
+            )
+        if state.guide_form is None:
+            raise GuideFormError(
+                "当前页面没有可补填字段",
+                code="form_not_found",
+                status_code=409,
+            )
+        if state.active_tab_id:
+            target_id = state.active_tab_id
+        return submit_browser_guide_form(
+            port,
+            profile_id=profile_id,
+            target_id=target_id,
+            last_action=last_action,
+            browser_state=browser_state,
+            step_key=step_key,
+            values=values,
+            submit=submit,
+        )
 
     def get_cookies(self, profile_id: int) -> dict[str, str]:
         """从浏览器实例提取 Google 域的 cookies
