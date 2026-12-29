@@ -223,6 +223,11 @@ class AccountService:
             "region_verified_at": (
                 account.region_verified_at.isoformat() if account.region_verified_at else None
             ),
+            "recharge_status": account.recharge_status or "",
+            "recharge_message": account.recharge_message or "",
+            "recharge_checked_at": (
+                account.recharge_checked_at.isoformat() if account.recharge_checked_at else None
+            ),
             "payment_status": (account.payment_profile.status or "") if account.payment_profile else "",
             "payment_country": (
                 (account.payment_profile.country or "").upper() if account.payment_profile else ""

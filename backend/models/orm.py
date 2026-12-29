@@ -89,6 +89,9 @@ class Account(Base):
     region_source = Column(String(16), nullable=False, default="", server_default="")  # 地区来源: "" | "verified"(实测) | "manual"(手动)
     region_profile_id = Column(String(64), nullable=False, default="", server_default="")  # 实测到的 Payments Profile ID
     region_verified_at = Column(TIMESTAMP(timezone=True), nullable=True)  # 地区确认时间
+    recharge_status = Column(String(16), nullable=False, default="", server_default="")  # 充值支持: "" | "supported" | "unsupported" | "error"
+    recharge_message = Column(String(255), nullable=False, default="", server_default="")  # 最近一次充值检测说明
+    recharge_checked_at = Column(TIMESTAMP(timezone=True), nullable=True)  # 充值支持检测时间
     status = Column(String, default="")  # 账号状态: "" | "retired" | "unusable" | "abandoned"
     notes = Column(Text, default="")
     created_at = Column(TIMESTAMP(timezone=True), default=lambda: datetime.now(UTC))

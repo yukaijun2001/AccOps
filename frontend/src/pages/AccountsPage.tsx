@@ -24,6 +24,7 @@ import type { ResizeCallbackData } from 'react-resizable';
 import {
   ApartmentOutlined,
   CompassOutlined,
+  CreditCardOutlined,
   PlusOutlined,
   SearchOutlined,
   EnvironmentOutlined,
@@ -58,6 +59,8 @@ import {
   batchUpdateRegion,
   batchCheckRegions,
   checkAccountRegion,
+  batchCheckRecharges,
+  checkAccountRecharge,
   cancelPasswordBatch,
   cancelDeviceSignoutBatch,
   getDeviceSignoutBatch,
@@ -222,8 +225,10 @@ const AccountsPage: React.FC = () => {
 
   // 地区检测与手动标记状态
   const [regionLoading, setRegionLoading] = useState<Set<number>>(new Set());
+  const [rechargeLoading, setRechargeLoading] = useState<Set<number>>(new Set());
   const [statusUpdating, setStatusUpdating] = useState<Set<number>>(new Set());
   const [batchRegionProbing, setBatchRegionProbing] = useState(false);
+  const [batchRechargeProbing, setBatchRechargeProbing] = useState(false);
   const [batchRegionMarking, setBatchRegionMarking] = useState(false);
 
   // 批量导出
@@ -1431,6 +1436,56 @@ const AccountsPage: React.FC = () => {
     }
   };
 
+  const handleCheckSingleRecharge = async (record: Account) => {
+    const id = record.id;
+    setRechargeLoading((prev) => updateLoadingAccountSet(prev, id, true));
+    try {
+      const { data } = await checkAccountRecharge(id);
+      if (data.status === 'supported') {
+        msg.success(`${record.email}：${data.message}`);
+      } else if (data.status === 'unsupported') {
+        msg.warning(`${record.email}：${data.message}`);
+      } else if (data.status === 'no_login' || data.status === 'auth_expired') {
+        msg.warning(`${record.email}：${data.message}`);
+      } else {
+        msg.error(`${record.email}：${data.message}`);
+      }
+      void loadAccounts();
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '检测充值支持失败'));
+    } finally {
+      setRechargeLoading((prev) => updateLoadingAccountSet(prev, id, false));
+    }
+  };
+
+  const handleBatchCheckRecharge = async () => {
+    if (batchRechargeProbing) return;
+    const ids = selectedRowKeys
+      .map(Number)
+      .filter((id) => Number.isInteger(id) && id > 0);
+    const selectedIds = ids.length > 0 ? ids : undefined;
+    setBatchRechargeProbing(true);
+    try {
+      const { data } = await batchCheckRecharges(
+        selectedIds
+          ? { accountIds: selectedIds, onlyUnknown: false }
+          : { onlyUnknown: true },
+      );
+      if (data.total === 0) {
+        msg.info(data.message);
+      } else if (data.supported_count + data.unsupported_count > 0) {
+        msg.success(data.message);
+        void loadAccounts();
+      } else {
+        msg.warning(data.message);
+      }
+    } catch (error: unknown) {
+      msg.error(getErrorMessage(error, '批量检测充值支持失败'));
+    } finally {
+      setBatchRechargeProbing(false);
+    }
+  };
+
   const handleBatchSetRegion = async (regionCode: string) => {
     const ids = selectedRowKeys.map(Number);
     if (ids.length === 0) {
@@ -1654,6 +1709,7 @@ const AccountsPage: React.FC = () => {
     signoutNeedsManual: signoutNeedsManualSet,
     signoutReadyToResume: signoutReadyToResumeSet,
     regionLoading,
+    rechargeLoading,
     shareGoogleOneRunning: shareGoogleOneRunningSet,
     statusUpdating,
     loginFailHints,
@@ -1661,6 +1717,7 @@ const AccountsPage: React.FC = () => {
     masked,
     onChangePassword: (account) => openChangePasswordFor([account]),
     onCheckRegion: handleCheckSingleRegion,
+    onCheckRecharge: handleCheckSingleRecharge,
     onCopyFullAccount: copyFullAccount,
     onCopyText: copyToClipboard,
     onCopyTotpCode: copyTOTPCode,
@@ -1888,6 +1945,26 @@ const AccountsPage: React.FC = () => {
               aria-label="检测地区"
             >
               {selectedRowKeys.length > 0 ? `检测地区 ${selectedRowKeys.length}` : '检测地区'}
+            </Button>
+          </Tooltip>
+          <Tooltip
+            title={
+              selectedRowKeys.length > 0
+                ? `检测已选 ${selectedRowKeys.length} 个账号的 Ultra 20x 充值支持`
+                : '一键检测所有已登录且尚未检测的账号（以能否弹出添加支付方式为准）'
+            }
+          >
+            <Button
+              type={selectedRowKeys.length > 0 ? 'primary' : 'default'}
+              ghost={selectedRowKeys.length > 0}
+              icon={<CreditCardOutlined />}
+              loading={batchRechargeProbing}
+              onClick={handleBatchCheckRecharge}
+              aria-label="检测充值支持"
+            >
+              {selectedRowKeys.length > 0
+                ? `检测充值 ${selectedRowKeys.length}`
+                : '检测充值'}
             </Button>
           </Tooltip>
           <Dropdown

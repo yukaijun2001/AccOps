@@ -178,6 +178,44 @@ export const batchCheckRegions = (
 export const checkAccountRegion = (accountId: number) =>
   client.post<RegionProbeItem>(`${API_PREFIX}/accounts/${accountId}/check-region`);
 
+export interface RechargeProbeItem {
+  account_id: number;
+  email: string;
+  status:
+    | 'supported'
+    | 'unsupported'
+    | 'no_login'
+    | 'auth_expired'
+    | 'not_found'
+    | 'busy'
+    | 'error'
+    | string;
+  recharge_status: '' | 'supported' | 'unsupported' | 'error' | string;
+  message: string;
+  checked_at?: string | null;
+}
+
+export interface BatchRechargeProbeResponse {
+  total: number;
+  supported_count: number;
+  unsupported_count: number;
+  error_count: number;
+  no_login_count: number;
+  message: string;
+  results: RechargeProbeItem[];
+}
+
+export const batchCheckRecharges = (
+  options: { accountIds?: number[]; onlyUnknown?: boolean } = {},
+) =>
+  client.post<BatchRechargeProbeResponse>(`${API_PREFIX}/accounts/check-recharge`, {
+    account_ids: options.accountIds && options.accountIds.length > 0 ? options.accountIds : null,
+    only_unknown: options.onlyUnknown ?? true,
+  });
+
+export const checkAccountRecharge = (accountId: number) =>
+  client.post<RechargeProbeItem>(`${API_PREFIX}/accounts/${accountId}/check-recharge`);
+
 export interface ExportAccountItem {
   id: number;
   email: string;

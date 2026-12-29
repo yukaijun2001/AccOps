@@ -47,6 +47,9 @@ export interface Account {
   region_source?: '' | 'verified' | 'manual' | string;
   region_profile_id?: string;
   region_verified_at?: string | null;
+  recharge_status?: '' | 'supported' | 'unsupported' | 'error' | string;
+  recharge_message?: string;
+  recharge_checked_at?: string | null;
   payment_status?: string;
   payment_country?: string;
   notes?: string;

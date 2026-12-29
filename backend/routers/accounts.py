@@ -24,6 +24,7 @@ from services.account import (
     format_account_export_line,
 )
 from services.account_import_parser import parse_account_import_line
+from services.recharge_probe import batch_probe_recharges, probe_account_recharge
 from services.region import batch_probe_regions, batch_set_manual_region, probe_account_region
 
 router = APIRouter(prefix="/accounts", tags=["账号"], dependencies=[Depends(verify_token)])
@@ -415,6 +416,20 @@ class CheckRegionRequest(BaseModel):
     only_unknown: bool = True
 
 
+class CheckRechargeRequest(BaseModel):
+    account_ids: list[int] | None = None
+    only_unknown: bool = True
+
+
+@router.post("/check-recharge")
+async def check_accounts_recharge(data: CheckRechargeRequest):
+    """批量检测账号是否能弹出 Ultra 20x 的添加支付方式页面。"""
+    return await batch_probe_recharges(
+        account_ids=data.account_ids or None,
+        only_unknown=data.only_unknown,
+    )
+
+
 @router.post("/check-region")
 async def check_accounts_region(data: CheckRegionRequest):
     """批量纯 HTTP 探测账号 Google Payments 地区（无需浏览器、无需填卡）"""
@@ -438,6 +453,17 @@ async def check_single_account_region(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, probe_account_region, account_id)
+
+
+@router.post("/{account_id}/check-recharge")
+async def check_single_account_recharge(
+    account_id: int,
+    svc: AccountService = Depends(get_account_service),
+):
+    """单个账号检测 Ultra 20x 充值支持。"""
+    if not svc.get_by_id(account_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
+    return await probe_account_recharge(account_id)
 
 
 @router.put("/{account_id}")

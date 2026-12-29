@@ -2,6 +2,7 @@ import { Button, Flex, Space, Tag, Tooltip, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
   CopyOutlined,
+  CreditCardOutlined,
   CrownOutlined,
   DeleteOutlined,
   DesktopOutlined,
@@ -29,6 +30,7 @@ import {
   getFamilyGroupAccent,
 } from '@/features/family/familyUtils'
 import { getAccountRegionMeta } from '@/features/region/regionUtils'
+import { getAccountRechargeMeta } from '@/features/recharge/rechargeUtils'
 import type { AccountStatus } from '@/constants/accountStatus'
 import { AccountStatusSelect } from '@/components/AccountStatusSelect'
 import { buildNewPasswordTooltip, formatPasswordChangedTime } from '@/features/password/passwordUtils'
@@ -50,6 +52,7 @@ interface CreateAccountTableColumnsOptions {
   signoutNeedsManual?: Set<number>
   signoutReadyToResume?: Set<number>
   regionLoading: Set<number>
+  rechargeLoading: Set<number>
   shareGoogleOneRunning: Set<number>
   statusUpdating: Set<number>
   loginFailHints: Record<number, string>
@@ -57,6 +60,7 @@ interface CreateAccountTableColumnsOptions {
   masked: boolean
   onChangePassword: (account: Account) => void
   onCheckRegion: (account: Account) => void
+  onCheckRecharge: (account: Account) => void
   onCopyFullAccount: (account: Account) => void
   onCopyText: (text: string, label: string) => void
   onCopyTotpCode: (secret: string) => void
@@ -87,6 +91,7 @@ export function createAccountTableColumns({
   signoutNeedsManual,
   signoutReadyToResume,
   regionLoading,
+  rechargeLoading,
   shareGoogleOneRunning,
   statusUpdating,
   loginFailHints,
@@ -94,6 +99,7 @@ export function createAccountTableColumns({
   masked,
   onChangePassword,
   onCheckRegion,
+  onCheckRecharge,
   onCopyFullAccount,
   onCopyText,
   onCopyTotpCode,
@@ -336,6 +342,26 @@ export function createAccountTableColumns({
       },
     },
     {
+      title: '充值',
+      key: 'recharge',
+      width: 96,
+      render: (_, record) => {
+        if (record._rowKind === 'group-placeholder') return null
+        const meta = getAccountRechargeMeta({
+          status: record.recharge_status,
+          message: record.recharge_message,
+          checkedAt: record.recharge_checked_at,
+        })
+        return (
+          <Tooltip title={<span style={{ whiteSpace: 'pre-wrap' }}>{meta.tooltip}</span>}>
+            <Tag color={meta.color} style={{ margin: 0, fontSize: 11 }}>
+              {meta.label}
+            </Tag>
+          </Tooltip>
+        )
+      },
+    },
+    {
       title: '备注',
       dataIndex: 'notes',
       key: 'notes',
@@ -378,6 +404,8 @@ export function createAccountTableColumns({
             ? '修改密码中…'
             : regionLoading.has(record.id)
               ? '检测地区中…'
+              : rechargeLoading.has(record.id)
+                ? '检测充值中…'
               : null
 
         if (!opState?.runningOpKey && (needsManualPassword || needsManualSignout)) {
@@ -461,7 +489,7 @@ export function createAccountTableColumns({
     {
       title: '操作',
       key: 'actions',
-      width: 372,
+      width: 404,
       render: (_, record) => {
         if (record._rowKind === 'group-placeholder') return null
         const isRunning = browserRunning.has(record.id)
@@ -484,6 +512,7 @@ export function createAccountTableColumns({
             ? '当前有其它自动化任务在运行，请稍候'
             : '登出除本机之外的所有 Google 设备'
         const isRegionLoading = regionLoading.has(record.id)
+        const isRechargeLoading = rechargeLoading.has(record.id)
         const isShareGoogleOneRunning = shareGoogleOneRunning.has(record.id)
         const canShareGoogleOne = Boolean(record.has_cookies) || isRunning
         const browserHint = browserActionHint(isRunning, isBrowserLoading)
@@ -493,6 +522,12 @@ export function createAccountTableColumns({
           : record.has_cookies
             ? '纯 HTTP 检测 Google 地区（无需开浏览器）'
             : '未保存 Cookies，请先登录后再检测地区'
+        const canCheckRecharge = Boolean(record.has_cookies) || isRunning
+        const rechargeHint = isRechargeLoading
+          ? '正在检测 Ultra 20x 充值支持…'
+          : canCheckRecharge
+            ? '检测 Ultra 20x 是否支持充值（是否弹出添加支付方式）'
+            : '未保存 Cookies 且浏览器未启动，请先登录后再检测充值'
         const shareGoogleOneHint = isShareGoogleOneRunning
           ? '正在开启 Share Google One with family...'
           : canShareGoogleOne
@@ -544,6 +579,22 @@ export function createAccountTableColumns({
                   )
                 }
                 onClick={() => onCheckRegion(record)}
+              />
+            </Tooltip>
+            <Tooltip title={rechargeHint}>
+              <Button
+                aria-label="检测充值支持"
+                type="text"
+                size="small"
+                disabled={isRechargeLoading || !canCheckRecharge}
+                icon={
+                  isRechargeLoading ? (
+                    <LoadingOutlined style={{ color: '#1677ff' }} />
+                  ) : (
+                    <CreditCardOutlined style={{ color: canCheckRecharge ? '#2f54eb' : '#d9d9d9' }} />
+                  )
+                }
+                onClick={() => onCheckRecharge(record)}
               />
             </Tooltip>
             {record.is_family_owner ? (
