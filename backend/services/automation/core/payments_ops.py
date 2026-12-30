@@ -6241,6 +6241,31 @@ _CLOSE_PROFILE_TASK_LABEL = "关闭支付资料"
 _CLOSE_PROFILE_RESUME_LABEL = "继续关闭支付资料"
 _CLOSE_PROFILE_VERIFY_ATTEMPTS = 3
 _CLOSE_PROFILE_VERIFY_DELAY_SECONDS = 2.0
+# 一个账号可能绑定多个 Payments profile：每关掉一个都要再回 Settings 检查是否
+# 还有下一个，直到 Settings 不再显示支付资料（全部关完后 Google 会把 Settings
+# 重定向到 /gp/w/home/signup 的「Add a payment method」画面）。上限只用于防止
+# 异常情况下无限循环。
+_CLOSE_PROFILE_MAX_ROUNDS = 20
+
+
+def _close_profile_snapshot_identity(snapshot: PaymentsSettingsSnapshot | None) -> str:
+    """用于判断关闭后 Settings 上显示的是不是另一个 Payments profile。"""
+    if snapshot is None:
+        return ""
+    profile_id = (getattr(snapshot, "profile_id", "") or "").strip().upper()
+    if profile_id:
+        return f"profile:{profile_id}"
+    country_code = (getattr(snapshot, "country_code", "") or "").strip().upper()
+    return f"country:{country_code}" if country_code else ""
+
+
+def _close_profile_snapshot_label(snapshot: PaymentsSettingsSnapshot | None) -> str:
+    if snapshot is None:
+        return "未知地区"
+    return (
+        f"{snapshot.country_name or snapshot.country_code or '未知地区'}"
+        f"{f' · {snapshot.profile_id}' if snapshot.profile_id else ''}"
+    )
 
 
 def _record_close_profile_result(
@@ -6454,36 +6479,49 @@ def close_payments_profile_sync(
                 extra=extra,
             )
 
-        if snapshot is not None:
-            tracker.step(
-                "检查支付资料",
-                "ok",
-                f"{snapshot.country_name or snapshot.country_code or '未知地区'}"
-                f"{f' · {snapshot.profile_id}' if snapshot.profile_id else ''}",
-            )
+        closed_count = 0
+        closed_profile_ids: list[str] = []
+        extra["closed_profile_count"] = 0
+        extra["closed_profile_ids"] = []
 
-        check_active_cancel(cancel_token)
-        tracker.step("关闭支付资料", "info")
-        authuser, close_status = _close_old_profile(
-            page,
-            pwd,
-            totp_secret,
-            authuser=authuser,
-            cancel_token=cancel_token,
-            tracker=tracker,
-            email=email,
-            task_label=_CLOSE_PROFILE_TASK_LABEL,
-            resume_label=_CLOSE_PROFILE_RESUME_LABEL,
-        )
-        extra["close_status_code"] = close_status
-        if close_status is None:
-            tracker.step("确认支付资料状态", "skip", "当前已无 Payments profile")
-        else:
+        # 循环关闭：账号可能绑定多个 Payments profile，关掉一个之后要回 Settings
+        # 再看还有没有下一个；全部关完后 Google 会把 Settings 重定向到
+        # /gp/w/home/signup 的「Add a payment method」画面（_is_no_profile_landing），
+        # 此时 _settings_snapshot_for 返回 has_profile=False，循环结束。
+        while True:
+            current_identity = _close_profile_snapshot_identity(snapshot)
+            if snapshot is not None:
+                tracker.step("检查支付资料", "ok", _close_profile_snapshot_label(snapshot))
+
+            check_active_cancel(cancel_token)
+            if closed_count:
+                tracker.step("关闭支付资料", "info", f"关闭第 {closed_count + 1} 个 Payments profile")
+            else:
+                tracker.step("关闭支付资料", "info")
+            authuser, close_status = _close_old_profile(
+                page,
+                pwd,
+                totp_secret,
+                authuser=authuser,
+                cancel_token=cancel_token,
+                tracker=tracker,
+                email=email,
+                task_label=_CLOSE_PROFILE_TASK_LABEL,
+                resume_label=_CLOSE_PROFILE_RESUME_LABEL,
+            )
+            extra["close_status_code"] = close_status
+            if close_status is None:
+                tracker.step("确认支付资料状态", "skip", "当前已无 Payments profile")
+                break
             tracker.step("支付资料关闭请求已提交", "ok", f"HTTP {close_status}")
 
-        final_closed = close_status is None
-        final_snapshot: PaymentsSettingsSnapshot | None = None
-        if not final_closed:
+            # 关闭后回读 Settings 复核：
+            #   - 不再有 profile（或落到 Add a payment method 的 signup 画面）→ 全部关完
+            #   - 显示的是另一个 profile（profile id / 地区变了）→ 本个已关掉，继续关下一个
+            #   - 仍是同一个 profile → 还没生效，等待后再复核
+            round_closed = False
+            next_snapshot: PaymentsSettingsSnapshot | None = None
+            final_snapshot: PaymentsSettingsSnapshot | None = None
             for attempt in range(1, _CLOSE_PROFILE_VERIFY_ATTEMPTS + 1):
                 check_active_cancel(cancel_token)
                 if attempt > 1:
@@ -6509,27 +6547,57 @@ def close_payments_profile_sync(
                     resume_label=_CLOSE_PROFILE_RESUME_LABEL,
                 )
                 if not final_snapshot.has_profile:
-                    final_closed = True
+                    round_closed = True
+                    next_snapshot = final_snapshot
+                    break
+                verified_identity = _close_profile_snapshot_identity(final_snapshot)
+                if current_identity and verified_identity and verified_identity != current_identity:
+                    round_closed = True
+                    next_snapshot = final_snapshot
                     break
 
-        if not final_closed:
-            remaining = final_snapshot.raw_text if final_snapshot is not None else ""
-            detail = re.sub(r"\s+", " ", remaining).strip()[:160]
-            message = (
-                "关闭请求已提交，但 Settings 仍显示存在 Payments profile，"
-                "还没有确认关闭成功"
-            )
-            if detail:
-                message = f"{message}：{detail}"
-            return tracker.result(
-                False,
-                message,
-                step="verify_failed",
-                extra=extra,
-            )
+            if not round_closed:
+                remaining = final_snapshot.raw_text if final_snapshot is not None else ""
+                detail = re.sub(r"\s+", " ", remaining).strip()[:160]
+                message = (
+                    "关闭请求已提交，但 Settings 仍显示存在 Payments profile，"
+                    "还没有确认关闭成功"
+                )
+                if closed_count:
+                    message = f"已关闭 {closed_count} 个支付资料，但下一个" + message
+                if detail:
+                    message = f"{message}：{detail}"
+                return tracker.result(
+                    False,
+                    message,
+                    step="verify_failed",
+                    extra=extra,
+                )
 
-        tracker.step("复核支付资料状态", "ok", "已确认当前账号没有 Payments profile")
-        was_already_closed = close_status is None
+            closed_count += 1
+            if snapshot is not None and snapshot.profile_id:
+                closed_profile_ids.append(snapshot.profile_id)
+            extra["closed_profile_count"] = closed_count
+            extra["closed_profile_ids"] = list(closed_profile_ids)
+            tracker.step(
+                "复核支付资料状态",
+                "ok",
+                f"已确认第 {closed_count} 个 Payments profile 已关闭",
+            )
+            snapshot = next_snapshot
+            if snapshot is not None and not snapshot.has_profile:
+                break
+            if closed_count >= _CLOSE_PROFILE_MAX_ROUNDS:
+                return tracker.result(
+                    False,
+                    f"已连续关闭 {closed_count} 个支付资料，但 Settings 仍显示存在 Payments profile，"
+                    "已停止自动循环，请检查账号",
+                    step="round_limit",
+                    extra=extra,
+                )
+            tracker.step("检查剩余支付资料", "info", "继续检查 Settings 是否还有下一个 Payments profile")
+
+        was_already_closed = closed_count == 0
         extra.update(
             profile_closed=True,
             noop=was_already_closed,
@@ -6550,9 +6618,15 @@ def close_payments_profile_sync(
                 extra=extra,
             )
         extra["local_state_synced"] = True
+        if was_already_closed:
+            success_message = "当前没有可关闭的支付资料"
+        elif closed_count > 1:
+            success_message = f"支付资料已全部关闭（共 {closed_count} 个）"
+        else:
+            success_message = "支付资料已关闭"
         return tracker.result(
             True,
-            "当前没有可关闭的支付资料" if was_already_closed else "支付资料已关闭",
+            success_message,
             step="already_closed" if was_already_closed else "verified",
             extra=extra,
         )

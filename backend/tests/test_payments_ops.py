@@ -3698,3 +3698,139 @@ def test_close_payments_profile_reports_local_state_sync_failure(monkeypatch):
     assert result.extra["remote_closed"] is True
     assert result.extra["local_state_synced"] is False
     assert "database unavailable" in result.message
+
+
+def _settings_with_profile_id(profile_id: str, country_code: str = "US") -> PaymentsSettingsSnapshot:
+    return PaymentsSettingsSnapshot(
+        country_code=country_code,
+        country_name="United States" if country_code == "US" else "United Kingdom",
+        profile_id=profile_id,
+        raw_text=f"Country/Region United States ({country_code}) Payments profile ID {profile_id}",
+    )
+
+
+def test_close_payments_profile_loops_until_no_payments_profile_left(monkeypatch):
+    """一个账号绑定多个 Payments profile：关掉一个后还要继续关下一个，直到 Settings 无资料。"""
+    snapshots = iter(
+        [
+            _settings_with_profile_id("1111-2222-3333"),
+            _settings_with_profile_id("4444-5555-6666"),
+            _settings_without_profile(),
+        ]
+    )
+    close_calls: list[dict] = []
+    recorded: list[int | None] = []
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (next(snapshots), "0"),
+    )
+
+    def fake_close(*args, **kwargs):
+        close_calls.append(kwargs)
+        return "0", 200
+
+    monkeypatch.setattr(payments_ops, "_close_old_profile", fake_close)
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", recorded.append)
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=21)
+
+    assert result.success is True
+    assert result.step == "verified"
+    assert result.extra["profile_closed"] is True
+    assert result.extra["closed_profile_count"] == 2
+    assert result.extra["closed_profile_ids"] == ["1111-2222-3333", "4444-5555-6666"]
+    assert result.extra["previous_profile_id"] == "1111-2222-3333"
+    assert "共 2 个" in result.message
+    assert len(close_calls) == 2
+    assert recorded == [21]
+
+
+def test_close_payments_profile_continues_after_verify_catches_next_profile(monkeypatch):
+    """第一次关闭后复核时若 Settings 已切成另一个 profile，视为本个已关并继续。"""
+    next_profile = _settings_with_profile_id("7777-8888-9999", country_code="GB")
+    snapshots = iter([_settings_with_profile(), next_profile, _settings_without_profile()])
+    close_calls: list[dict] = []
+
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(
+        payments_ops,
+        "_settings_snapshot_for",
+        lambda *args, **kwargs: (next(snapshots), "0"),
+    )
+    monkeypatch.setattr(
+        payments_ops,
+        "_close_old_profile",
+        lambda *args, **kwargs: (close_calls.append(kwargs), ("0", 200))[1],
+    )
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", lambda *args: None)
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=22)
+
+    assert result.success is True
+    assert result.extra["closed_profile_ids"] == ["1111-2222-3333", "7777-8888-9999"]
+    assert len(close_calls) == 2
+
+
+def test_close_payments_profile_stops_at_round_limit(monkeypatch):
+    """异常情况下（每次复核都换出一个新 profile）不会无限循环。"""
+    counter = {"value": 0}
+
+    def make_snapshot(*args, **kwargs):
+        counter["value"] += 1
+        return _settings_with_profile_id(f"1000-0000-000{counter['value']}"), "0"
+
+    close_calls: list[dict] = []
+    monkeypatch.setattr(payments_ops, "_CLOSE_PROFILE_MAX_ROUNDS", 2)
+    monkeypatch.setattr(payments_ops, "_detect_active_close_profile_context", lambda _page: None)
+    monkeypatch.setattr(payments_ops, "_is_on_payments_settings", lambda _page: False)
+    monkeypatch.setattr(payments_ops, "_has_payments_work_surface", lambda _page: True)
+    monkeypatch.setattr(payments_ops, "_settings_snapshot_for", make_snapshot)
+    monkeypatch.setattr(
+        payments_ops,
+        "_close_old_profile",
+        lambda *args, **kwargs: (close_calls.append(kwargs), ("0", 200))[1],
+    )
+    monkeypatch.setattr(payments_ops, "_record_close_profile_result", lambda *args: None)
+
+    result = payments_ops.close_payments_profile_sync(object(), "secret-pwd", account_id=23)
+
+    assert result.success is False
+    assert result.step == "round_limit"
+    assert result.extra["closed_profile_count"] == 2
+    assert len(close_calls) == 2
+
+
+def test_no_profile_landing_recognizes_add_payment_method_signup_page(monkeypatch):
+    """全部支付资料关掉后会落到 /gp/w/home/signup 的「Add a payment method」画面。"""
+
+    class FakeSurface:
+        url = "https://payments.google.com/gp/w/home/signup?scid=1272242839190945"
+
+        def run_js(self, script):
+            return (
+                "Google payments center\nAdd a payment method\n"
+                "Enjoy fast and secure payments at Google and beyond\n"
+            )
+
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [FakeSurface()])
+
+    assert payments_ops._is_no_profile_landing(object()) is True
+
+
+def test_no_profile_landing_rejects_normal_settings_page(monkeypatch):
+    class FakeSurface:
+        url = "https://payments.google.com/gp/w/home/settings"
+
+        def run_js(self, script):
+            return "Payments profile ID 1111-2222-3333 Country/Region United States (US)"
+
+    monkeypatch.setattr(payments_ops, "_surfaces", lambda page: [FakeSurface()])
+
+    assert payments_ops._is_no_profile_landing(object()) is False
