@@ -10,7 +10,8 @@
   - `~/Library/Application Support/AccOps/browser-profiles`
   - `~/Library/Application Support/AccOps/logs`
 - FastAPI 与 PostgreSQL 都由桌面主进程托管，只监听 `127.0.0.1`，端口每次启动动态分配。
-- 自动化使用应用内置的真实有头 Chrome for Testing；人工验证时 Chrome 应用处于隐藏状态，画面、鼠标、滚轮、键盘和输入法由 AccOps 客户端通过受限 CDP 通道在内部 Canvas 转发，不依赖 Linux noVNC/Xvfb。
+- 自动化使用随安装包分发的指纹浏览器内核 fingerprint-chromium（`Chromium.app`，固定版本见 `chromium.lock.json`），启动时按账号配置注入 `--fingerprint=<种子>`、品牌/平台、时区、语言等指纹参数；安装后无需额外安装浏览器或 Ant 客户端。
+- 人工验证时浏览器应用处于隐藏状态，画面、鼠标、滚轮、键盘和输入法由 AccOps 客户端通过受限 CDP 通道在内部 Canvas 转发，不依赖 Linux noVNC/Xvfb。
 - FastAPI 或 PostgreSQL 意外退出、或本机健康检查连续失败时，主进程会自动重启整套 sidecar，并把窗口重新绑定到新端口。
 - 应用内支持检查并下载 GitHub Release 更新；下载完成后可在界面中“重启并安装”，失败时提供手动下载入口。
 - 关闭主窗口后应用继续驻留；使用 `⌘Q`、菜单“退出 AccOps”会先停止浏览器、后端与 PostgreSQL。
@@ -46,10 +47,10 @@ pnpm run dist
 1. React 生产构建；
 2. PyInstaller FastAPI sidecar；
 3. PostgreSQL 17 sidecar；
-4. Chrome for Testing（锁定的版本见 `chromium.lock.json`）；
+4. 指纹浏览器内核 fingerprint-chromium `Chromium.app`（来源 `adryfish/fingerprint-chromium`，固定版本与 sha256 见 `chromium.lock.json`）；
 5. `release/AccOps-<version>-arm64.dmg`、自动更新所需的 `.zip`、`.blockmap` 与 `latest-mac.yml`。
 
-首次构建会下载 PostgreSQL 与 Chrome 运行组件，耗时与产物体积都较大。
+首次构建会下载 PostgreSQL 与指纹浏览器内核（约 140 MB 的 dmg，缓存于 `desktop/build/chromium-cache/`），耗时与产物体积都较大。
 
 ## 冒烟测试
 

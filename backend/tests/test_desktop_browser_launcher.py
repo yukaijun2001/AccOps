@@ -134,3 +134,45 @@ def test_launch_cleans_up_when_window_cannot_be_hidden(monkeypatch, tmp_path):
 def test_ensure_hidden_is_noop_outside_macos(monkeypatch):
     monkeypatch.setattr(launcher.sys, "platform", "linux")
     assert launcher.ensure_hidden_browser("/tmp/profile") is False
+
+
+def test_launch_retries_hide_until_chromium_kernel_reports_hidden(monkeypatch, tmp_path):
+    """fingerprint-chromium 的 hide 生效有延迟：同一 JXA 进程读到旧值，需要多次确认。"""
+    app = tmp_path / "Chromium.app"
+    app.mkdir()
+    options = type(
+        "Options",
+        (),
+        {
+            "browser_path": str(app / "Contents" / "MacOS" / "Chromium"),
+            "arguments": [],
+            "user_data_path": str(tmp_path / "profile"),
+        },
+    )()
+    hide_results = iter(
+        [
+            [{"pid": 111, "hidden": False, "active": False}],
+            [{"pid": 111, "hidden": False, "active": False}],
+            [{"pid": 111, "hidden": True, "active": False}],
+        ]
+    )
+    hide_calls: list[int] = []
+
+    def fake_hide(pids):
+        hide_calls.append(1)
+        return next(hide_results)
+
+    monkeypatch.setattr(launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(launcher.platform_paths, "desktop_enabled", lambda: True)
+    monkeypatch.setattr(
+        launcher.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "", ""),
+    )
+    monkeypatch.setattr(launcher, "_wait_for_debug_port", lambda *args, **kwargs: True)
+    monkeypatch.setattr(launcher, "find_browser_process_ids", lambda *_: [111])
+    monkeypatch.setattr(launcher, "hide_macos_browser_processes", fake_hide)
+    monkeypatch.setattr(launcher.time, "sleep", lambda *_: None)
+
+    assert launcher.launch_hidden_headed_browser(options, 9222) is True
+    assert len(hide_calls) == 3

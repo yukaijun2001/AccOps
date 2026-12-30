@@ -258,6 +258,11 @@ export class DesktopRuntime {
     if (existsSync(this.config.chromiumBinary)) {
       env.ACCOPS_CHROMIUM_BINARY = this.config.chromiumBinary
     }
+    if (this.config.fingerprintKernel && existsSync(this.config.chromiumBinary)) {
+      env.ACCOPS_CHROMIUM_FINGERPRINT = '1'
+    } else {
+      delete env.ACCOPS_CHROMIUM_FINGERPRINT
+    }
     delete env.ELECTRON_RUN_AS_NODE
     delete env.ACCOPS_UPDATE_STATUS_PATH
     delete env.ACCOPS_UPDATE_REQUEST_PATH

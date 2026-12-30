@@ -202,12 +202,20 @@ def launch_hidden_headed_browser(options, port: int, *, timeout: float = 15.0) -
         terminate_browser_processes(user_data_path)
         return False
 
-    pids = find_browser_process_ids(user_data_path) if user_data_path else []
-    states = hide_macos_browser_processes(pids)
-    if not any(item.get("hidden") for item in states):
-        # 某些 macOS 版本首次 hide 会被 Chrome 窗口创建过程重新掀开，快速重试一次。
-        time.sleep(0.15)
-        states = hide_macos_browser_processes(find_browser_process_ids(user_data_path))
+    # NSRunningApplication.hidden 在同一段 JXA 进程里读到的是旧值，隐藏结果要重新
+    # 起一次 osascript 才看得到；Chromium 内核（fingerprint-chromium）的 hide 生效
+    # 有几百毫秒延迟，首次 hide 还可能被窗口创建过程重新掀开，因此轮询重试。
+    states: list[dict[str, Any]] = []
+    for attempt in range(8):
+        pids = find_browser_process_ids(user_data_path) if user_data_path else []
+        if not pids:
+            states = []
+            break
+        states = hide_macos_browser_processes(pids)
+        if any(item.get("hidden") for item in states):
+            break
+        if attempt < 7:
+            time.sleep(0.2)
     if not any(item.get("hidden") for item in states):
         terminate_browser_processes(user_data_path)
         raise RuntimeError("有头 Chrome 已启动但未能隐藏应用窗口")

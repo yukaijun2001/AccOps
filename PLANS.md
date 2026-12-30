@@ -43,7 +43,7 @@
 1. 桌面运行契约：`ACCOPS_DESKTOP`、统一数据目录、同源前端静态托管、桌面模式环境状态。
 2. Electron host：单实例、启动页、PostgreSQL → FastAPI 顺序启动、健康检查、退出清理、日志。
 3. 后端桌面适配：私有数据路径、同源服务、可配置 Chrome 二进制、有头 Chrome 隐藏启动及客户端内 CDP 画面与输入转发。
-4. 打包流水线：PyInstaller 后端、embedded PostgreSQL 17、Chrome for Testing、Electron Builder `.app/.dmg`。
+4. 打包流水线：PyInstaller 后端、embedded PostgreSQL 17、指纹浏览器内核 fingerprint-chromium、Electron Builder `.app/.dmg`。
 5. 桌面联调：真实启动、关闭重开、持久化、后端子进程清理与无 Docker 的 smoke test。
 6. 发布链路：GitHub Release 更新源、版本统一、自动检查/下载/安装界面与发布产物；Developer ID 签名、公证和旧 Docker 数据迁移留作后续工作。
 

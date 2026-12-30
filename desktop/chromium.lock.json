@@ -1,5 +1,12 @@
 {
-  "browser": "chrome",
+  "browser": "fingerprint-chromium",
+  "engine": "fingerprint-chromium",
+  "repo": "adryfish/fingerprint-chromium",
+  "tag": "148.0.7778.215",
+  "version": "148.0.7778.215",
   "platform": "mac_arm",
-  "buildId": "159.0.8154.112"
+  "asset": "ungoogled-chromium_148.0.7778.215-1.1_macos.dmg",
+  "sha256": "b72f091e2e1a7583eed389c4b8e3534ed355e568af8c8bbf8fc30a25e23ca679",
+  "appBundle": "Chromium.app",
+  "executable": "Contents/MacOS/Chromium"
 }

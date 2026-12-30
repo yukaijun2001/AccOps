@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -261,6 +262,51 @@ def _parse_xvfb_resolution(spec: str | None) -> tuple[int, int]:
     return 1440, 900
 
 
+# 桌面端随安装包分发的 fingerprint-chromium 内核支持 --fingerprint-platform 取值：
+# windows / macos / linux。这里把 BrowserProfile.os_type 归一化到内核认识的名字。
+_FINGERPRINT_PLATFORMS = {
+    "windows": "windows",
+    "win": "windows",
+    "win32": "windows",
+    "macos": "macos",
+    "mac": "macos",
+    "darwin": "macos",
+    "linux": "linux",
+    "linux2": "linux",
+}
+
+
+def _fingerprint_kernel_enabled() -> bool:
+    """是否使用随桌面安装包分发的指纹内核（由桌面端注入环境变量）。"""
+    return os.environ.get("ACCOPS_CHROMIUM_FINGERPRINT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def fingerprint_seed_for_profile(profile) -> int | None:
+    """按 BrowserProfile.id 生成稳定的 32 位指纹种子。
+
+    同一账号配置每次启动得到相同指纹；不同账号配置种子不同，指纹彼此隔离。
+    """
+    profile_id = getattr(profile, "id", None)
+    if profile_id is None:
+        return None
+    digest = zlib.crc32(f"accops-browser-profile:{profile_id}".encode())
+    return (digest % 2_000_000_000) + 1
+
+
+def _fingerprint_platform_for_profile(profile, host_platform: str | None = None) -> str:
+    os_type = (getattr(profile, "os_type", "") or "").strip().lower()
+    mapped = _FINGERPRINT_PLATFORMS.get(os_type)
+    if mapped:
+        return mapped
+    host_key = (host_platform or sys.platform or "").strip().lower()
+    return _FINGERPRINT_PLATFORMS.get(host_key, "macos")
+
+
 def build_chromium_options(
     port: int,
     data_dir: Path | str,
@@ -317,6 +363,24 @@ def build_chromium_options(
     if webrtc_disabled:
         co.set_argument("--webrtc-ip-handling-policy=disable_non_proxied_udp")
         co.set_argument("--force-webrtc-ip-handling-policy")
+
+    if _fingerprint_kernel_enabled():
+        # 随桌面安装包分发的 fingerprint-chromium 指纹内核：
+        #   --fingerprint=<种子>  启用按种子稳定生成的 canvas / clientRects / audio /
+        #                         WebGL / 字体等指纹（同一 profile 每次启动保持一致）
+        #   --fingerprint-brand / --fingerprint-platform  让 UA / Client Hints / 平台与
+        #                         BrowserProfile 设置一致
+        #   --timezone            首帧起就使用 profile 时区，避免导航前泄露宿主时区
+        seed = fingerprint_seed_for_profile(profile)
+        if seed is not None:
+            co.set_argument(f"--fingerprint={seed}")
+        co.set_argument("--fingerprint-brand=Chrome")
+        co.set_argument(f"--fingerprint-platform={_fingerprint_platform_for_profile(profile)}")
+        profile_timezone = (getattr(profile, "timezone", "") or "").strip()
+        if profile_timezone:
+            co.set_argument(f"--timezone={profile_timezone}")
+        if webrtc_disabled:
+            co.set_argument("--disable-non-proxied-udp")
 
     # Docker's default seccomp profile blocks Chromium's user/PID namespace
     # setup even when chromium-sandbox is installed.  Keep the fallback
@@ -2316,8 +2380,8 @@ class BrowserManager:
                         exc,
                     )
                     raise RuntimeError(
-                        "macOS 桌面端无法在后台隐藏启动有头 Chrome；请确认已安装 Chrome for Testing "
-                        "并检查自动化权限，然后重试"
+                        "macOS 桌面端无法在后台隐藏启动有头浏览器；请确认 AccOps 安装包完整"
+                        "（内置指纹浏览器内核）并检查自动化权限，然后重试"
                     ) from exc
 
             def _launch_sync():
